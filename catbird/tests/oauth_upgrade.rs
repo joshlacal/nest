@@ -2036,3 +2036,6 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
         "logout remote PDS revocation MUST use catmos OAuth client"
     );
 }
+
+#[path = "support/petrel_storage_cases.rs"]
+mod petrel_storage_cases;

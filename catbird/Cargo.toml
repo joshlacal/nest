@@ -7,6 +7,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
+petrel = { path = "../../Petrel/rust/petrel", features = ["native"] }
+petrel-core = { path = "../../Petrel/rust/petrel-core" }
+petrel-oauth-scopes = { path = "../../Petrel/rust/petrel-oauth-scopes" }
 # Web Framework
 axum = { version = "0.7", features = ["macros"] }
 axum-extra = { version = "0.9", features = ["cookie", "typed-header"] }

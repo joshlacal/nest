@@ -178,6 +178,7 @@ if current_winner and current_winner ~= '' and current_winner ~= 'logout' then
         
         redis.call('SETEX', winner_retired, tonumber(ARGV[1]), ARGV[2])
         redis.call('DEL', winner_session)
+        if ARGV[6] then redis.call('DEL', ARGV[6] .. current_winner) end
         redis.call('DEL', winner_index)
         redis.call('DEL', winner_receipt)
         redis.call('DEL', winner_candidate)
@@ -186,6 +187,7 @@ if current_winner and current_winner ~= '' and current_winner ~= 'logout' then
 end
 
 redis.call('SETEX', KEYS[1], tonumber(ARGV[1]), ARGV[2])
+if ARGV[6] then redis.call('DEL', ARGV[6] .. ARGV[5]) end
 redis.call('DEL', KEYS[2])
 redis.call('DEL', KEYS[3])
 redis.call('DEL', KEYS[4])
@@ -1470,6 +1472,10 @@ impl ClientAuthStore for RedisAuthStore {
             .arg(&self.key_prefix)
             .arg(did.as_str())
             .arg(self.fingerprint(session_id))
+            .arg(format!(
+                "{}ps:",
+                super::petrel_storage::v3_prefix(self.key_prefix())
+            ))
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;

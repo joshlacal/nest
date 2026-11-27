@@ -462,6 +462,7 @@ redis.call('SET', KEYS[1], encoded)
 if ARGV[10] ~= '' then redis.call('SET', KEYS[8], ARGV[10], 'EX', ARGV[11]) end
 redis.call('SET', KEYS[4], 'logout', 'EX', ARGV[9])
 redis.call('DEL', KEYS[2], KEYS[3], KEYS[5], KEYS[7])
+if KEYS[10] then redis.call('DEL', KEYS[10]) end
 if redis.call('GET', KEYS[6]) == ARGV[12] then redis.call('DEL', KEYS[6]) end
 return {0, encoded}
 "#;
@@ -614,6 +615,10 @@ impl CleanupStore for RedisCleanupStore<'_> {
             .key(self.store.pending_upgrade_key(&request.bearer))
             .key(self.grant_key(&hmac))
             .key(self.store.account_erasure_key(&did))
+            .key(format!(
+                "{}ps:{hmac}",
+                super::petrel_storage::v3_prefix(self.store.key_prefix())
+            ))
             .arg(snapshot)
             .arg(&did)
             .arg(pattern)

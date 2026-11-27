@@ -292,6 +292,7 @@ if KEYS[11] and KEYS[11] ~= '' then
     redis.call('SETEX', KEYS[11], tonumber(ARGV[6]), ARGV[1])
 end
 redis.call('DEL', KEYS[6])
+if KEYS[13] then redis.call('DEL', KEYS[13]) end
 redis.call('DEL', KEYS[7])
 redis.call('DEL', KEYS[10])
 redis.call('SETEX', KEYS[3], tonumber(ARGV[8]), ARGV[1])
@@ -1349,6 +1350,10 @@ impl OAuthUpgradeService {
             .key(format!(
                 "{}account_erasure:{}",
                 self.key_prefix, candidate.did
+            ))
+            .key(format!(
+                "{}ps:{old_fp}",
+                super::petrel_storage::v3_prefix(&self.key_prefix)
             ))
             .arg(&cand_fp)
             .arg(&old_fp)
