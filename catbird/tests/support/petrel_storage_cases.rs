@@ -230,3 +230,120 @@ async fn petrel_storage_upgrades_legacy_v1_and_leaves_unconvertible_records_inta
     assert!(backend.load_or_convert().await.is_err());
     assert_eq!(conn.get::<_, String>(&key).await.unwrap(), raw);
 }
+
+#[tokio::test]
+async fn petrel_storage_rollback_refreshes_at_the_same_single_use_provider() {
+    use petrel::{
+        net::ReqwestTransport,
+        oauth::{
+            ClientAuth, OAuthClient, OAuthConfig, OAuthIdentity, OAuthIdentityError,
+            OAuthIdentityResolver,
+        },
+        rt::BoxFuture,
+    };
+    use petrel_core::AtIdentifier;
+    use std::sync::{Arc, Mutex};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, Request, ResponseTemplate,
+    };
+
+    struct Identity(OAuthIdentity);
+    impl OAuthIdentityResolver for Identity {
+        fn resolve_identity<'a>(
+            &'a self,
+            _: &'a AtIdentifier,
+            _: bool,
+        ) -> BoxFuture<'a, Result<OAuthIdentity, OAuthIdentityError>> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+    let provider = MockServer::start().await;
+    let uri = provider.uri();
+    let did = Did::parse(super::FIXED_TEST_DID).unwrap();
+    super::setup_mock_oauth_provider(&provider, did.as_str(), "atproto transition:generic").await;
+    // The HTTP server consumes each fixture refresh token once, regardless of which SDK sent it.
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let calls = accepted.clone();
+    let sub = did.to_string();
+    Mock::given(method("POST")).and(path("/oauth/token")).respond_with(move |req:&Request| {
+        let token=url::form_urlencoded::parse(&req.body).find(|(k,_)|k=="refresh_token").map(|(_,v)|v.into_owned());
+        let mut values=calls.lock().unwrap();
+        let previous=values.len();
+        if token.as_deref()!=["test-refresh-one","test-refresh-two"].get(previous).copied() {
+            return ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}));
+        }
+        values.push(token.unwrap());
+        ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(150)).set_body_json(json!({
+            "token_type":"DPoP","access_token":format!("test-access-{}",previous+2),
+            "refresh_token":if previous==0 {"test-refresh-two"} else {"test-refresh-three"},
+            "expires_in":if previous==0 {1} else {3600},"sub":sub,"scope":"atproto transition:generic"
+        }))
+    }).with_priority(1).mount(&provider).await;
+
+    let (state, server, _service, _redis) =
+        super::setup_test_server_with_resolver(Some(super::build_mock_resolver(&provider))).await;
+    let store = state.auth_store.as_ref().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut original = grant(&did, &id, "catbird");
+    for field in ["authserver_url", "host_url", "iss", "aud"] {
+        original[field] = uri.clone().into();
+    }
+    original["authserver_token_endpoint"] = format!("{uri}/oauth/token").into();
+    install(store, &did, &id, &original).await;
+    store.write_session_index(&id, did.as_str()).await.unwrap();
+
+    let backend = RedisSessionSecrets::new(store, &did, &id);
+    let storage = backend.load_or_convert().await.unwrap().unwrap();
+    // The localhost public metadata ID is registered by definition. The old
+    // gateway uses its configured confidential assertion on the rollback request.
+    let cfg = OAuthConfig::new(
+        "http://localhost",
+        url::Url::parse("http://127.0.0.1/callback").unwrap(),
+        "atproto transition:generic",
+        ClientAuth::Public,
+    )
+    .unwrap()
+    .with_loopback_development();
+    let identity = Arc::new(Identity(OAuthIdentity {
+        did: did.clone(),
+        handle: None,
+        pds: url::Url::parse(&uri).unwrap(),
+    }));
+    let client = || {
+        OAuthClient::new(
+            Arc::new(ReqwestTransport::new().unwrap()),
+            identity.clone(),
+            storage.clone(),
+            cfg.clone(),
+        )
+        .unwrap()
+    };
+    let a = client();
+    let b = client();
+    let (r1, r2) = tokio::join!(a.refresh(&did, false), b.refresh(&did, false));
+    assert_eq!(r1.unwrap().refresh_token(), Some("test-refresh-two"));
+    assert_eq!(r2.unwrap().refresh_token(), Some("test-refresh-two"));
+    assert_eq!(accepted.lock().unwrap().len(), 1);
+    // Wait for the actual one-second lifetime to expire, then use the gateway's
+    // ordinary authenticated HTTP entry point against the same Redis and issuer.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let response = server
+        .get("/auth/session")
+        .add_header(http::header::AUTHORIZATION, format!("Bearer {id}"))
+        .await;
+    response.assert_status_ok();
+    assert_eq!(
+        *accepted.lock().unwrap(),
+        ["test-refresh-one", "test-refresh-two"]
+    );
+    let old = store
+        .read_session_local(did.as_str(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        old.token_set.refresh_token.as_deref(),
+        Some("test-refresh-three")
+    );
+}

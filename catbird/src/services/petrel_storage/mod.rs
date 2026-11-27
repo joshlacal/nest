@@ -10,6 +10,9 @@ use super::redis_crypto::{
     build_aad, open_session_dual_read, open_v2_with_metadata, seal_v2_with_metadata, seal_with_aad,
     EnvelopeMetadata, V2_PREFIX,
 };
+use crate::metrics::{
+    PETREL_CAS_CONFLICTS, PETREL_CONVERSIONS, PETREL_MIRROR_WRITES, PETREL_REFRESH_LEASE_READS,
+};
 use legacy::{corrupt, expiry};
 use petrel::{
     oauth::SessionRecord,
@@ -114,7 +117,7 @@ if redis.call('EXISTS',KEYS[3],KEYS[4]) ~= 0 then return 0 end
 local old = redis.call('GET',KEYS[2])
 if not old then return 0 end
 if old ~= ARGV[1] then return -1 end
-if redis.call('HGET',KEYS[1],'nest.mirror') == old then return 1 end
+if redis.call('HGET',KEYS[1],'nest.mirror') == old then return 2 end
 -- A rollback may have advanced the v2 tokens. Re-import only the exact
 -- authenticated v2 record just read. An uncommitted exchange needs recovery.
 if redis.call('HEXISTS',KEYS[1],ARGV[4]) ~= 0 then return -2 end
@@ -228,6 +231,23 @@ impl RedisSessionSecrets {
     /// Load a live, validated session. A cached v3 copy is reusable only while
     /// the corresponding v2 grant is still current and has not been retired.
     pub async fn load_or_convert(&self) -> Result<Option<SessionStore>, StoreError> {
+        let result = self.load_or_convert_inner().await;
+        if let Err(error) = &result {
+            let reason = match error {
+                StoreError::Corrupt(s) if s.contains("DPoP") => "invalid_key",
+                StoreError::Corrupt(s) if s.contains("scope") => "invalid_scope",
+                StoreError::Corrupt(s) if s.contains("issuer") || s.contains("identity") => {
+                    "invalid_identity"
+                }
+                StoreError::Corrupt(_) => "invalid_record",
+                _ => "unavailable",
+            };
+            PETREL_CONVERSIONS.with_label_values(&[reason]).inc();
+        }
+        result
+    }
+
+    async fn load_or_convert_inner(&self) -> Result<Option<SessionStore>, StoreError> {
         let b = self.binding.as_ref().ok_or(StoreError::InvalidNamespace)?;
         let mut conn = self.conn.clone();
         // Up to three retries if a concurrent reader rotated the encrypted v2 grant.
@@ -304,7 +324,11 @@ impl RedisSessionSecrets {
             let result: i64 = op.invoke_async(&mut conn).await.map_err(unavailable)?;
             match result {
                 0 => return Ok(None),
-                1 => return self.typed().map(Some),
+                1 => {
+                    PETREL_CONVERSIONS.with_label_values(&["converted"]).inc();
+                    return self.typed().map(Some);
+                }
+                2 => return self.typed().map(Some),
                 -2 => return Err(corrupt("mirror changed during pending refresh")),
                 _ => {}
             }
@@ -440,6 +464,7 @@ impl RedisSessionSecrets {
         if let Some(did) = owner {
             op.key(format!("{}{did}", self.erasure_prefix));
         }
+        let mirrored = new.is_some() && !mirror.0.is_empty();
         let result: i64 = op
             .arg(field)
             .arg(expected.unwrap_or("*"))
@@ -456,6 +481,9 @@ impl RedisSessionSecrets {
             .invoke_async(&mut self.conn.clone())
             .await
             .map_err(unavailable)?;
+        if result == 1 && mirrored {
+            PETREL_MIRROR_WRITES.inc();
+        }
         match result {
             1 => Ok(true),
             0 => Ok(false),
@@ -474,10 +502,15 @@ impl SecretStore for RedisSessionSecrets {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             self.validate(ns, field)?;
-            self.read(field)
+            let data = self
+                .read(field)
                 .await?
                 .map(|s| self.open_field(field, &s))
-                .transpose()
+                .transpose()?;
+            if field.starts_with("session.refreshLease.") && data.is_some() {
+                PETREL_REFRESH_LEASE_READS.inc();
+            }
+            Ok(data)
         })
     }
     fn put<'a>(
@@ -537,11 +570,21 @@ impl SecretStore for RedisSessionSecrets {
                 .as_deref()
                 .map(|c| self.open_field(field, c))
                 .transpose()?;
-            if clear.as_deref() != expected {
-                return Ok(false);
+            let swapped = clear.as_deref() == expected
+                && self
+                    .change(field, Some(cipher.as_deref().unwrap_or("")), new)
+                    .await?;
+            if !swapped {
+                let class = if field.starts_with("session.refreshLease.") {
+                    "refresh_lease"
+                } else if field.starts_with("session.did:") {
+                    "session"
+                } else {
+                    "other"
+                };
+                PETREL_CAS_CONFLICTS.with_label_values(&[class]).inc();
             }
-            self.change(field, Some(cipher.as_deref().unwrap_or("")), new)
-                .await
+            Ok(swapped)
         })
     }
     fn delete_namespace<'a>(&'a self, ns: &'a str) -> BoxFuture<'a, Result<(), StoreError>> {

@@ -134,7 +134,7 @@ fn origin(url: &Url) -> Result<String, StoreError> {
 }
 
 impl LegacySessionV2 {
-    pub(super) fn to_petrel(&self, now: u64) -> Result<(SessionRecord, [u8; 32]), StoreError> {
+    pub(crate) fn to_petrel(&self, now: u64) -> Result<(SessionRecord, [u8; 32]), StoreError> {
         if self.account_did != self.token_set.sub
             || self.token_set.token_type != OAuthTokenType::DPoP
             || self.token_set.access_token.is_empty()
