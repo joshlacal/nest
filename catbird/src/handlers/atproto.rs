@@ -213,7 +213,7 @@ pub async fn login(
     } else {
         state
             .oauth_client_for_profile("catbird")
-            .ok_or_else(|| AppError::Internal("Jacquard OAuthClient not initialized".into()))?
+            .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?
     };
 
     // Generate a clean UUID for the OAuth state (= Jacquard session_id).
@@ -579,13 +579,13 @@ pub async fn oauth_callback(
     } else {
         state
             .oauth_client_for_profile("catbird")
-            .ok_or_else(|| AppError::Internal("Jacquard OAuthClient not initialized".into()))?
+            .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?
     };
 
     let session_data = match oauth_client.complete(&callback.state, &wire_state, &code, callback.iss.as_deref()).await {
         Ok(session) => session,
         Err(e) => {
-            tracing::error!(error = %e, "Jacquard OAuth callback exchange failed");
+            tracing::error!(error = %e, "OAuth OAuth callback exchange failed");
             // Release claim on transient token failure, but retain flow record state for retry
             let _ = redis::cmd("DEL")
                 .arg(&claim_key)
@@ -821,12 +821,12 @@ async fn handle_upgrade_callback(
         .await;
     let oauth_client = state
         .oauth_client_for_profile(&flow_profile)
-        .ok_or_else(|| AppError::Internal("Jacquard OAuthClient not initialized".into()))?;
+        .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?;
 
     let session_data = match oauth_client.complete(&callback.state, &wire_state, &code, callback.iss.as_deref()).await {
         Ok(session) => session,
         Err(e) => {
-            tracing::error!(error = %e, "Jacquard callback failed for upgrade");
+            tracing::error!(error = %e, "OAuth callback failed for upgrade");
             if let Err(cleanup) = upgrade_service.cancel_or_deny_flow(&callback.state).await {
                 tracing::error!(error = %cleanup, "OAuth upgrade cleanup failed");
                 return Err(AppError::AuthTemporarilyUnavailable(
@@ -944,7 +944,7 @@ async fn cleanup_new_session(
                 did = %did,
                 session_fp = %session_fp,
                 error = %e,
-                "Best-effort Jacquard session revocation failed after callback error"
+                "Best-effort upstream session revocation failed after callback error"
             );
         }
         if let Some(store) = state.auth_store.as_ref() {
@@ -2834,8 +2834,8 @@ mod tests {
 
     #[test]
     fn test_default_and_catmos_explicit_scope_subsets() {
-        use jacquard_common::IntoStatic;
-        use jacquard_oauth::scopes::Scope;
+        
+        use crate::services::gateway_scope::Scope;
 
         // Default client scopes
         let default_initial = crate::config::default_initial_scopes();
@@ -2849,7 +2849,7 @@ mod tests {
         let catmos_str = "atproto transition:generic";
         let catmos_parsed: Vec<Scope> = catmos_str
             .split_whitespace()
-            .map(|s| Scope::<smol_str::SmolStr>::parse(s).unwrap().into_static())
+            .map(|s| Scope::parse(s).unwrap())
             .collect();
         let catmos_names: Vec<String> = catmos_parsed
             .iter()
@@ -3274,7 +3274,7 @@ mod tests {
     #[tokio::test]
     async fn test_b4_logout_revoke_retry_never_stores_plaintext_session_id() {
         use axum::http::HeaderValue;
-        use jacquard_common::IntoStatic;
+        
         
         use uuid::Uuid;
 
@@ -3303,9 +3303,9 @@ mod tests {
         let signing_key = p256::SecretKey::random(&mut rand::thread_rng());
         let key_store = crate::services::KeyStore::from_key("catbird-b4-key", signing_key);
         let scopes = vec![
-            jacquard_oauth::scopes::Scope::<smol_str::SmolStr>::parse("atproto")
+            crate::services::gateway_scope::Scope::parse("atproto")
                 .unwrap()
-                .into_static(),
+                ,
         ];
 
         let state_proto = crate::config::AppState {

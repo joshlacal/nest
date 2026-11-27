@@ -1198,7 +1198,7 @@ pub(crate) async fn resolve_background_session(
         .await;
     let oauth_client = state
         .oauth_client_for_profile(&profile)
-        .ok_or_else(|| anyhow!("Jacquard client not configured"))?;
+        .ok_or_else(|| anyhow!("OAuth client not configured"))?;
     let did = Did::parse(account_did)
         .map_err(|err| anyhow!("Invalid DID in push background session: {}", err))?;
     let session_data = crate::services::session_refresh::get_refreshed_session(
@@ -1333,7 +1333,7 @@ mod terminal_failure_tests {
     fn session_does_not_exist_is_auth_revocation() {
         // Observed verbatim in production: 57 occurrences in six minutes,
         // each one rescheduled forever because this phrasing was not matched.
-        let err = anyhow::anyhow!("Jacquard session lookup failed: session does not exist");
+        let err = anyhow::anyhow!("OAuth session lookup failed: session does not exist");
         assert!(is_auth_revocation_error(&err));
     }
 
@@ -1382,11 +1382,11 @@ mod terminal_failure_tests {
     #[test]
     fn registry_refresh_error_phrasings_match_auth_revocation() {
         for err_msg in [
-            "Jacquard session lookup/refresh failed for DID did:plc:alice: invalid_grant",
-            "Jacquard session lookup/refresh failed for DID did:plc:alice: session does not exist",
-            "Jacquard session lookup/refresh failed for DID did:plc:alice: invalid_token",
-            "Jacquard session lookup/refresh failed for DID did:plc:alice: session expired",
-            "Jacquard session lookup/refresh failed for DID did:plc:alice: no refresh token",
+            "OAuth session lookup/refresh failed for DID did:plc:alice: invalid_grant",
+            "OAuth session lookup/refresh failed for DID did:plc:alice: session does not exist",
+            "OAuth session lookup/refresh failed for DID did:plc:alice: invalid_token",
+            "OAuth session lookup/refresh failed for DID did:plc:alice: session expired",
+            "OAuth session lookup/refresh failed for DID did:plc:alice: no refresh token",
         ] {
             let err = anyhow::anyhow!("{err_msg}");
             assert!(

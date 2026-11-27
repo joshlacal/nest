@@ -13,6 +13,7 @@ pub mod login_restore;
 pub mod login_sync;
 pub mod logout_cleanup;
 mod mls_auth;
+pub mod gateway_scope;
 pub mod oauth_authorize;
 pub mod petrel_oauth;
 pub mod petrel_storage;

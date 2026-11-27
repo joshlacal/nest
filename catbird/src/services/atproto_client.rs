@@ -803,7 +803,7 @@ impl AtProtoClient {
         let mut headers = HeaderMap::new();
 
         let dpop_data = session_dpop
-            .ok_or_else(|| AppError::Internal("Missing Jacquard DPoP data for request".into()))?;
+            .ok_or_else(|| AppError::Internal("Missing session DPoP data for request".into()))?;
 
         let jose_jwk::Key::Ec(ec) = &dpop_data.dpop_key else {
             return Err(AppError::Crypto("Invalid session DPoP key type".into()));

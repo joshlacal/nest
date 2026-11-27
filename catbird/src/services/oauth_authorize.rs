@@ -3,7 +3,7 @@
 use anyhow::{anyhow, Result};
 use url::Url;
 use crate::{config::GatewayOAuth, services::validate_pds_url};
-use jacquard_oauth::scopes::Scope;
+use crate::services::gateway_scope::Scope;
 
 /// Validates that an OAuth server's discovered endpoints are valid public HTTPS URLs
 /// and strictly bound to the issuer's origin to prevent SSRF and proof exfiltration.

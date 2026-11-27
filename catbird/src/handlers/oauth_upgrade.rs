@@ -241,8 +241,8 @@ pub async fn upgrade_start(
         ));
     }
     let has_atproto = session.granted_scopes.iter().any(|s| {
-        jacquard_oauth::scopes::Scope::<smol_str::SmolStr>::parse(s)
-            .map(|sc| matches!(sc, jacquard_oauth::scopes::Scope::Atproto))
+        crate::services::gateway_scope::Scope::parse(s)
+            .map(|sc| matches!(sc, crate::services::gateway_scope::Scope::Atproto))
             .unwrap_or(false)
     });
     if !has_atproto {
@@ -304,7 +304,7 @@ pub async fn upgrade_start(
             tracing::error!(
                 category = "jacquard",
                 oauth_profile = %start_result.oauth_profile,
-                "Jacquard OAuthClient not initialized for session profile"
+                "OAuth client not initialized for session profile"
             );
             AppError::Internal("OAuth upgrade operation failed".into())
         })?;
@@ -348,7 +348,7 @@ pub async fn upgrade_start(
             tracing::error!(
                 category = "jacquard",
                 error = %err,
-                "Jacquard authorization initiation failed during OAuth upgrade"
+                "OAuth authorization initiation failed during OAuth upgrade"
             );
             if let Err(cleanup_err) = upgrade_service.cancel_or_deny_flow(&flow_state).await {
                 tracing::error!(

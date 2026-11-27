@@ -219,7 +219,7 @@ async fn resolve_oauth_session(
         .unwrap_or_else(crate::services::redis_auth_store::default_oauth_profile);
     let oauth_client = state
         .oauth_client_for_profile(&oauth_profile)
-        .ok_or_else(|| AppError::Internal("Jacquard client not configured".into()))?;
+        .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?;
 
     // Step 2: Get the session, refreshing its tokens if they are about to expire. The read
     // runs on its own task: a client that drops this request must not take a refresh in
