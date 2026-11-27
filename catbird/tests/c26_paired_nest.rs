@@ -25,7 +25,7 @@ use axum::{
     Router,
 };
 use catbird::config::{AppConfig, AppState};
-use catbird::middleware::{JacquardDpopData, RateLimitState};
+use catbird::middleware::{SessionDpopData, RateLimitState};
 use catbird::models::CatbirdSession;
 use catbird::services::DpopNonceCache;
 use chrono::Utc;
@@ -104,8 +104,8 @@ async fn fixture_state(service_url: &str) -> (Arc<AppState>, OwnedRedis) {
         redis: redis::aio::ConnectionManager::new(client).await.unwrap(),
         push_db: None,
         key_store: None,
-        jacquard_client: None,
-        catmos_jacquard_client: None,
+        oauth_client: None,
+        catmos_oauth_client: None,
         catmos_oauth_scopes: vec![],
         catmos_oauth_upgrade_scopes: vec![],
         trusted_proxies: vec![],
@@ -139,9 +139,9 @@ fn session(pds: &MockServer, did: &str) -> CatbirdSession {
 
 /// The session's DPoP key material, as the OAuth session of a signed-in app
 /// holds it: a fresh P-256 key and no host nonce yet.
-fn session_dpop() -> JacquardDpopData {
+fn session_dpop() -> SessionDpopData {
     let secret = p256::SecretKey::random(&mut rand::thread_rng());
-    JacquardDpopData {
+    SessionDpopData {
         dpop_key: jose_jwk::Key::from(&jose_jwk::crypto::Key::from(secret)),
         dpop_host_nonce: String::new(),
     }

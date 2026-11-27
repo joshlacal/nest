@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use catbird::services::{
     logout_cleanup::*, push::registry::session_fingerprint, revocation::RevokeOutcome,
 };
-use jacquard_oauth::session::ClientSessionData;
+use catbird::services::petrel_storage::ClientSessionData;
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{Arc, Mutex},
@@ -436,7 +436,7 @@ async fn unsupported_provider_is_not_reported_revoked() {
 #[tokio::test]
 #[ignore = "requires explicit disposable Redis fixture"]
 async fn redis_concurrent_retirement_is_authoritative_and_fences_new_login() {
-    use jacquard_oauth::authstore::ClientAuthStore;
+    
     let store = fixture::store().await;
     let a = request(CredentialRetention::Forbidden);
     let b = request(CredentialRetention::Forbidden);
@@ -506,7 +506,7 @@ async fn redis_concurrent_retirement_is_authoritative_and_fences_new_login() {
 #[tokio::test]
 #[ignore = "requires explicit disposable Redis fixture"]
 async fn stale_device_link_cannot_be_written_after_retirement() {
-    use jacquard_oauth::authstore::ClientAuthStore;
+    
     let store = fixture::store().await;
     let r = request(CredentialRetention::Forbidden);
     store
@@ -533,7 +533,7 @@ async fn stale_device_link_cannot_be_written_after_retirement() {
 #[tokio::test]
 #[ignore = "requires explicit disposable Redis fixture"]
 async fn unreadable_session_candidate_does_not_become_false_other_active_session() {
-    use jacquard_oauth::authstore::ClientAuthStore;
+    
     let store = fixture::store().await;
     let r = request(CredentialRetention::Forbidden);
     store

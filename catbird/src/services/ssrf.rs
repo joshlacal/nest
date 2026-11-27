@@ -321,13 +321,12 @@ impl Default for HardenedHttpClient {
     }
 }
 
-impl jacquard_common::http_client::HttpClient for HardenedHttpClient {
-    type Error = HardenedHttpClientError;
+impl HardenedHttpClient {
 
-    async fn send_http(
+    pub async fn send_http(
         &self,
         request: http::Request<Vec<u8>>,
-    ) -> core::result::Result<http::Response<Vec<u8>>, Self::Error> {
+    ) -> core::result::Result<http::Response<Vec<u8>>, HardenedHttpClientError> {
         let (parts, body) = request.into_parts();
         let uri_str = parts.uri.to_string();
 
@@ -831,7 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_hardened_http_client_typed_errors_no_panic() {
-        use jacquard_common::http_client::HttpClient;
+
 
         let client = HardenedHttpClient::new(reqwest::Client::new());
 

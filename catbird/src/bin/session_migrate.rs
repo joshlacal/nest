@@ -836,7 +836,7 @@ async fn run_rekey(
                         failed += 1;
                     }
                     Ok((plain, _meta, _is_v1)) => {
-                        if serde_json::from_str::<jacquard_oauth::session::ClientSessionData>(
+                        if serde_json::from_str::<catbird::services::petrel_storage::ClientSessionData>(
                             &plain,
                         )
                         .is_ok()
@@ -853,7 +853,7 @@ async fn run_rekey(
                             };
                             let upgraded = upgrade_session_json(v);
                             let upgraded_str = serde_json::to_string(&upgraded)?;
-                            match serde_json::from_str::<jacquard_oauth::session::ClientSessionData>(
+                            match serde_json::from_str::<catbird::services::petrel_storage::ClientSessionData>(
                                 &upgraded_str,
                             ) {
                                 Ok(_) => {
@@ -960,7 +960,7 @@ async fn run_rekey(
         let upgraded = upgrade_session_json(json.clone());
         let json_str = serde_json::to_string(&upgraded)?;
         if let Err(e) =
-            serde_json::from_str::<jacquard_oauth::session::ClientSessionData>(&json_str)
+            serde_json::from_str::<catbird::services::petrel_storage::ClientSessionData>(&json_str)
         {
             eprintln!("rekey: '{k}' fails typed parse even after upgrade: {e}");
             failed += 1;
@@ -972,7 +972,7 @@ async fn run_rekey(
 
         if dry_run {
             if let Err(e) =
-                serde_json::from_slice::<jacquard_oauth::session::ClientSessionData>(&plain)
+                serde_json::from_slice::<catbird::services::petrel_storage::ClientSessionData>(&plain)
             {
                 eprintln!("typed-parse FAILS for {k}: {e}");
             }

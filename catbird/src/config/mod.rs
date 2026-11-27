@@ -966,11 +966,7 @@ impl AppConfig {
     }
 }
 
-/// Concrete Jacquard OAuth client type used throughout nest.
-pub type JacquardOAuthClient = jacquard_oauth::client::OAuthClient<
-    jacquard_identity::JacquardResolver<crate::services::HardenedHttpClient>,
-    crate::services::RedisAuthStore,
->;
+pub use crate::services::petrel_oauth::GatewayOAuth;
 
 /// Shared application state
 #[derive(Clone)]
@@ -981,9 +977,9 @@ pub struct AppState {
     pub redis: redis::aio::ConnectionManager,
     pub push_db: Option<Pool<Postgres>>,
     pub key_store: Option<Arc<crate::services::KeyStore>>,
-    pub jacquard_client: Option<Arc<JacquardOAuthClient>>,
+    pub oauth_client: Option<Arc<GatewayOAuth>>,
     /// Jacquard OAuth client for catmos-web
-    pub catmos_jacquard_client: Option<Arc<JacquardOAuthClient>>,
+    pub catmos_oauth_client: Option<Arc<GatewayOAuth>>,
     /// Scopes catmos-web asks for at sign-in (`CATMOS_OAUTH_SCOPES`).
     pub catmos_oauth_scopes: Vec<jacquard_oauth::scopes::Scope>,
     /// Scopes a catmos-web session may be upgraded to later
@@ -1112,8 +1108,8 @@ impl AppState {
             redis,
             push_db,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes,
             catmos_oauth_upgrade_scopes,
             trusted_proxies: parsed_trusted_proxies,
@@ -1141,10 +1137,10 @@ impl AppState {
             }
         }
         if let Some(ref key_store) = state.key_store {
-            match Self::init_jacquard(&state, key_store).await {
+            match Self::init_oauth(&state, key_store).await {
                 Ok((store, client)) => {
                     state.auth_store = Some(Arc::new(store));
-                    state.jacquard_client = Some(Arc::new(client));
+                    state.oauth_client = Some(Arc::new(client));
                     tracing::info!("Jacquard OAuthClient and RedisAuthStore initialized");
                 }
                 Err(e) => {
@@ -1162,16 +1158,14 @@ impl AppState {
                     .unwrap_or_else(|_| format!("{}/auth/callback", state.config.server.base_url));
                 let catmos_store = auth_store
                     .with_oauth_profile(crate::services::redis_auth_store::CATMOS_OAUTH_PROFILE);
-                match Self::build_jacquard_client(
-                    &state,
-                    key_store,
-                    &catmos_store,
+                match GatewayOAuth::new(
+                    catmos_store, key_store,
                     &catmos_client_id,
                     &catmos_redirect,
-                    &state.catmos_oauth_scopes,
+                    &state.catmos_oauth_upgrade_scopes.join(" "),
                 ) {
                     Ok(client) => {
-                        state.catmos_jacquard_client = Some(Arc::new(client));
+                        state.catmos_oauth_client = Some(Arc::new(client));
                         tracing::info!(
                             "Catmos Jacquard OAuthClient initialized (client_id={})",
                             catmos_client_id
@@ -1240,11 +1234,11 @@ impl AppState {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Select the `JacquardOAuthClient` owning a session profile (`"catbird"` vs `"catmos"`).
-    pub fn oauth_client_for_profile(&self, profile: &str) -> Option<&Arc<JacquardOAuthClient>> {
+    /// Select the `GatewayOAuth` owning a session profile (`"catbird"` vs `"catmos"`).
+    pub fn oauth_client_for_profile(&self, profile: &str) -> Option<&Arc<GatewayOAuth>> {
         match profile.trim() {
-            "catmos" | "catmos-web" => self.catmos_jacquard_client.as_ref(),
-            _ => self.jacquard_client.as_ref(),
+            "catmos" | "catmos-web" => self.catmos_oauth_client.as_ref(),
+            _ => self.oauth_client.as_ref(),
         }
     }
 
@@ -1347,131 +1341,20 @@ impl AppState {
     }
 
     /// Build the Jacquard RedisAuthStore and OAuthClient from current state.
-    async fn init_jacquard(
+    async fn init_oauth(
         state: &AppState,
         key_store: &crate::services::KeyStore,
-    ) -> Result<(crate::services::RedisAuthStore, JacquardOAuthClient), anyhow::Error> {
-        use jacquard_oauth::atproto::AtprotoClientMetadata;
-        use jacquard_oauth::scopes::{Scope, Scopes};
-        use jacquard_oauth::session::ClientData;
+    ) -> anyhow::Result<(crate::services::RedisAuthStore, GatewayOAuth)> {
         let store = crate::services::RedisAuthStore::new(
-            state.redis.clone(),
-            state.config.redis.key_prefix.clone(),
-            state.config.redis.session_ttl_seconds,
-            state.session_encryption_key,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to initialize RedisAuthStore: {e}"))?;
-
-        let keyset = key_store.to_jacquard_keyset()?;
-        // Build AtprotoClientMetadata for confidential client
-        let client_id =
-            jacquard_common::deps::fluent_uri::Uri::parse(state.config.oauth.client_id.as_str())
-                .map_err(|e| anyhow::anyhow!("Invalid client_id URI: {e:?}"))?
-                .to_owned();
-        let redirect_uri =
-            jacquard_common::deps::fluent_uri::Uri::parse(state.config.oauth.redirect_uri.as_str())
-                .map_err(|e| anyhow::anyhow!("Invalid redirect_uri: {e:?}"))?
-                .to_owned();
-        let jwks_uri = jacquard_common::deps::fluent_uri::Uri::parse(
-            format!(
-                "{}/.well-known/jwks.json",
-                state.config.server.base_url.trim_end_matches('/')
-            )
-            .as_str(),
-        )
-        .map_err(|e| anyhow::anyhow!("Invalid jwks_uri: {e:?}"))?
-        .to_owned();
-
-        let scopes: Vec<Scope> = state
-            .config
-            .oauth
-            .max_scopes
-            .iter()
-            .map(|s| {
-                Scope::parse(s)
-                    .map(|sc: Scope<smol_str::SmolStr>| sc.into_static())
-                    .map_err(|e| anyhow::anyhow!("Invalid OAuth max_scope '{s}': {e:?}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let scopes = Scopes::from_scopes(scopes.into_iter().map(|s| s.convert()))
-            .map_err(|e| anyhow::anyhow!("Invalid scopes: {e:?}"))?;
-        let metadata = AtprotoClientMetadata::new(vec![redirect_uri], client_id, Some(scopes))
-            .with_jwks_uri(jwks_uri);
-
-        let client_data = ClientData::new(Some(keyset), metadata);
-        let resolver = Self::build_resolver();
-        let client = JacquardOAuthClient::new_from_resolver(store.clone(), resolver, client_data);
-
+            state.redis.clone(), state.config.redis.key_prefix.clone(),
+            state.config.redis.session_ttl_seconds, state.session_encryption_key,
+        )?;
+        let oauth = &state.config.oauth;
+        let client = GatewayOAuth::new(store.clone(), key_store, &oauth.client_id,
+            &oauth.redirect_uri, &oauth.max_scopes.join(" "))?;
         Ok((store, client))
     }
 
-    /// Build a client whose PAR requests exactly `scopes`, reusing an existing
-    /// `RedisAuthStore` so a later callback resolves through any client backed by
-    /// the same store.
-    pub(crate) fn build_jacquard_client(
-        state: &AppState,
-        key_store: &crate::services::KeyStore,
-        existing_store: &crate::services::RedisAuthStore,
-        client_id_str: &str,
-        redirect_uri_str: &str,
-        scopes: &[jacquard_oauth::scopes::Scope],
-    ) -> Result<JacquardOAuthClient, anyhow::Error> {
-        use jacquard_oauth::atproto::AtprotoClientMetadata;
-        use jacquard_oauth::scopes::Scopes;
-        use jacquard_oauth::session::ClientData;
-
-        let keyset = key_store.to_jacquard_keyset()?;
-
-        let client_id = jacquard_common::deps::fluent_uri::Uri::parse(client_id_str)
-            .map_err(|e| anyhow::anyhow!("Invalid client_id URI: {e:?}"))?
-            .to_owned();
-        let redirect_uri = jacquard_common::deps::fluent_uri::Uri::parse(redirect_uri_str)
-            .map_err(|e| anyhow::anyhow!("Invalid redirect_uri: {e:?}"))?
-            .to_owned();
-        let jwks_uri = jacquard_common::deps::fluent_uri::Uri::parse(
-            format!(
-                "{}/.well-known/jwks.json",
-                state.config.server.base_url.trim_end_matches('/')
-            )
-            .as_str(),
-        )
-        .map_err(|e| anyhow::anyhow!("Invalid jwks_uri: {e:?}"))?
-        .to_owned();
-
-        if scopes.is_empty() {
-            return Err(anyhow::anyhow!(
-                "Refusing to build an OAuth client with an empty scope set"
-            ));
-        }
-        let scopes = Scopes::from_scopes(scopes.iter().cloned().map(|s| s.convert()))
-            .map_err(|e| anyhow::anyhow!("Invalid scopes: {e:?}"))?;
-        let metadata = AtprotoClientMetadata::new(vec![redirect_uri], client_id, Some(scopes))
-            .with_jwks_uri(jwks_uri);
-
-        let client_data = ClientData::new(Some(keyset), metadata);
-        let resolver = Self::build_resolver();
-        let client =
-            JacquardOAuthClient::new_from_resolver(existing_store.clone(), resolver, client_data);
-
-        Ok(client)
-    }
-
-    /// Build a JacquardResolver with DNS enabled but no in-memory cache.
-    ///
-    /// Nest handles low-volume OAuth login flows where correctness matters more
-    /// than saving a PLC directory lookup. Caching with time-to-idle TTLs caused
-    /// stale identity data to persist indefinitely when users retried login.
-    pub(crate) fn build_resolver(
-    ) -> jacquard_identity::JacquardResolver<crate::services::HardenedHttpClient> {
-        let resolver_client = crate::services::build_hardened_http_client()
-            .expect("Failed to build hardened HTTP client for identity resolver");
-        let hardened_client = crate::services::HardenedHttpClient::new(resolver_client);
-        let resolver = jacquard_identity::JacquardResolver::new(
-            hardened_client,
-            jacquard_identity::resolver::ResolverOptions::default(),
-        );
-        resolver.with_system_dns()
-    }
 }
 
 #[cfg(test)]

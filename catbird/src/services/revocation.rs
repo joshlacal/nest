@@ -11,11 +11,11 @@
 
 use std::sync::Arc;
 
-use jacquard_oauth::request::{revoke, OAuthMetadata};
-use jacquard_oauth::session::ClientSessionData;
+
+use crate::services::petrel_storage::ClientSessionData;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppState, JacquardOAuthClient};
+use crate::config::{AppState, GatewayOAuth};
 use crate::services::redis_crypto::{
     open_v2_with_metadata, seal_v2_with_metadata, EnvelopeMetadata,
 };
@@ -44,39 +44,25 @@ pub enum RevokeOutcome {
 /// record either way, and a refresh token stays resolvable after the access token
 /// expires. Unlike `OAuthSession::logout`, a failed revocation is reported, not ignored.
 pub async fn revoke_upstream(
-    client: &JacquardOAuthClient,
+    client: &GatewayOAuth,
     session: &mut ClientSessionData,
 ) -> RevokeOutcome {
-    let meta = match OAuthMetadata::new(
-        client.client.as_ref(),
-        &client.registry.client_data,
-        session,
-    )
-    .await
-    {
-        Ok(meta) => meta,
-        Err(e) => return RevokeOutcome::Failed(format!("authorization server metadata: {e}")),
-    };
-    if meta.server_metadata.revocation_endpoint.is_none() {
+    if session.authserver_revocation_endpoint.is_none() {
         return RevokeOutcome::NoRevocationEndpoint;
     }
-    let token = session
-        .token_set
-        .refresh_token
-        .as_ref()
-        .map(|t| t.to_string())
-        .unwrap_or_else(|| session.token_set.access_token.to_string());
-    match revoke(
-        client.client.as_ref(),
-        &mut session.dpop_data,
-        &token,
-        &meta,
-    )
-    .await
-    {
-        Ok(()) => RevokeOutcome::Revoked,
-        Err(e) if e.to_string() == "http status: 200 OK" => RevokeOutcome::Revoked,
-        Err(e) => RevokeOutcome::Failed(format!("revocation request: {e}")),
+    let result: anyhow::Result<bool> = async {
+        // Logout retires the Redis session before contacting the provider.
+        // Only the sealed, receipt-owned grant may be used for this request.
+        let (record, scalar) = session.to_petrel(chrono::Utc::now().timestamp().try_into()?)?;
+        let store = petrel::storage::SessionStore::new(
+            Arc::new(petrel::storage::MemorySecretStore::new()), "revocation")?;
+        store.save_dpop_key(&record.dpop_key_id, &scalar).await?;
+        store.save_session(&record).await?;
+        Ok(client.client(store)?.revoke_session(&session.account_did).await?)
+    }.await;
+    match result {
+        Ok(true) => RevokeOutcome::Revoked,
+        _ => RevokeOutcome::Failed("authorization server did not confirm revocation".into()),
     }
 }
 
@@ -201,9 +187,9 @@ pub(crate) mod tests {
     const KEY: [u8; 32] = [7u8; 32];
 
     pub(crate) fn session(did_str: &str, sid: &str) -> ClientSessionData {
-        use jacquard_oauth::session::DpopClientData;
-        use jacquard_oauth::types::{OAuthTokenType, TokenSet};
-        let did = jacquard_common::types::did::Did::new_owned(did_str.to_string()).unwrap();
+        use crate::services::petrel_storage::DpopClientData;
+        use crate::services::petrel_storage::{OAuthTokenType, TokenSet};
+        let did = petrel_core::Did::parse(did_str.to_string()).unwrap();
         let dpop_key: jose_jwk::Key = serde_json::from_value(serde_json::json!({
             "kty": "EC",
             "crv": "P-256",
@@ -215,13 +201,13 @@ pub(crate) mod tests {
         ClientSessionData {
             account_did: did.clone(),
             session_id: sid.to_string().into(),
-            host_url: jacquard_common::deps::fluent_uri::Uri::parse("https://pds.example")
+            host_url: url::Url::parse("https://pds.example")
                 .unwrap()
                 .to_owned(),
             authserver_url: "https://auth.example".to_string().into(),
             authserver_token_endpoint: "".into(),
             authserver_revocation_endpoint: None,
-            scopes: jacquard_oauth::scopes::Scopes::new(smol_str::SmolStr::new_static("atproto"))
+            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto")
                 .unwrap(),
             dpop_data: DpopClientData {
                 dpop_key,

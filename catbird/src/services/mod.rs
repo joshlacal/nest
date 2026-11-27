@@ -14,6 +14,8 @@ pub mod login_sync;
 pub mod logout_cleanup;
 mod mls_auth;
 pub mod oauth_authorize;
+pub mod petrel_oauth;
+pub mod petrel_storage;
 pub mod oauth_upgrade;
 pub mod push;
 pub(crate) mod redis_auth_store;

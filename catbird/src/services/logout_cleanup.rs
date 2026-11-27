@@ -7,7 +7,7 @@
 //! Neither a receipt UUID nor a DID alone authorizes a retry; the receipt is bound
 //! to the original bearer HMAC.
 use async_trait::async_trait;
-use jacquard_oauth::session::ClientSessionData;
+use crate::services::petrel_storage::ClientSessionData;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -986,16 +986,6 @@ impl CleanupEffects for NestCleanupEffects<'_> {
         let Some(client) = self.state.oauth_client_for_profile(&self.oauth_profile) else {
             return RevokeOutcome::Failed("OAuth client unavailable".into());
         };
-        // Evict the cached object after local retirement. It cannot refresh an
-        // absent/tombstoned store entry, and no raw bearer is retained in receipt.
-        if client
-            .registry
-            .del(&grant.account_did, grant.session_id.as_str())
-            .await
-            .is_err()
-        {
-            return RevokeOutcome::Failed("OAuth cache retirement not confirmed".into());
-        }
         with_revocation_deadline(
             crate::services::revocation::revoke_upstream(client, grant),
             PROVIDER_REVOKE_DEADLINE,
@@ -1172,15 +1162,6 @@ pub async fn run_runtime_cleanup(
         let attempt = backend
             .begin_or_resume(request, chrono::Utc::now().timestamp())
             .await?;
-        if let Some(client) = state.oauth_client_for_profile(&oauth_profile) {
-            let did = jacquard_common::types::did::Did::new(attempt.journal.target.did.as_str())
-                .map_err(|_| CleanupError::ReceiptConflict)?;
-            client
-                .registry
-                .del(&did, &request.bearer)
-                .await
-                .map_err(|_| CleanupError::StorageUnavailable)?;
-        }
         continue_cleanup(
             &backend,
             &NestCleanupEffects {

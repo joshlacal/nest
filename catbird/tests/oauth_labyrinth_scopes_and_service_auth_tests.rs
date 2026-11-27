@@ -23,7 +23,7 @@ use axum::{
 };
 use base64::Engine;
 use chrono::Utc;
-use jacquard_common::types::did::Did;
+use petrel_core::Did;
 use jacquard_identity::{
     resolver::{PlcSource, ResolverOptions},
     JacquardResolver,
@@ -43,8 +43,8 @@ use wiremock::{
 };
 
 use catbird::{
-    config::{AppConfig, AppState, JacquardOAuthClient},
-    middleware::JacquardDpopData,
+    config::{AppConfig, AppState, GatewayOAuth},
+    middleware::SessionDpopData,
     models::{CatbirdSession, ALLOWLISTED_UPGRADE_SCOPES},
     routes::atproto::create_router,
     services::{
@@ -78,11 +78,11 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgED1AAgC7Fc9kPh5T
 gbGGr0pN+oSing7cZ0169JaRHTNh+0LNQXrFobInX6cj95FzEdRyT4T3
 -----END PRIVATE KEY-----"#;
 
-fn test_dpop_data() -> JacquardDpopData {
+fn test_dpop_data() -> SessionDpopData {
     let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
     let crypto_key = jose_jwk::crypto::Key::from(secret_key);
     let dpop_key = jose_jwk::Key::from(&crypto_key);
-    JacquardDpopData {
+    SessionDpopData {
         dpop_key,
         dpop_host_nonce: String::new(),
     }
@@ -106,8 +106,8 @@ async fn base_test_state(config: AppConfig) -> Arc<AppState> {
         redis,
         push_db: None,
         key_store: None,
-        jacquard_client: None,
-        catmos_jacquard_client: None,
+        oauth_client: None,
+        catmos_oauth_client: None,
         catmos_oauth_scopes: vec![],
         catmos_oauth_upgrade_scopes: vec![],
         trusted_proxies: vec![],
@@ -319,7 +319,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
         resolver_opts,
     );
     let oauth_client =
-        JacquardOAuthClient::new_from_resolver(auth_store.clone(), resolver, client_data);
+        GatewayOAuth::new_from_resolver(auth_store.clone(), resolver, client_data);
 
     let _auth_url = catbird::services::oauth_authorize::start_auth_with_raw_scopes(
         &oauth_client,
@@ -364,7 +364,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
         &auth_store,
         Some(DEFAULT_UPGRADE_CALLBACK_URL.to_string()),
     );
-    let did = Did::new_owned(user_did.to_string()).unwrap();
+    let did = Did::parse(user_did.to_string()).unwrap();
     let dpop_jwk: jose_jwk::Key = serde_json::from_value(json!({
         "kty": "EC",
         "crv": "P-256",
@@ -376,7 +376,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
     let session = |session_id: &str, scopes: &[String]| ClientSessionData {
         account_did: did.clone(),
         session_id: session_id.to_string().into(),
-        host_url: jacquard_common::deps::fluent_uri::Uri::parse(origin.as_str())
+        host_url: url::Url::parse(origin.as_str())
             .unwrap()
             .to_owned(),
         authserver_url: origin.clone().into(),
@@ -748,8 +748,8 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
         redis,
         push_db: Some(pool),
         key_store: None,
-        jacquard_client: None,
-        catmos_jacquard_client: None,
+        oauth_client: None,
+        catmos_oauth_client: None,
         catmos_oauth_scopes: vec![],
         catmos_oauth_upgrade_scopes: vec![],
         trusted_proxies: vec![],

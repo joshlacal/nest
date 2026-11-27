@@ -23,15 +23,15 @@ use axum::http::StatusCode;
 use axum_test::{TestResponse, TestServer};
 use base64::Engine;
 use chrono::Utc;
-use jacquard_common::types::did::Did;
+use petrel_core::Did;
 use jacquard_common::IntoStatic;
 use jacquard_identity::resolver::{PlcSource, ResolverOptions};
 use jacquard_identity::JacquardResolver;
 use jacquard_oauth::atproto::{AtprotoClientMetadata, GrantType};
-use jacquard_oauth::authstore::ClientAuthStore;
+
 use jacquard_oauth::scopes::{IdentityScope, Scope, Scopes, TransitionScope};
-use jacquard_oauth::session::{ClientData, ClientSessionData, DpopClientData};
-use jacquard_oauth::types::{OAuthTokenType, TokenSet};
+use catbird::services::petrel_storage::{ClientData, ClientSessionData, DpopClientData};
+use catbird::services::petrel_storage::{OAuthTokenType, TokenSet};
 use serde_json::{json, Value};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::ContainerAsync;
@@ -42,7 +42,7 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request as WiremockRequest, ResponseTemplate};
 
-use catbird::config::{AppConfig, AppState, JacquardOAuthClient};
+use catbird::config::{AppConfig, AppState, GatewayOAuth};
 use catbird::models::{ALLOWLISTED_UPGRADE_SCOPES, FIXED_UPGRADE_CALLBACK_URL};
 use catbird::routes::atproto::create_router;
 use catbird::services::{
@@ -82,7 +82,7 @@ fn create_test_session_data_with_pds(
     scopes: Vec<Scope>,
     pds_url: &str,
 ) -> ClientSessionData {
-    let did = Did::new_owned(did_str.to_string()).expect("valid DID");
+    let did = Did::parse(did_str.to_string()).expect("valid DID");
     let scopes_obj =
         jacquard_oauth::scopes::Scopes::from_scopes(scopes.into_iter().map(|s| s.convert()))
             .expect("valid scopes");
@@ -90,7 +90,7 @@ fn create_test_session_data_with_pds(
     ClientSessionData {
         account_did: did.clone(),
         session_id: session_id.to_string().into(),
-        host_url: jacquard_common::deps::fluent_uri::Uri::parse(pds_url)
+        host_url: url::Url::parse(pds_url)
             .expect("valid PDS URI")
             .to_owned(),
         authserver_url: pds_url.to_string().into(),
@@ -508,8 +508,8 @@ async fn setup_test_server_with_resolver(
             ResolverOptions::default(),
         )
     });
-    let jacquard_client = JacquardOAuthClient::new_from_resolver(store, resolver, client_data);
-    state_obj.jacquard_client = Some(Arc::new(jacquard_client));
+    let oauth_client = GatewayOAuth::new_from_resolver(store, resolver, client_data);
+    state_obj.oauth_client = Some(Arc::new(oauth_client));
 
     let state = Arc::new(state_obj);
     let app = create_router(state.clone()).with_state(state.clone());
@@ -1808,14 +1808,14 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
     let catmos_md =
         AtprotoClientMetadata::new(vec![catmos_redirect], catmos_cid, Some(catmos_scopes))
             .with_jwks_uri(jwks_uri);
-    let catmos_client = JacquardOAuthClient::new_from_resolver(
+    let catmos_client = GatewayOAuth::new_from_resolver(
         catmos_store.clone(),
         build_mock_resolver(&mock),
         ClientData::new(keyset, catmos_md),
     );
 
     let mut state_clone: AppState = (*base_state).clone();
-    state_clone.catmos_jacquard_client = Some(Arc::new(catmos_client));
+    state_clone.catmos_oauth_client = Some(Arc::new(catmos_client));
     state_clone.catmos_oauth_scopes = catmos_scopes_vec;
     let state = Arc::new(state_clone);
     let app = create_router(state.clone()).with_state(state.clone());
@@ -1826,13 +1826,13 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
         state
             .oauth_client_for_profile("catmos")
             .expect("catmos client"),
-        state.catmos_jacquard_client.as_ref().unwrap()
+        state.catmos_oauth_client.as_ref().unwrap()
     ));
     assert!(Arc::ptr_eq(
         state
             .oauth_client_for_profile("catbird")
             .expect("catbird client"),
-        state.jacquard_client.as_ref().unwrap()
+        state.oauth_client.as_ref().unwrap()
     ));
 
     let legacy_session_id = Uuid::new_v4().to_string();
@@ -1868,7 +1868,7 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
         "Legacy sessions without oauth_profile field must default to 'catbird'"
     );
 
-    // 2. Seed an expired catmos session so auth_middleware refreshes it via catmos_jacquard_client
+    // 2. Seed an expired catmos session so auth_middleware refreshes it via catmos_oauth_client
     let catmos_session_id = Uuid::new_v4().to_string();
     let mut catmos_session_data = create_test_session_data_with_pds(
         &catmos_session_id,

@@ -123,7 +123,7 @@ pub(crate) async fn poll_account_with_session(
     rate_budget: &PdsRateBudget,
     row: &ChatPollRow,
     session: &crate::models::CatbirdSession,
-    dpop: &crate::middleware::JacquardDpopData,
+    dpop: &crate::middleware::SessionDpopData,
     session_id: &str,
     auth_generation: i64,
     prime_start: std::time::Instant,
@@ -288,9 +288,6 @@ pub(crate) async fn poll_account_with_session(
                     next_nonce,
                 } => {
                     if next_nonce != dpop_nonce {
-                        if let Some(n) = &next_nonce {
-                            persist_host_nonce(state, &row.account_did, session_id, n).await;
-                        }
                     }
 
                     tracing::warn!(
@@ -312,9 +309,6 @@ pub(crate) async fn poll_account_with_session(
                     next_nonce,
                 } => {
                     if next_nonce != dpop_nonce {
-                        if let Some(n) = &next_nonce {
-                            persist_host_nonce(state, &row.account_did, session_id, n).await;
-                        }
                     }
 
                     tracing::warn!(
@@ -335,9 +329,6 @@ pub(crate) async fn poll_account_with_session(
                     page_done,
                 } => {
                     if next_nonce != dpop_nonce {
-                        if let Some(n) = &next_nonce {
-                            persist_host_nonce(state, &row.account_did, session_id, n).await;
-                        }
                         dpop_nonce = next_nonce;
                     }
 
@@ -404,9 +395,6 @@ pub(crate) async fn poll_account_with_session(
             next_nonce,
         } => {
             if next_nonce != dpop_nonce {
-                if let Some(n) = &next_nonce {
-                    persist_host_nonce(state, &row.account_did, session_id, n).await;
-                }
             }
             tracing::warn!(
                 did = %row.account_did,
@@ -426,9 +414,6 @@ pub(crate) async fn poll_account_with_session(
             next_nonce,
         } => {
             if next_nonce != dpop_nonce {
-                if let Some(n) = &next_nonce {
-                    persist_host_nonce(state, &row.account_did, session_id, n).await;
-                }
             }
             (status, body, next_nonce)
         }
@@ -579,7 +564,7 @@ async fn send_get_log_request(
     client: &crate::services::AtProtoClient,
     state: &Arc<AppState>,
     session: &crate::models::CatbirdSession,
-    dpop: &crate::middleware::JacquardDpopData,
+    dpop: &crate::middleware::SessionDpopData,
     url: &str,
     nonce: Option<String>,
     max_bytes: usize,
@@ -683,7 +668,7 @@ async fn send_get_log_request(
 async fn fetch_log_page(
     state: &Arc<AppState>,
     session: &crate::models::CatbirdSession,
-    dpop: &crate::middleware::JacquardDpopData,
+    dpop: &crate::middleware::SessionDpopData,
     cursor: Option<&str>,
     nonce_hint: Option<&str>,
     rate_budget: &PdsRateBudget,
@@ -806,58 +791,6 @@ async fn fetch_log_page(
         body: body.to_vec(),
         next_nonce: nonce_hint.map(str::to_string),
     })
-}
-
-/// Persist a freshly-issued DPoP host nonce back to the Jacquard session
-/// registry so the next poll cycle for this account starts with a valid
-/// nonce instead of paying the `use_dpop_nonce` round trip again. Best
-/// effort: on failure the next cycle just repeats the retry-once dance in
-/// `fetch_log_page`.
-async fn persist_host_nonce(
-    state: &Arc<AppState>,
-    account_did: &str,
-    session_id: &str,
-    nonce: &str,
-) {
-    use jacquard_common::types::did::Did;
-
-    let profile = state.session_oauth_profile(account_did, session_id).await;
-    let Some(jacquard_client) = state.oauth_client_for_profile(&profile) else {
-        return;
-    };
-
-    let did = match Did::new(account_did) {
-        Ok(did) => did,
-        Err(err) => {
-            tracing::debug!(
-                did = %account_did,
-                error = %err,
-                "Chat poll: invalid DID, skipping DPoP nonce persist"
-            );
-            return;
-        }
-    };
-
-    let mut session_data = match jacquard_client.registry.get(&did, session_id, false).await {
-        Ok(data) => data,
-        Err(err) => {
-            tracing::debug!(
-                did = %account_did,
-                error = %err,
-                "Chat poll: failed to load session for DPoP nonce persist"
-            );
-            return;
-        }
-    };
-
-    session_data.dpop_data.dpop_host_nonce = nonce.to_string().into();
-    if let Err(err) = jacquard_client.registry.set(session_data).await {
-        tracing::debug!(
-            did = %account_did,
-            error = %err,
-            "Chat poll: failed to persist DPoP host nonce"
-        );
-    }
 }
 
 /// Whether a CreateMessage at `rev` should trigger a push, given the
@@ -1383,8 +1316,8 @@ mod tests {
             redis,
             push_db: None,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -1415,7 +1348,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -1514,8 +1447,8 @@ mod tests {
             redis,
             push_db: None,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -1546,7 +1479,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -1611,8 +1544,8 @@ mod tests {
             redis,
             push_db: None,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -1643,7 +1576,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -1695,8 +1628,8 @@ mod tests {
             redis,
             push_db: None,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -1713,7 +1646,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -1968,8 +1901,8 @@ mod tests {
             redis,
             push_db: Some(pool.clone()),
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -2021,7 +1954,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -2191,8 +2124,8 @@ mod tests {
             redis,
             push_db: None,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -2223,7 +2156,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -2286,8 +2219,8 @@ mod tests {
             redis,
             push_db: None,
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -2318,7 +2251,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };
@@ -2404,8 +2337,8 @@ mod tests {
             redis,
             push_db: Some(pool.clone()),
             key_store: None,
-            jacquard_client: None,
-            catmos_jacquard_client: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
@@ -2457,7 +2390,7 @@ mod tests {
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);
         let dpop_key = jose_jwk::Key::from(&crypto_key);
-        let dpop_data = crate::middleware::JacquardDpopData {
+        let dpop_data = crate::middleware::SessionDpopData {
             dpop_key,
             dpop_host_nonce: String::new(),
         };

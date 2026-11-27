@@ -18,7 +18,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use jacquard_oauth::scopes::Scope;
-use jacquard_oauth::session::ClientSessionData;
+use crate::services::petrel_storage::ClientSessionData;
 use rand::RngCore;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
@@ -1078,8 +1078,7 @@ impl OAuthUpgradeService {
         // Require session_data.scopes agrees with the passed grants. The session's scopes
         // are the server's own writing too, so they are read the same way.
         let mut session_scopes = Vec::new();
-        for s in session_data.scopes.iter() {
-            let spelling = s.to_string_normalized();
+        for spelling in session_data.scopes.raw_scopes() {
             let parsed = parse_server_scope(spelling.as_str()).ok_or_else(|| {
                 UpgradeError::ScopeDowngrade(format!(
                     "invalid or unparseable session scope: {spelling}"
@@ -2519,8 +2518,8 @@ mod tests {
 #[cfg(test)]
 mod disposable_fence_tests {
     use super::*;
-    use jacquard_oauth::session::DpopClientData;
-    use jacquard_oauth::types::{OAuthTokenType, TokenSet};
+    use crate::services::petrel_storage::DpopClientData;
+    use crate::services::petrel_storage::{OAuthTokenType, TokenSet};
     use std::collections::BTreeSet;
 
     const KEY: [u8; 32] = [0x24; 32];
@@ -2633,7 +2632,7 @@ mod disposable_fence_tests {
     }
 
     fn grant(bearer: &str) -> ClientSessionData {
-        let did = jacquard_common::types::did::Did::new_owned(DID.to_string()).unwrap();
+        let did = petrel_core::Did::parse(DID.to_string()).unwrap();
         let dpop_key: jose_jwk::Key = serde_json::from_value(serde_json::json!({
             "kty":"EC", "crv":"P-256", "x":"f83OJ3D2xFMTbKEBaGizdGlIUKEWx5q15odEB00stfg",
             "y":"x_daaqundbgUvJV358vRBgULGnpH7aRFZZDYyEiNg2g", "d":"jpsQnnGQmL-YxOmH1UmOBHg10OJ45DBTWh0n52qxzMQ"
@@ -2641,13 +2640,13 @@ mod disposable_fence_tests {
         ClientSessionData {
             account_did: did.clone(),
             session_id: bearer.to_owned().into(),
-            host_url: jacquard_common::deps::fluent_uri::Uri::parse("http://127.0.0.1:9")
+            host_url: url::Url::parse("http://127.0.0.1:9")
                 .unwrap()
                 .to_owned(),
             authserver_url: "http://127.0.0.1:9".into(),
             authserver_token_endpoint: "".into(),
             authserver_revocation_endpoint: None,
-            scopes: jacquard_oauth::scopes::Scopes::new(smol_str::SmolStr::new_static("atproto"))
+            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto")
                 .unwrap(),
             dpop_data: DpopClientData {
                 dpop_key,
