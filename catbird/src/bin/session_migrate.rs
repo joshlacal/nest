@@ -835,7 +835,7 @@ async fn run_rekey(
             && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
     }
 
-    /// Upgrade legacy session JSON shapes to the current jacquard schema:
+    /// Upgrade legacy session JSON shapes to the v2 rollback schema:
     /// `scopes` was serialized as an array of strings; it is now a single
     /// space-delimited string.
     fn upgrade_session_json(mut v: serde_json::Value) -> serde_json::Value {
@@ -909,9 +909,9 @@ async fn run_rekey(
                         failed += 1;
                     }
                     Ok((plain, _meta, _is_v1)) => {
-                        if serde_json::from_str::<catbird::services::petrel_storage::ClientSessionData>(
-                            &plain,
-                        )
+                        if serde_json::from_str::<
+                            catbird::services::petrel_storage::ClientSessionData,
+                        >(&plain)
                         .is_ok()
                         {
                             skipped += 1;
@@ -926,9 +926,10 @@ async fn run_rekey(
                             };
                             let upgraded = upgrade_session_json(v);
                             let upgraded_str = serde_json::to_string(&upgraded)?;
-                            match serde_json::from_str::<catbird::services::petrel_storage::ClientSessionData>(
-                                &upgraded_str,
-                            ) {
+                            match serde_json::from_str::<
+                                catbird::services::petrel_storage::ClientSessionData,
+                            >(&upgraded_str)
+                            {
                                 Ok(_) => {
                                     if dry_run {
                                         println!("would upgrade payload of {k} (ttl {ttl})");
@@ -1044,8 +1045,9 @@ async fn run_rekey(
             .map_err(|e| anyhow::anyhow!("rekey: reseal failed for '{k}': {e}"))?;
 
         if dry_run {
-            if let Err(e) =
-                serde_json::from_slice::<catbird::services::petrel_storage::ClientSessionData>(&plain)
+            if let Err(e) = serde_json::from_slice::<
+                catbird::services::petrel_storage::ClientSessionData,
+            >(&plain)
             {
                 eprintln!("typed-parse FAILS for {k}: {e}");
             }

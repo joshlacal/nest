@@ -118,7 +118,7 @@ impl Fixture {
         eprintln!("Baseline regression fixture retained in disposable cluster: {name}");
         let auth_store = cleanup_auth::store().await;
         let bearer = Uuid::new_v4().to_string();
-        
+
         auth_store
             .upsert_session(cleanup_auth::grant(DID, &bearer, "http://127.0.0.1:9"))
             .await

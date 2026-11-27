@@ -2,7 +2,7 @@
 //!
 //! Handles communication with ATProto PDS servers, including:
 //! - Request proxying with DPoP nonce retry
-//! - DPoP proof generation via Jacquard
+//! - DPoP proof generation via Petrel
 
 use super::ssrf::validate_pds_url;
 use crate::config::AppState;
@@ -814,13 +814,22 @@ impl AtProtoClient {
             .map_err(|e| AppError::Crypto(e.to_string()))?;
         let method = http::Method::from_bytes(method.as_bytes())
             .map_err(|_| AppError::Internal("Invalid proxy method".into()))?;
-        let target = url::Url::parse(url)
-            .map_err(|_| AppError::Internal("Invalid proxy target".into()))?;
-        let now = chrono::Utc::now().timestamp().try_into()
+        let target =
+            url::Url::parse(url).map_err(|_| AppError::Internal("Invalid proxy target".into()))?;
+        let now = chrono::Utc::now()
+            .timestamp()
+            .try_into()
             .map_err(|_| AppError::Internal("Invalid system time".into()))?;
         let dpop_proof = petrel::oauth::dpop_proof(
-            &signer, &method, &target, now, Some(&session.access_token), nonce.as_deref()
-        ).await.map_err(|e| AppError::Crypto(format!("DPoP proof failed: {e}")))?;
+            &signer,
+            &method,
+            &target,
+            now,
+            Some(&session.access_token),
+            nonce.as_deref(),
+        )
+        .await
+        .map_err(|e| AppError::Crypto(format!("DPoP proof failed: {e}")))?;
 
         let auth_value = format!("DPoP {}", session.access_token);
         headers.insert(

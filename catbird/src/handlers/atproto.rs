@@ -216,7 +216,7 @@ pub async fn login(
             .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?
     };
 
-    // Generate a clean UUID for the OAuth state (= Jacquard session_id).
+    // Generate a correlation ID for this login before Petrel creates its single-use state.
     let session_nonce = uuid::Uuid::new_v4().to_string();
 
     // Persist versioned AES-GCM-encrypted flow record under v2 prefix keyed by HMAC/state fingerprint
@@ -319,10 +319,13 @@ pub async fn oauth_callback(
 ) -> AppResult<(CookieJar, Response)> {
     tracing::info!("OAuth callback received");
 
-    let store = state.auth_store.as_ref()
+    let store = state
+        .auth_store
+        .as_ref()
         .ok_or_else(|| AppError::Internal("OAuth session store unavailable".into()))?;
     let wire_state = callback.state;
-    callback.state = crate::services::petrel_oauth::callback_route(store, &wire_state).await
+    callback.state = crate::services::petrel_oauth::callback_route(store, &wire_state)
+        .await
         .map_err(|_| AppError::AuthTemporarilyUnavailable("OAuth store unavailable".into()))?
         .ok_or_else(|| AppError::Unauthorized("OAuth session expired or invalid".into()))?;
 
@@ -582,10 +585,13 @@ pub async fn oauth_callback(
             .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?
     };
 
-    let session_data = match oauth_client.complete(&callback.state, &wire_state, &code, callback.iss.as_deref()).await {
+    let session_data = match oauth_client
+        .complete(&callback.state, &wire_state, &code, callback.iss.as_deref())
+        .await
+    {
         Ok(session) => session,
         Err(e) => {
-            tracing::error!(error = %e, "OAuth OAuth callback exchange failed");
+            tracing::error!(error = %e, "OAuth callback exchange failed");
             // Release claim on transient token failure, but retain flow record state for retry
             let _ = redis::cmd("DEL")
                 .arg(&claim_key)
@@ -597,7 +603,7 @@ pub async fn oauth_callback(
         }
     };
 
-    // Jacquard stores the session in RedisAuthStore automatically.
+    // The completed login has installed its gateway session.
     // Extract session_id, DID, and host_url (PDS URL).
     let did = session_data.account_did.as_str().to_string();
     let session_id = session_data.session_id.to_string();
@@ -823,7 +829,10 @@ async fn handle_upgrade_callback(
         .oauth_client_for_profile(&flow_profile)
         .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?;
 
-    let session_data = match oauth_client.complete(&callback.state, &wire_state, &code, callback.iss.as_deref()).await {
+    let session_data = match oauth_client
+        .complete(&callback.state, &wire_state, &code, callback.iss.as_deref())
+        .await
+    {
         Ok(session) => session,
         Err(e) => {
             tracing::error!(error = %e, "OAuth callback failed for upgrade");
@@ -850,10 +859,9 @@ async fn handle_upgrade_callback(
 
     let granted_scopes = session_data
         .scopes
-        .raw_scopes().iter()
-        .map(|s| {
-            crate::services::oauth_upgrade::server_scope_spelling(s.as_str())
-        })
+        .raw_scopes()
+        .iter()
+        .map(|s| crate::services::oauth_upgrade::server_scope_spelling(s.as_str()))
         .collect::<Vec<_>>();
 
     let result = match upgrade_service
@@ -929,7 +937,7 @@ fn build_error_redirect(redirect_to: Option<&str>, error: &str) -> String {
     })
 }
 
-/// Helper to clean up a newly created session from Jacquard and RedisAuthStore on post-callback failure.
+/// Helper to clean up a newly created session at the provider and in Redis on post-callback failure.
 async fn cleanup_new_session(
     state: &Arc<AppState>,
     oauth_client: &Arc<crate::config::GatewayOAuth>,
@@ -948,7 +956,6 @@ async fn cleanup_new_session(
             );
         }
         if let Some(store) = state.auth_store.as_ref() {
-            
             if let Err(e) = store.delete_session(&parsed_did, session_id).await {
                 tracing::warn!(
                     did = %did,
@@ -2834,7 +2841,6 @@ mod tests {
 
     #[test]
     fn test_default_and_catmos_explicit_scope_subsets() {
-        
         use crate::services::gateway_scope::Scope;
 
         // Default client scopes
@@ -3086,7 +3092,7 @@ mod tests {
         use crate::services::logout_cleanup::{
             CleanupError, CredentialRetention, LogoutRequest, RedisCleanupStore,
         };
-        
+
         assert_eq!(std::env::var("LITE_PUSH_DISPOSABLE").as_deref(), Ok("1"));
         let url =
             url::Url::parse(&std::env::var("REDIS_URL").expect("explicit fixture URL")).unwrap();
@@ -3274,8 +3280,7 @@ mod tests {
     #[tokio::test]
     async fn test_b4_logout_revoke_retry_never_stores_plaintext_session_id() {
         use axum::http::HeaderValue;
-        
-        
+
         use uuid::Uuid;
 
         let mut config = crate::config::AppConfig::test_default();
@@ -3302,11 +3307,7 @@ mod tests {
         );
         let signing_key = p256::SecretKey::random(&mut rand::thread_rng());
         let key_store = crate::services::KeyStore::from_key("catbird-b4-key", signing_key);
-        let scopes = vec![
-            crate::services::gateway_scope::Scope::parse("atproto")
-                .unwrap()
-                ,
-        ];
+        let scopes = vec![crate::services::gateway_scope::Scope::parse("atproto").unwrap()];
 
         let state_proto = crate::config::AppState {
             config: Arc::new(config),
@@ -3329,7 +3330,9 @@ mod tests {
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
         };
-        let oauth_client = crate::config::GatewayOAuth::new((*auth_store).clone(), &key_store,
+        let oauth_client = crate::config::GatewayOAuth::new(
+            (*auth_store).clone(),
+            &key_store,
             "https://catbird.test/client-metadata.json",
             "https://catbird.test/auth/callback",
             "atproto",

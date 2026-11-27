@@ -32,7 +32,6 @@ use aes_gcm::{
     Aes256Gcm,
 };
 use anyhow::{anyhow, Context, Result};
-use petrel::crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use axum::http::StatusCode;
 use base64::{
     engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64URL},
@@ -40,6 +39,7 @@ use base64::{
 };
 use chrono::Utc;
 use dashmap::DashMap;
+use petrel::crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -65,14 +65,21 @@ use crate::{
 };
 use petrel_catbird::generated::blue::catbird::push::{
     deliver::{Input as Deliver, WakePayloadWakeKind},
-    register_key::{Input as RegisterKey, Output as RegisterKeyOutput, InputPlatform as RegisterKeyPlatform},
+    register_key::{
+        Input as RegisterKey, InputPlatform as RegisterKeyPlatform, Output as RegisterKeyOutput,
+    },
 };
 use petrel_core::Uri;
 
 pub fn parse_atproto_key(expected_did: &str, bytes: &[u8]) -> Result<SpaceVerifyingKey> {
     let document: petrel::identity::DidDocument = serde_json::from_slice(bytes)?;
-    anyhow::ensure!(document.id.as_str() == expected_did, "unexpected DID document identity");
-    Ok(SpaceVerifyingKey::from_public_key(&document.atproto_signing_key()?))
+    anyhow::ensure!(
+        document.id.as_str() == expected_did,
+        "unexpected DID document identity"
+    );
+    Ok(SpaceVerifyingKey::from_public_key(
+        &document.atproto_signing_key()?,
+    ))
 }
 
 /// Maximum inline MLS `PrivateMessage` ciphertext bytes allowed in a push wake (`I12`).
@@ -1580,12 +1587,27 @@ impl PushGatewayService {
             .await
             .map_err(|_| unauthorized("Unable to resolve caller #atproto key"))?;
 
-        let verified = if vk.verify_with_options(&sig_bytes, signing_input.as_bytes(), &header.alg, petrel::crypto::ATProtoSignatureVerificationOptions::JWT).unwrap_or(false) {
+        let verified = if vk
+            .verify_with_options(
+                &sig_bytes,
+                signing_input.as_bytes(),
+                &header.alg,
+                petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
+            )
+            .unwrap_or(false)
+        {
             true
         } else if let Ok(refreshed_vk) =
             self.resolver.resolve_ds_atproto_key(caller_did, true).await
         {
-            refreshed_vk.verify_with_options(&sig_bytes, signing_input.as_bytes(), &header.alg, petrel::crypto::ATProtoSignatureVerificationOptions::JWT).unwrap_or(false)
+            refreshed_vk
+                .verify_with_options(
+                    &sig_bytes,
+                    signing_input.as_bytes(),
+                    &header.alg,
+                    petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
+                )
+                .unwrap_or(false)
         } else {
             false
         };
@@ -1728,14 +1750,29 @@ impl PushGatewayService {
             .await
             .map_err(|_| unauthorized("Unable to resolve caller mls-ds #atproto key"))?;
 
-        let verified = if vk.verify_with_options(&sig_bytes, signing_input.as_bytes(), &header.alg, petrel::crypto::ATProtoSignatureVerificationOptions::JWT).unwrap_or(false) {
+        let verified = if vk
+            .verify_with_options(
+                &sig_bytes,
+                signing_input.as_bytes(),
+                &header.alg,
+                petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
+            )
+            .unwrap_or(false)
+        {
             true
         } else if let Ok(refreshed_vk) = self
             .resolver
             .resolve_ds_atproto_key(caller_ds_did, true)
             .await
         {
-            refreshed_vk.verify_with_options(&sig_bytes, signing_input.as_bytes(), &header.alg, petrel::crypto::ATProtoSignatureVerificationOptions::JWT).unwrap_or(false)
+            refreshed_vk
+                .verify_with_options(
+                    &sig_bytes,
+                    signing_input.as_bytes(),
+                    &header.alg,
+                    petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
+                )
+                .unwrap_or(false)
         } else {
             false
         };

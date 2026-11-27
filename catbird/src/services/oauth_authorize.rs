@@ -1,9 +1,9 @@
 //! Enforce Nest’s confidential client endpoint policy and choose per-request scopes.
 
+use crate::services::gateway_scope::Scope;
+use crate::{config::GatewayOAuth, services::validate_pds_url};
 use anyhow::{anyhow, Result};
 use url::Url;
-use crate::{config::GatewayOAuth, services::validate_pds_url};
-use crate::services::gateway_scope::Scope;
 
 /// Validates that an OAuth server's discovered endpoints are valid public HTTPS URLs
 /// and strictly bound to the issuer's origin to prevent SSRF and proof exfiltration.
@@ -70,22 +70,38 @@ pub fn validate_oauth_server_endpoints(
 }
 
 pub async fn start_auth_with_scopes(
-    client: &GatewayOAuth, identifier: &str, scopes: &[Scope], route: &str,
+    client: &GatewayOAuth,
+    identifier: &str,
+    scopes: &[Scope],
+    route: &str,
     redirect: Option<Url>,
 ) -> Result<String> {
     start_auth_with_raw_scopes(client, identifier, scopes, &[], route, redirect).await
 }
 
 pub async fn start_auth_with_raw_scopes(
-    client: &GatewayOAuth, identifier: &str, scopes: &[Scope], raw: &[String],
-    route: &str, redirect: Option<Url>,
+    client: &GatewayOAuth,
+    identifier: &str,
+    scopes: &[Scope],
+    raw: &[String],
+    route: &str,
+    redirect: Option<Url>,
 ) -> Result<String> {
     if redirect.as_ref().is_some_and(|url| url != &client.redirect) {
         return Err(anyhow!("callback must match configured OAuth profile"));
     }
-    if scopes.is_empty() { return Err(anyhow!("empty authorization scope set")); }
-    let scope = if raw.is_empty() { scopes.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ") }
-        else {raw.join(" ")};
+    if scopes.is_empty() {
+        return Err(anyhow!("empty authorization scope set"));
+    }
+    let scope = if raw.is_empty() {
+        scopes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        raw.join(" ")
+    };
     client.start(identifier, &scope, route).await
 }
 

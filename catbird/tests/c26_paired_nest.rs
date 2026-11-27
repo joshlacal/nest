@@ -25,7 +25,7 @@ use axum::{
     Router,
 };
 use catbird::config::{AppConfig, AppState};
-use catbird::middleware::{SessionDpopData, RateLimitState};
+use catbird::middleware::{RateLimitState, SessionDpopData};
 use catbird::models::CatbirdSession;
 use catbird::services::DpopNonceCache;
 use chrono::Utc;
@@ -186,7 +186,7 @@ async fn live_c26_nest_proxy_worker() {
         // body is bounded by xrpc_ingress's exact per-procedure limit instead.
         .layer(DefaultBodyLimit::max(11 * 1024 * 1024))
         .layer(Extension(session(&pds, &cfg.session_did)))
-        // A real app session's request carries its Jacquard DPoP key (inserted
+        // A real app session's request carries its session DPoP key (inserted
         // by auth_middleware); the clean-chat proxy mints service auth with it.
         .layer(Extension(session_dpop()))
         .with_state(state);

@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use petrel_core::Did;
 use crate::services::petrel_storage::ClientSessionData;
+use petrel_core::Did;
 use tokio::sync::Notify;
 
 use crate::config::GatewayOAuth;
@@ -49,7 +49,12 @@ impl SessionReadError {
     /// succeed, and answering "sign in again" for them signs a working account out.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::Registry(error) => matches!(**error, petrel::oauth::OAuthError::MissingSession | petrel::oauth::OAuthError::InvalidGrant | petrel::oauth::OAuthError::ExpiredSession),
+            Self::Registry(error) => matches!(
+                **error,
+                petrel::oauth::OAuthError::MissingSession
+                    | petrel::oauth::OAuthError::InvalidGrant
+                    | petrel::oauth::OAuthError::ExpiredSession
+            ),
             Self::TaskFailed(_) => false,
         }
     }
@@ -338,6 +343,17 @@ mod tests {
     fn every_oauth_refresh_runs_in_the_detached_session_read() {
         let runtime = include_str!("petrel_oauth.rs");
         assert_eq!(runtime.matches(".refresh(did, false)").count(), 1);
-        assert!(include_str!("session_refresh.rs").contains("run_detached(async move"));
+        // Production callers may only reach refreshed through the counted,
+        // detached read. Inspect that function independently of this test.
+        let source = include_str!("session_refresh.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let detached = source.split_once("run_detached(async move {").unwrap().1;
+        assert!(detached
+            .split_once("})")
+            .unwrap()
+            .0
+            .contains(".refreshed(&did, &session_id)"));
     }
 }

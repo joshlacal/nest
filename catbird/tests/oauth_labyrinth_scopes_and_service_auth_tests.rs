@@ -266,7 +266,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
     ks_cfg.push.database_url = None;
     ks_cfg.oauth.private_key_base64 =
         Some(base64::engine::general_purpose::STANDARD.encode(TEST_PRIVATE_KEY_PEM));
-    ks_cfg.oauth.active_key_id = "test-key-1".into();
+    ks_cfg.oauth.active_key_id = "catbird-key-1".into();
     let ks_state = AppState::new(ks_cfg).await.expect("AppState with KeyStore");
     let raw_requested: Vec<String> = REQUIRED_CLEAN_SLATE_SCOPES
         .iter()

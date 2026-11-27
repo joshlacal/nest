@@ -2,7 +2,6 @@
 //!
 //! Handles loading configuration from environment variables and config files.
 
-
 use serde::Deserialize;
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
 use std::sync::Arc;
@@ -589,7 +588,7 @@ impl TryFrom<RawOAuthConfig> for OAuthConfig {
 }
 
 impl OAuthConfig {
-    /// Parse and validate a slice of scope strings into Jacquard Scope objects.
+    /// Parse and validate a slice of scope strings into gateway scopes.
     /// Fails fast on ANY malformed scope instead of silently ignoring or truncating.
     pub fn parse_and_validate_scopes(
         scopes: &[String],
@@ -977,7 +976,7 @@ pub struct AppState {
     pub push_db: Option<Pool<Postgres>>,
     pub key_store: Option<Arc<crate::services::KeyStore>>,
     pub oauth_client: Option<Arc<GatewayOAuth>>,
-    /// Jacquard OAuth client for catmos-web
+    /// Petrel OAuth client for catmos-web
     pub catmos_oauth_client: Option<Arc<GatewayOAuth>>,
     /// Scopes catmos-web asks for at sign-in (`CATMOS_OAUTH_SCOPES`).
     pub catmos_oauth_scopes: Vec<crate::services::gateway_scope::Scope>,
@@ -989,7 +988,7 @@ pub struct AppState {
     pub catmos_oauth_upgrade_scopes: Vec<String>,
     /// Trusted reverse proxy CIDRs (empty = none trusted; forwarding headers ignored)
     pub trusted_proxies: Vec<ipnet::IpNet>,
-    /// Redis-backed auth store for Jacquard sessions
+    /// Redis-backed auth store for gateway sessions
     pub auth_store: Option<Arc<crate::services::RedisAuthStore>>,
     /// Push subsystem managers (only present when push is configured)
     pub push: Option<Arc<crate::services::push::PushServices>>,
@@ -1157,7 +1156,8 @@ impl AppState {
                 let catmos_store = auth_store
                     .with_oauth_profile(crate::services::redis_auth_store::CATMOS_OAUTH_PROFILE);
                 match GatewayOAuth::new(
-                    catmos_store, key_store,
+                    catmos_store,
+                    key_store,
                     &catmos_client_id,
                     &catmos_redirect,
                     &state.catmos_oauth_upgrade_scopes.join(" "),
@@ -1338,21 +1338,27 @@ impl AppState {
         ))
     }
 
-    /// Build the Jacquard RedisAuthStore and OAuthClient from current state.
+    /// Build the Redis session store and Petrel OAuth client from current state.
     async fn init_oauth(
         state: &AppState,
         key_store: &crate::services::KeyStore,
     ) -> anyhow::Result<(crate::services::RedisAuthStore, GatewayOAuth)> {
         let store = crate::services::RedisAuthStore::new(
-            state.redis.clone(), state.config.redis.key_prefix.clone(),
-            state.config.redis.session_ttl_seconds, state.session_encryption_key,
+            state.redis.clone(),
+            state.config.redis.key_prefix.clone(),
+            state.config.redis.session_ttl_seconds,
+            state.session_encryption_key,
         )?;
         let oauth = &state.config.oauth;
-        let client = GatewayOAuth::new(store.clone(), key_store, &oauth.client_id,
-            &oauth.redirect_uri, &oauth.max_scopes.join(" "))?;
+        let client = GatewayOAuth::new(
+            store.clone(),
+            key_store,
+            &oauth.client_id,
+            &oauth.redirect_uri,
+            &oauth.max_scopes.join(" "),
+        )?;
         Ok((store, client))
     }
-
 }
 
 #[cfg(test)]
@@ -2293,10 +2299,7 @@ mod tests {
             }
             let scopes: Vec<Scope> = trimmed
                 .split_whitespace()
-                .map(|s| {
-                    Scope::parse(s)
-                        .map_err(|e| format!("Invalid scope '{s}': {e:?}"))
-                })
+                .map(|s| Scope::parse(s).map_err(|e| format!("Invalid scope '{s}': {e:?}")))
                 .collect::<Result<Vec<_>, _>>()?;
             if scopes.is_empty() {
                 return Err("CATMOS_OAUTH_SCOPES cannot be empty".to_string());

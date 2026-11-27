@@ -24,7 +24,6 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Result};
-use petrel::crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use axum::{
     body::Bytes,
     extract::State,
@@ -32,8 +31,9 @@ use axum::{
     routing::post,
     Extension, Json, Router,
 };
-use petrel_catbird::generated::blue::catbird::push::register_key::Input as RegisterKey;
 use chrono::Utc;
+use petrel::crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
+use petrel_catbird::generated::blue::catbird::push::register_key::Input as RegisterKey;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

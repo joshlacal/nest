@@ -16,7 +16,7 @@ use crate::error::AppError;
 use crate::models::CatbirdSession;
 use chrono::Utc;
 
-/// DPoP key data from Jacquard session, inserted into request extensions for the proxy.
+/// DPoP key data from the gateway session, inserted into request extensions for the proxy.
 #[derive(Clone)]
 pub struct SessionDpopData {
     pub dpop_key: jose_jwk::Key,
@@ -171,7 +171,7 @@ pub async fn authenticate_session_headers(
 ///
 /// This middleware:
 /// 1. Extracts the session ID from cookie or Authorization header
-/// 2. Validates the session via Jacquard SessionRegistry (with automatic token refresh)
+/// 2. Validates the session through Petrel (with automatic token refresh)
 /// 3. Injects the session into request extensions
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
@@ -185,7 +185,7 @@ pub async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-/// Resolve a session via Jacquard's SessionRegistry with automatic token refresh.
+/// Resolve a session with automatic token refresh.
 ///
 /// iOS sends only session_id. We use the session_index to look up the DID,
 /// then call SessionRegistry.get() which handles token refresh atomically
@@ -230,8 +230,12 @@ async fn resolve_oauth_session(
         session_id,
     )
     .await
-    .map_err(|e| if e.is_permanent() { AppError::SessionExpired } else {
-        AppError::AuthTemporarilyUnavailable("Failed to refresh the session".into())
+    .map_err(|e| {
+        if e.is_permanent() {
+            AppError::SessionExpired
+        } else {
+            AppError::AuthTemporarilyUnavailable("Failed to refresh the session".into())
+        }
     })?;
 
     // Step 3: Convert ClientSessionData → CatbirdSession for backward compatibility
@@ -240,7 +244,7 @@ async fn resolve_oauth_session(
         .expires_at
         .as_ref()
         .and_then(|dt| {
-            // Parse jacquard Datetime to chrono
+            // Parse AT Protocol Datetime to chrono
             let s = dt.as_str();
             chrono::DateTime::parse_from_rfc3339(s)
                 .ok()
@@ -276,12 +280,13 @@ async fn resolve_oauth_session(
             .map(|t| t.to_string())
             .unwrap_or_default(),
         scopes: session_data
-            .scopes.raw_scopes()
+            .scopes
+            .raw_scopes()
             .iter()
             .map(|scope| scope.to_string())
             .collect(),
         access_token_expires_at: expires_at,
-        created_at: Utc::now(), // Not tracked in Jacquard session
+        created_at: Utc::now(), // Not tracked in the v2 session
         last_used_at: Utc::now(),
         granted_scopes,
     };
@@ -300,17 +305,25 @@ pub(crate) fn validate_authoritative_granted_scopes(
 ) -> Result<Vec<String>, AppError> {
     let from_token;
     let granted = if scopes.raw_scopes().is_empty() {
-        from_token = petrel_oauth_scopes::ScopeSet::parse(token_scope.ok_or(AppError::InvalidSession)?)
-            .map_err(|_| AppError::InvalidSession)?;
+        from_token =
+            petrel_oauth_scopes::ScopeSet::parse(token_scope.ok_or(AppError::InvalidSession)?)
+                .map_err(|_| AppError::InvalidSession)?;
         &from_token
-    } else { scopes };
-    if !granted.includes_atproto() { return Err(AppError::InvalidSession); }
-    granted.raw_scopes().iter().map(|wire| {
-        crate::services::oauth_upgrade::parse_server_scope(wire)
-            .map(|s| s.to_string_normalized().to_string())
-            .ok_or(AppError::InvalidSession)
-    }).collect()
-
+    } else {
+        scopes
+    };
+    if !granted.includes_atproto() {
+        return Err(AppError::InvalidSession);
+    }
+    granted
+        .raw_scopes()
+        .iter()
+        .map(|wire| {
+            crate::services::oauth_upgrade::parse_server_scope(wire)
+                .map(|s| s.to_string_normalized().to_string())
+                .ok_or(AppError::InvalidSession)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -478,8 +491,7 @@ mod tests {
 
     #[test]
     fn scope_validation_accepts_atproto_with_additional_scopes() {
-        let scopes = petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic",)
-        .unwrap();
+        let scopes = petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic").unwrap();
         let granted = validate_authoritative_granted_scopes(&scopes, None).unwrap();
         assert_eq!(granted, vec!["atproto", "transition:generic"]);
     }
@@ -519,8 +531,7 @@ mod tests {
 
     #[test]
     fn scope_validation_rejects_scopes_missing_atproto() {
-        let scopes = petrel_oauth_scopes::ScopeSet::parse("transition:generic",)
-        .unwrap();
+        let scopes = petrel_oauth_scopes::ScopeSet::parse("transition:generic").unwrap();
         assert!(matches!(
             validate_authoritative_granted_scopes(&scopes, None),
             Err(AppError::InvalidSession)

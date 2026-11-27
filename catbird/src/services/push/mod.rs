@@ -1208,7 +1208,11 @@ pub(crate) async fn resolve_background_session(
     )
     .await
     .map_err(|err| {
-        if err.is_permanent() { anyhow!("invalid_grant") } else { anyhow!("OAuth session refresh is temporarily unavailable: {err}") }
+        if err.is_permanent() {
+            anyhow!("invalid_grant")
+        } else {
+            anyhow!("OAuth session refresh is temporarily unavailable: {err}")
+        }
     })?;
     let expires_at = session_data
         .token_set
@@ -1224,7 +1228,9 @@ pub(crate) async fn resolve_background_session(
     };
 
     let granted_scopes = crate::middleware::auth::validate_authoritative_granted_scopes(
-        &session_data.scopes, session_data.token_set.scope.as_deref())?;
+        &session_data.scopes,
+        session_data.token_set.scope.as_deref(),
+    )?;
     let raw_session_uuid = uuid::Uuid::parse_str(session_data.session_id.as_str())
         .unwrap_or_else(|_| uuid::Uuid::new_v4());
 
@@ -1245,7 +1251,8 @@ pub(crate) async fn resolve_background_session(
             .map(|token| token.to_string())
             .unwrap_or_default(),
         scopes: session_data
-            .scopes.raw_scopes()
+            .scopes
+            .raw_scopes()
             .iter()
             .map(|scope| scope.to_string())
             .collect(),
@@ -1279,7 +1286,7 @@ pub(crate) fn is_auth_revocation_error(err: &anyhow::Error) -> bool {
         || message.contains("no refresh token")
         || message.contains("no per-session oauth data")
         || message.contains("session expired")
-        // Jacquard phrases a missing session as "session does not exist".
+        // The legacy error classifies a missing session as "session does not exist".
         // Without this the event is rescheduled forever, because the session
         // is never coming back.
         || message.contains("session does not exist")

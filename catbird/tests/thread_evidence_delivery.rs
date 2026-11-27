@@ -163,9 +163,18 @@ async fn make_test_app_state(
     config.redis.key_prefix = auth_store.key_prefix().into();
     let redis = auth_store.redis_connection();
 
-    let keys = catbird::services::KeyStore::from_key("test-key", p256::SecretKey::random(&mut rand::thread_rng()));
-    let client = catbird::config::GatewayOAuth::new(auth_store.as_ref().clone(), &keys,
-        &config.oauth.client_id, &config.oauth.redirect_uri, "atproto").unwrap();
+    let keys = catbird::services::KeyStore::from_key(
+        "test-key",
+        p256::SecretKey::random(&mut rand::thread_rng()),
+    );
+    let client = catbird::config::GatewayOAuth::new(
+        auth_store.as_ref().clone(),
+        &keys,
+        &config.oauth.client_id,
+        &config.oauth.redirect_uri,
+        "atproto",
+    )
+    .unwrap();
     Arc::new(AppState {
         config: Arc::new(config),
         http_client: http_client.clone(),
@@ -240,10 +249,7 @@ impl Fixture {
         };
         let mut grant = cleanup_auth::grant(DID, &session.id.to_string(), &provider.uri());
         grant.token_set.expires_at = Some(
-            petrel_core::Datetime::try_from(
-                session.access_token_expires_at.to_rfc3339(),
-            )
-            .unwrap(),
+            petrel_core::Datetime::try_from(session.access_token_expires_at.to_rfc3339()).unwrap(),
         );
         db.auth_store.upsert_session(grant).await.unwrap();
         let fake = Arc::new(FakeApns::default());

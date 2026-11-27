@@ -75,14 +75,11 @@ pub fn grant(did: &str, bearer: &str, pds_url: &str) -> ClientSessionData {
     ClientSessionData {
         account_did: did.clone(),
         session_id: bearer.to_string().into(),
-        host_url: url::Url::parse(pds_url)
-            .unwrap()
-            .to_owned(),
+        host_url: url::Url::parse(pds_url).unwrap().to_owned(),
         authserver_url: pds_url.to_string().into(),
         authserver_token_endpoint: "".into(),
         authserver_revocation_endpoint: None,
-        scopes: petrel_oauth_scopes::ScopeSet::parse("atproto")
-            .unwrap(),
+        scopes: petrel_oauth_scopes::ScopeSet::parse("atproto").unwrap(),
         dpop_data: DpopClientData {
             dpop_key,
             dpop_authserver_nonce: "".into(),

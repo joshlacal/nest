@@ -287,13 +287,13 @@ pub async fn upgrade_start(
         .await
         .map_err(map_upgrade_error)?;
 
-    // 7. Parse explicit combined scope vector for Jacquard AuthorizeOptions
+    // 7. Parse explicit combined scope vector for the authorization request
     let parsed_scopes = OAuthConfig::parse_and_validate_scopes(&start_result.requested_scopes)
         .map_err(|e| {
             tracing::error!(
-                category = "jacquard",
+                category = "oauth",
                 error = %e,
-                "Failed to parse requested scopes for Jacquard authorization"
+                "Failed to parse requested scopes for Petrel authorization"
             );
             AppError::Internal("OAuth upgrade operation failed".into())
         })?;
@@ -302,7 +302,7 @@ pub async fn upgrade_start(
         .oauth_client_for_profile(&start_result.oauth_profile)
         .ok_or_else(|| {
             tracing::error!(
-                category = "jacquard",
+                category = "oauth",
                 oauth_profile = %start_result.oauth_profile,
                 "OAuth client not initialized for session profile"
             );
@@ -346,7 +346,7 @@ pub async fn upgrade_start(
         Ok(auth_url) => auth_url,
         Err(err) => {
             tracing::error!(
-                category = "jacquard",
+                category = "oauth",
                 error = %err,
                 "OAuth authorization initiation failed during OAuth upgrade"
             );
@@ -503,7 +503,6 @@ pub async fn upgrade_commit(
         .map_err(|e| AppError::Internal(format!("Invalid DID in upgrade receipt: {e}")))?;
 
     let is_candidate_active = if let Some(store) = &state.auth_store {
-        
         store
             .get_session(&parsed_did, &receipt.candidate_session_id)
             .await
@@ -531,18 +530,19 @@ pub async fn upgrade_commit(
 
         // Compensation 1: Revoke candidate session at Auth server (remote)
         if let Some(oauth_client) = state.oauth_client_for_profile(&receipt.oauth_profile) {
-            let revoked = oauth_client.revoke(&parsed_did, &receipt.candidate_session_id).await;
+            let revoked = oauth_client
+                .revoke(&parsed_did, &receipt.candidate_session_id)
+                .await;
             if let Err(e) = revoked {
                 tracing::warn!(
                     did = %receipt.did,
                     candidate_fp = %candidate_fp,
                     error = %e,
-                    "Best-effort candidate Jacquard revocation failed during compensation"
+                    "Best-effort candidate OAuth revocation failed during compensation"
                 );
             }
         }
         if let Some(store) = &state.auth_store {
-            
             let _ = store
                 .delete_session(&parsed_did, &receipt.candidate_session_id)
                 .await;
@@ -939,7 +939,7 @@ mod tests {
         let guard = EnvVarGuard::new("CATBIRD_TEST_OAUTH_IDENTIFIER");
         guard.remove();
 
-        // Progressive upgrade uses authenticated session.pds_url for Jacquard authorization
+        // Progressive upgrade uses authenticated session.pds_url for Petrel authorization
         // rather than resolving session.did, avoiding resolver drift.
         let pds_url = "https://pds.example.com";
         let did = "did:plc:test12345";

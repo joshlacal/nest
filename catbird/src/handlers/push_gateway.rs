@@ -64,10 +64,16 @@ fn configured_gateway_audiences(state: &AppState) -> Vec<String> {
 
 fn parse_register_input(value: serde_json::Value) -> AppResult<RegisterKey> {
     let known = ["appId", "deviceId", "nativeToken", "platform"];
-    if value.as_object().is_none_or(|m| m.keys().any(|k| !known.contains(&k.as_str()))) {
-        return Err(crate::error::AppError::BadRequest("Invalid registerKey fields".into()));
+    if value
+        .as_object()
+        .is_none_or(|m| m.keys().any(|k| !known.contains(&k.as_str())))
+    {
+        return Err(crate::error::AppError::BadRequest(
+            "Invalid registerKey fields".into(),
+        ));
     }
-    serde_json::from_value(value).map_err(|_| crate::error::AppError::BadRequest("Invalid registerKey input".into()))
+    serde_json::from_value(value)
+        .map_err(|_| crate::error::AppError::BadRequest("Invalid registerKey input".into()))
 }
 
 /// `POST /xrpc/blue.catbird.push.registerKey` (`D-09` dual authentication):

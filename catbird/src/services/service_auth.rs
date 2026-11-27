@@ -291,8 +291,8 @@ impl ServiceAuthProvider {
             .state
             .oauth_client_for_profile(&profile)
             .ok_or(AppError::InvalidSession)?;
-        let did = petrel_core::Did::parse(session.did.as_str())
-            .map_err(|_| AppError::InvalidSession)?;
+        let did =
+            petrel_core::Did::parse(session.did.as_str()).map_err(|_| AppError::InvalidSession)?;
         let session_data = crate::services::session_refresh::get_refreshed_session(
             oauth_client,
             did.as_str(),

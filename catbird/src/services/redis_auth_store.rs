@@ -1,4 +1,4 @@
-//! Redis-backed implementation of Jacquard's `ClientAuthStore`.
+//! Redis gateway session indexes and encrypted v2 rollback records.
 //!
 //! Stores session data in Redis with required AES-256-GCM encryption and
 //! HMAC-SHA256 bearer key fingerprinting under an explicit v2 namespace.
@@ -170,6 +170,10 @@ const LUA_LOGOUT_RETIRE_SCRIPT: &str = r#"
 -- 3: key_prefix
 -- 4: did
 
+-- A stale refresh must never retire an upgraded or concurrently refreshed session.
+if ARGV[7] ~= '' and (redis.call('EXISTS', KEYS[1]) ~= 0 or redis.call('GET', KEYS[2]) ~= ARGV[7]) then
+    return 1
+end
 local current_winner = redis.call('GET', KEYS[1])
 if current_winner and current_winner ~= '' and current_winner ~= 'logout' then
     local prefix = ARGV[3]
@@ -392,7 +396,7 @@ pub(crate) fn deserialize_client_session_data(
     serde_json::from_value(val)
 }
 
-/// Redis-backed auth store for Jacquard OAuth.
+/// Redis-backed gateway session and OAuth state store.
 ///
 /// Key schema:
 ///   `{prefix}session:{did}_{session_fingerprint}`   → encrypted ClientSessionData JSON
@@ -1405,7 +1409,10 @@ impl RedisAuthStore {
         Ok(None)
     }
     /// Upsert a session into hashed keys. Atomically checks retired tombstones.
-    pub async fn upsert_session(&self, session: ClientSessionData) -> Result<(), SessionStoreError> {
+    pub async fn upsert_session(
+        &self,
+        session: ClientSessionData,
+    ) -> Result<(), SessionStoreError> {
         let hashed_session = self.session_key(session.account_did.as_str(), &session.session_id);
         let hashed_index = self.session_index_key(&session.session_id);
         let hashed_retired = self.retired_key(&session.session_id);
@@ -1457,6 +1464,16 @@ impl RedisAuthStore {
         did: &Did,
         session_id: &str,
     ) -> Result<(), SessionStoreError> {
+        self.retire_session(did, session_id, "").await.map(|_| ())
+    }
+
+    /// A nonempty expected mirror restricts retirement to that one live grant.
+    pub(super) async fn retire_session(
+        &self,
+        did: &Did,
+        session_id: &str,
+        expected_mirror: &str,
+    ) -> Result<bool, SessionStoreError> {
         let hashed_retired = self.retired_key(session_id);
         let hashed_session = self.session_key(did.as_str(), session_id);
         let hashed_index = self.session_index_key(session_id);
@@ -1466,7 +1483,7 @@ impl RedisAuthStore {
 
         let mut conn = self.redis.clone();
         let script = redis::Script::new(LUA_LOGOUT_RETIRE_SCRIPT);
-        let _: i32 = script
+        let result: i32 = script
             .key(&hashed_retired)
             .key(&hashed_session)
             .key(&hashed_index)
@@ -1482,11 +1499,12 @@ impl RedisAuthStore {
                 "{}ps:",
                 super::petrel_storage::v3_prefix(self.key_prefix())
             ))
+            .arg(expected_mirror)
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
 
-        Ok(())
+        Ok(result == 0)
     }
 
     pub async fn get_auth_req_info(
@@ -1543,9 +1561,9 @@ impl RedisAuthStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::redis_crypto::{open_strict, seal_strict};
     use crate::services::petrel_storage::{DpopClientData, DpopReqData};
     use crate::services::petrel_storage::{OAuthTokenType, TokenSet};
+    use crate::services::redis_crypto::{open_strict, seal_strict};
 
     const TEST_KEY: [u8; 32] = [0x42u8; 32];
     #[test]
@@ -1775,8 +1793,7 @@ mod tests {
             authserver_url: "https://pds.example.com".to_string().into(),
             authserver_token_endpoint: "".into(),
             authserver_revocation_endpoint: None,
-            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic",)
-            .unwrap(),
+            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic").unwrap(),
             dpop_data: DpopClientData {
                 dpop_key: jwk_key,
                 dpop_authserver_nonce: "".into(),
@@ -1908,8 +1925,7 @@ mod tests {
             state: state_str.to_string().into(),
             authserver_url: "https://pds.example.com".to_string().into(),
             account_did: Some(Did::parse("did:plc:ragtjsm2j2vknq6z").unwrap()),
-            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic",)
-            .unwrap(),
+            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic").unwrap(),
             request_uri: "urn:ietf:params:oauth:request_uri:123".to_string().into(),
             authserver_token_endpoint: "https://pds.example.com/oauth/token".to_string().into(),
             authserver_revocation_endpoint: None,
@@ -3590,6 +3606,49 @@ mod tests {
         assert!(resolved_legacy2.is_some());
         assert_eq!(sim.direct_lookups.get(), 3);
         assert_eq!(sim.scan_iterations.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_refresh_retires_only_the_observed_live_grant() {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let conn = redis::aio::ConnectionManager::new(redis::Client::open(url).unwrap())
+            .await
+            .unwrap();
+        let store = RedisAuthStore::from_key(
+            conn.clone(),
+            format!("test:v2:{}:", uuid::Uuid::new_v4()),
+            3600,
+            TEST_KEY,
+        )
+        .unwrap();
+        let did = Did::parse("did:plc:z72i7hdynmk6r22z27h6tvur").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut grant = make_test_session_data(did.as_str(), &id);
+        store.upsert_session(grant.clone()).await.unwrap();
+        let mut conn = conn;
+        let old: String = conn
+            .get(store.session_key(did.as_str(), &id))
+            .await
+            .unwrap();
+        grant.token_set.access_token = "replacement".into();
+        store.upsert_session(grant).await.unwrap();
+        let current: String = conn
+            .get(store.session_key(did.as_str(), &id))
+            .await
+            .unwrap();
+        assert!(!store.retire_session(&did, &id, &old).await.unwrap());
+        assert_eq!(
+            store
+                .get_session(&did, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "replacement"
+        );
+        assert!(store.retire_session(&did, &id, &current).await.unwrap());
+        assert!(store.get_session(&did, &id).await.unwrap().is_none());
     }
 
     #[tokio::test]

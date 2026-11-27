@@ -21,7 +21,9 @@ use petrel::crypto::{ATProtoJWTVerificationKey as SpaceVerifyingKey, ATProtoKeyC
 fn verifying_key(secret: &p256::SecretKey) -> SpaceVerifyingKey {
     use p256::elliptic_curve::sec1::ToEncodedPoint;
     let key = secret.public_key().to_encoded_point(true);
-    SpaceVerifyingKey::from_public_key(&PublicKey::from_sec1(ATProtoKeyCurve::P256, key.as_bytes()).unwrap())
+    SpaceVerifyingKey::from_public_key(
+        &PublicKey::from_sec1(ATProtoKeyCurve::P256, key.as_bytes()).unwrap(),
+    )
 }
 use axum::{
     body::{to_bytes, Body},
@@ -42,12 +44,12 @@ use catbird::{
         UserDeliveryService, UserDeliveryServiceError,
     },
 };
-use petrel_catbird::generated::blue::catbird::push::register_key::{
-    Input as RegisterKey, InputPlatform as RegisterKeyPlatform,
-};
 use chrono::Utc;
 use p256::ecdsa::{
     signature::Signer as _, Signature as P256Signature, SigningKey as P256SigningKey,
+};
+use petrel_catbird::generated::blue::catbird::push::register_key::{
+    Input as RegisterKey, InputPlatform as RegisterKeyPlatform,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -276,10 +278,7 @@ impl TestGatewayEnv {
                     "did:web:mls.bob-home.org",
                     verifying_key(&self_hosted_ds_secret),
                 ),
-                (
-                    "did:web:evil-ds.example",
-                    verifying_key(&evil_ds_secret),
-                ),
+                ("did:web:evil-ds.example", verifying_key(&evil_ds_secret)),
             ],
         );
 

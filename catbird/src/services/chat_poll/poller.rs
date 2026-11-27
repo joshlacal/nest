@@ -21,12 +21,10 @@ enum PrimeStepResult {
     LocalBudgetExhausted,
     PdsRateLimited {
         retry_after: u64,
-        next_nonce: Option<String>,
     },
     Non200 {
         status: u16,
         body: Vec<u8>,
-        next_nonce: Option<String>,
     },
     Success {
         next_nonce: Option<String>,
@@ -135,16 +133,11 @@ pub(crate) async fn poll_account_with_session(
         return Ok(());
     }
 
-    // Host DPoP nonce to try first. Seeded from dpop data or cached PDS origin nonce;
-    // `fetch_log_page` updates it in place whenever a `use_dpop_nonce` 401
-    // forces a retry with a fresh one, so later pages in this same poll (and
-    // the persist call below) reuse it instead of eating the round trip again.
-    let mut dpop_nonce: Option<String> = if dpop.dpop_host_nonce.is_empty() {
-        crate::services::DpopNonceCache::origin_key(&session.pds_url)
-            .and_then(|origin| state.dpop_nonce_cache.get(&origin))
-    } else {
-        Some(dpop.dpop_host_nonce.clone())
-    };
+    // Fetches update the per-origin cache on each DPoP challenge or response.
+    // A migrated grant can seed the first request after a restart.
+    let mut dpop_nonce = crate::services::DpopNonceCache::origin_key(&session.pds_url)
+        .and_then(|origin| state.dpop_nonce_cache.get(&origin))
+        .or_else(|| (!dpop.dpop_host_nonce.is_empty()).then(|| dpop.dpop_host_nonce.clone()));
 
     // PRIME PASS: first poll for this account. Fast-forward the cursor to
     // "now" WITHOUT notifying — enrolling must never replay backlog.
@@ -184,24 +177,16 @@ pub(crate) async fn poll_account_with_session(
                     FetchLogOutcome::LocalBudgetExhausted => {
                         Ok(PrimeStepResult::LocalBudgetExhausted)
                     }
-                    FetchLogOutcome::PdsRateLimited {
-                        retry_after,
-                        next_nonce,
-                    } => Ok(PrimeStepResult::PdsRateLimited {
-                        retry_after,
-                        next_nonce,
-                    }),
+                    FetchLogOutcome::PdsRateLimited { retry_after, .. } => {
+                        Ok(PrimeStepResult::PdsRateLimited { retry_after })
+                    }
                     FetchLogOutcome::Success {
                         status,
                         body,
                         next_nonce,
                     } => {
                         if status != 200 {
-                            return Ok(PrimeStepResult::Non200 {
-                                status,
-                                body,
-                                next_nonce,
-                            });
+                            return Ok(PrimeStepResult::Non200 { status, body });
                         }
 
                         let page: GetLogResponse = serde_json::from_slice(&body)?;
@@ -283,13 +268,7 @@ pub(crate) async fn poll_account_with_session(
                         .await?;
                     return Ok(());
                 }
-                PrimeStepResult::PdsRateLimited {
-                    retry_after,
-                    next_nonce,
-                } => {
-                    if next_nonce != dpop_nonce {
-                    }
-
+                PrimeStepResult::PdsRateLimited { retry_after } => {
                     tracing::warn!(
                         did = %row.account_did,
                         pds = %row.pds_host,
@@ -303,14 +282,7 @@ pub(crate) async fn poll_account_with_session(
                         .await?;
                     return Ok(());
                 }
-                PrimeStepResult::Non200 {
-                    status,
-                    body,
-                    next_nonce,
-                } => {
-                    if next_nonce != dpop_nonce {
-                    }
-
+                PrimeStepResult::Non200 { status, body } => {
                     tracing::warn!(
                         did = %row.account_did,
                         status,
@@ -328,9 +300,7 @@ pub(crate) async fn poll_account_with_session(
                     new_cursor,
                     page_done,
                 } => {
-                    if next_nonce != dpop_nonce {
-                        dpop_nonce = next_nonce;
-                    }
+                    dpop_nonce = next_nonce;
 
                     cursor = (!new_cursor.is_empty()).then_some(new_cursor);
                     if page_done {
@@ -378,7 +348,7 @@ pub(crate) async fn poll_account_with_session(
     )
     .await?;
 
-    let (status, body, _) = match outcome {
+    let (status, body) = match outcome {
         FetchLogOutcome::LocalBudgetExhausted => {
             tracing::debug!(
                 did = %row.account_did,
@@ -390,12 +360,7 @@ pub(crate) async fn poll_account_with_session(
                 .await?;
             return Ok(());
         }
-        FetchLogOutcome::PdsRateLimited {
-            retry_after,
-            next_nonce,
-        } => {
-            if next_nonce != dpop_nonce {
-            }
+        FetchLogOutcome::PdsRateLimited { retry_after, .. } => {
             tracing::warn!(
                 did = %row.account_did,
                 pds = %row.pds_host,
@@ -408,15 +373,7 @@ pub(crate) async fn poll_account_with_session(
                 .await?;
             return Ok(());
         }
-        FetchLogOutcome::Success {
-            status,
-            body,
-            next_nonce,
-        } => {
-            if next_nonce != dpop_nonce {
-            }
-            (status, body, next_nonce)
-        }
+        FetchLogOutcome::Success { status, body, .. } => (status, body),
     };
 
     // Handle auth errors

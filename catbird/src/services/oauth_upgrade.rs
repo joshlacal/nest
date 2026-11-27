@@ -15,10 +15,10 @@
 //! - One pending upgrade per old UUID
 //! - Commit is idempotent for same candidate and rejects competing candidates
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use super::gateway_scope::Scope;
 use crate::services::petrel_storage::ClientSessionData;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use rand::RngCore;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
@@ -126,7 +126,10 @@ fn space_scope_matches_lexicon_expansion(
     if grant_sp.collections.len() != expected_cols.len() {
         return false;
     }
-    grant_sp.collections.iter().all(|c| expected_cols.contains(&c.as_str()))
+    grant_sp
+        .collections
+        .iter()
+        .all(|c| expected_cols.contains(&c.as_str()))
 }
 
 /// Reads a `space:` scope the way the reference authorization server writes it.
@@ -138,9 +141,7 @@ fn space_scope_matches_lexicon_expansion(
 /// the grant back as `space:x?manage=create`. The registered request grammar applies the default only
 /// when `manage` is absent as well, and would read that grant as carrying no actions.
 /// This restores the reference meaning on a scope a server wrote.
-pub fn with_reference_space_action_default(
-    scope: Scope,
-) -> Scope {
+pub fn with_reference_space_action_default(scope: Scope) -> Scope {
     scope.with_server_defaults()
 }
 
@@ -450,6 +451,8 @@ pub struct UpgradeFlowState {
 /// Inactive candidate session staged in Redis prior to commit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StagedCandidateSession {
+    #[serde(default)]
+    pub version: u8,
     pub candidate_session_id: String,
     pub old_session_id: String,
     pub did: String,
@@ -777,8 +780,8 @@ impl OAuthUpgradeService {
             }
         }
         for scope in additional_scopes {
-            let parsed = Scope::parse(scope)
-                .map_err(|_| UpgradeError::DisallowedScope(scope.clone()))?;
+            let parsed =
+                Scope::parse(scope).map_err(|_| UpgradeError::DisallowedScope(scope.clone()))?;
             let registered = registered_spelling(&parsed).ok_or_else(|| {
                 UpgradeError::DisallowedScope(format!(
                     "scope is absent from current client registration: {scope}"
@@ -1096,6 +1099,7 @@ impl OAuthUpgradeService {
         let exchange_code = generate_exchange_code();
 
         let staged_candidate = StagedCandidateSession {
+            version: 3,
             candidate_session_id: candidate_session_id.clone(),
             old_session_id: flow.old_session_id.clone(),
             did: flow.old_did.clone(),
@@ -1245,6 +1249,9 @@ impl OAuthUpgradeService {
         )
         .map_err(|e| UpgradeError::Internal(format!("Candidate decryption failed: {e}")))?;
         let candidate: StagedCandidateSession = serde_json::from_str(&cand_json)?;
+        if candidate.version != 3 {
+            return Err(UpgradeError::CandidateNotFound);
+        }
         if candidate.expected_old_session_blob.is_empty() {
             return Err(UpgradeError::OldSessionInactive);
         }
@@ -2419,6 +2426,7 @@ mod tests {
 
         // StagedCandidateSession.flow_state must store the HMAC fingerprint of state, not raw state
         let staged = StagedCandidateSession {
+            version: 3,
             candidate_session_id: candidate_id.to_string(),
             old_session_id: old_session_id.to_string(),
             did: did.to_string(),
@@ -2570,6 +2578,7 @@ mod disposable_fence_tests {
             self.put(&old_key, "synthetic-old-session-cas").await;
             self.put(&old_index, DID).await;
             let staged = StagedCandidateSession {
+                version: 3,
                 candidate_session_id: candidate.into(),
                 old_session_id: old.into(),
                 did: DID.into(),
@@ -2619,14 +2628,11 @@ mod disposable_fence_tests {
         ClientSessionData {
             account_did: did.clone(),
             session_id: bearer.to_owned().into(),
-            host_url: url::Url::parse("http://127.0.0.1:9")
-                .unwrap()
-                .to_owned(),
+            host_url: url::Url::parse("http://127.0.0.1:9").unwrap().to_owned(),
             authserver_url: "http://127.0.0.1:9".into(),
             authserver_token_endpoint: "".into(),
             authserver_revocation_endpoint: None,
-            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto")
-                .unwrap(),
+            scopes: petrel_oauth_scopes::ScopeSet::parse("atproto").unwrap(),
             dpop_data: DpopClientData {
                 dpop_key,
                 dpop_authserver_nonce: "".into(),
@@ -2859,8 +2865,7 @@ mod reference_space_default_tests {
     #[test]
     fn the_library_reading_alone_does_not_match() {
         // Pins the reason the helper exists: without it the grant reads as manage-only.
-        let granted =
-            Scope::parse(&server_written(DID)).expect("granted scope");
+        let granted = Scope::parse(&server_written(DID)).expect("granted scope");
         assert!(!space_scope_matches_lexicon_expansion(
             &requested(),
             &granted,

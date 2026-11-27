@@ -6,8 +6,8 @@
 //! variants remain for isolated coordinator tests, not runtime configuration.
 //! Neither a receipt UUID nor a DID alone authorizes a retry; the receipt is bound
 //! to the original bearer HMAC.
-use async_trait::async_trait;
 use crate::services::petrel_storage::ClientSessionData;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -193,7 +193,7 @@ pub enum WorkFailure {
 pub struct CleanupAttempt {
     pub journal: CleanupJournal,
     /// Only retained across calls when the explicit policy permits it.
-    pub grant: Option<ClientSessionData>,
+    pub grant: Option<super::revocation::StoredGrantV3>,
 }
 
 #[async_trait]
@@ -224,7 +224,11 @@ pub trait CleanupEffects: Send + Sync {
         target: &CleanupTarget,
         receipt_id: Uuid,
     ) -> Result<(), WorkFailure>;
-    async fn revoke(&self, grant: &mut ClientSessionData, receipt_id: Uuid) -> RevokeOutcome;
+    async fn revoke(
+        &self,
+        grant: &mut super::revocation::StoredGrantV3,
+        receipt_id: Uuid,
+    ) -> RevokeOutcome;
 }
 
 /// One bounded attempt. A pending receipt can be retried after local retirement.
@@ -407,7 +411,13 @@ impl RedisCleanupStore<'_> {
                 .await
                 .map_err(|_| CleanupError::StorageUnavailable)?;
             encoded
-                .map(|value| self.open::<ClientSessionData>("logout_cleanup_grant", &key, &value))
+                .map(|value| {
+                    self.open::<super::revocation::StoredGrantV3>(
+                        "logout_cleanup_grant",
+                        &key,
+                        &value,
+                    )
+                })
                 .transpose()?
         } else {
             None
@@ -592,6 +602,7 @@ impl CleanupStore for RedisCleanupStore<'_> {
         final_journal.fence_released = false;
         let ordinary = self.seal("logout_cleanup", &key, &did, &journal)?;
         let final_encoded = self.seal("logout_cleanup", &key, &did, &final_journal)?;
+        let grant = super::revocation::StoredGrantV3::from(grant);
         let sealed_grant = if seconds > 0 {
             self.seal("logout_cleanup_grant", &self.grant_key(&hmac), &did, &grant)?
         } else {
@@ -976,7 +987,11 @@ impl CleanupEffects for NestCleanupEffects<'_> {
         // contains only authenticated deletion identities, never provider tokens.
         Ok(())
     }
-    async fn revoke(&self, grant: &mut ClientSessionData, receipt_id: Uuid) -> RevokeOutcome {
+    async fn revoke(
+        &self,
+        grant: &mut super::revocation::StoredGrantV3,
+        receipt_id: Uuid,
+    ) -> RevokeOutcome {
         let Some(store) = self.state.auth_store.as_deref() else {
             return RevokeOutcome::Failed("local store unavailable".into());
         };
@@ -991,6 +1006,7 @@ impl CleanupEffects for NestCleanupEffects<'_> {
         let Some(client) = self.state.oauth_client_for_profile(&self.oauth_profile) else {
             return RevokeOutcome::Failed("OAuth client unavailable".into());
         };
+        client.evict_session(&grant.session_id);
         with_revocation_deadline(
             crate::services::revocation::revoke_upstream(client, grant),
             PROVIDER_REVOKE_DEADLINE,
@@ -1167,6 +1183,9 @@ pub async fn run_runtime_cleanup(
         let attempt = backend
             .begin_or_resume(request, chrono::Utc::now().timestamp())
             .await?;
+        if let Some(client) = state.oauth_client_for_profile(&oauth_profile) {
+            client.evict_session(&request.bearer);
+        }
         continue_cleanup(
             &backend,
             &NestCleanupEffects {

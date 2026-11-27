@@ -457,7 +457,7 @@ async fn upgraded_session_keeps_its_device_ownership_when_another_session_owns_p
     use catbird::services::logout_cleanup::{
         CleanupStore, CredentialRetention, LogoutRequest, RedisCleanupStore,
     };
-    
+
     let db = TestDb::new().await;
     let store = cleanup_auth::store().await;
     let registry = PushRegistry::with_config(
@@ -728,8 +728,8 @@ async fn interrupted_upgrade_transfer_cannot_claim_candidate_device_cleanup_comp
         run_cleanup, CleanupEffects, CleanupTarget, Completion, CredentialRetention, LogoutRequest,
         RedisCleanupStore, WorkFailure, WorkStatus,
     };
-    use catbird::services::revocation::RevokeOutcome;
     use catbird::services::petrel_storage::ClientSessionData;
+    use catbird::services::revocation::RevokeOutcome;
     struct Effects<'a>(&'a PushRegistry);
     #[async_trait::async_trait]
     impl CleanupEffects for Effects<'_> {
@@ -743,7 +743,11 @@ async fn interrupted_upgrade_transfer_cannot_claim_candidate_device_cleanup_comp
         async fn erase_account(&self, _: &CleanupTarget, _: Uuid) -> Result<(), WorkFailure> {
             panic!("B is still live")
         }
-        async fn revoke(&self, _: &mut ClientSessionData, _: Uuid) -> RevokeOutcome {
+        async fn revoke(
+            &self,
+            _: &mut catbird::services::revocation::StoredGrantV3,
+            _: Uuid,
+        ) -> RevokeOutcome {
             panic!("shared-grant revocation must be deferred")
         }
     }

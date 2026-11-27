@@ -22,7 +22,10 @@ impl petrel::oauth::AssertionSigner for SigningKey {
         &self.kid
     }
 
-    fn sign<'a>(&'a self, input: &'a [u8]) -> petrel::rt::BoxFuture<'a, Result<[u8; 64], petrel::crypto::CryptoError>> {
+    fn sign<'a>(
+        &'a self,
+        input: &'a [u8],
+    ) -> petrel::rt::BoxFuture<'a, Result<[u8; 64], petrel::crypto::CryptoError>> {
         use petrel::crypto::{DpopSigner, SoftwareDpopSigner};
         Box::pin(async move {
             let signer = SoftwareDpopSigner::from_bytes(&self.secret_key.to_bytes().into())?;
