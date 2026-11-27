@@ -8,6 +8,7 @@ mod atproto_client;
 pub mod chat_poll;
 mod crypto;
 mod dpop_nonce_cache;
+pub mod gateway_scope;
 pub mod login_apply;
 pub mod login_restore;
 pub mod login_sync;

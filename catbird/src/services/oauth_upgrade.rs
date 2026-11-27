@@ -17,7 +17,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use jacquard_oauth::scopes::Scope;
+use super::gateway_scope::Scope;
 use jacquard_oauth::session::ClientSessionData;
 use rand::RngCore;
 use redis::AsyncCommands;
@@ -92,28 +92,18 @@ fn space_scope_matches_lexicon_expansion(
     granted: &Scope,
     account_did: &str,
 ) -> bool {
-    use jacquard_oauth::scopes::{SpaceAuthority, SpaceCollection, SpaceType};
-
     let (Scope::Space(req_sp), Scope::Space(grant_sp)) = (requested, granted) else {
         return false;
     };
-    let (SpaceType::Nsid(req_nsid), SpaceType::Nsid(grant_nsid)) =
-        (&req_sp.space_type, &grant_sp.space_type)
-    else {
-        return false;
-    };
-    if req_nsid.as_str() != grant_nsid.as_str() {
+    if req_sp.space_type == "*" || req_sp.space_type != grant_sp.space_type {
         return false;
     }
     if req_sp.skey != grant_sp.skey || req_sp.manage != grant_sp.manage {
         return false;
     }
 
-    let authority_ok = match (&req_sp.authority, &grant_sp.authority) {
-        (a, b) if a == b => true,
-        (SpaceAuthority::Self_, SpaceAuthority::Did(did)) => did.as_str() == account_did,
-        _ => false,
-    };
+    let authority_ok = req_sp.authority == grant_sp.authority
+        || (req_sp.authority == "self" && grant_sp.authority == account_did);
     if !authority_ok {
         return false;
     }
@@ -130,16 +120,13 @@ fn space_scope_matches_lexicon_expansion(
         return false;
     }
 
-    let Some(expected_cols) = known_space_lexicon_collections(req_nsid.as_str()) else {
+    let Some(expected_cols) = known_space_lexicon_collections(&req_sp.space_type) else {
         return false;
     };
     if grant_sp.collections.len() != expected_cols.len() {
         return false;
     }
-    grant_sp.collections.iter().all(|c| match c {
-        SpaceCollection::Nsid(n) => expected_cols.contains(&n.as_str()),
-        SpaceCollection::All => false,
-    })
+    grant_sp.collections.iter().all(|c| expected_cols.contains(&c.as_str()))
 }
 
 /// Reads a `space:` scope the way the reference authorization server writes it.
@@ -148,31 +135,18 @@ fn space_scope_matches_lexicon_expansion(
 /// create, update, delete) whenever `action` is absent, and its formatter leaves `action`
 /// out when the actions are exactly that default set. So a server that was asked for
 /// `space:x?action=create&action=delete&action=read&action=update&manage=create` writes
-/// the grant back as `space:x?manage=create`. `jacquard-oauth` applies the default only
+/// the grant back as `space:x?manage=create`. The registered request grammar applies the default only
 /// when `manage` is absent as well, and would read that grant as carrying no actions.
 /// This restores the reference meaning on a scope a server wrote.
 pub fn with_reference_space_action_default(
-    scope: Scope<smol_str::SmolStr>,
-) -> Scope<smol_str::SmolStr> {
-    use jacquard_oauth::scopes::SpaceAction;
-
-    match scope {
-        Scope::Space(mut space) if space.actions.is_empty() => {
-            space.actions.extend([
-                SpaceAction::Read,
-                SpaceAction::Create,
-                SpaceAction::Update,
-                SpaceAction::Delete,
-            ]);
-            Scope::Space(space)
-        }
-        other => other,
-    }
+    scope: Scope,
+) -> Scope {
+    scope.with_server_defaults()
 }
 
 /// Parses a scope string an authorization server wrote. `None` when it is not a scope.
-pub fn parse_server_scope(raw: &str) -> Option<Scope<smol_str::SmolStr>> {
-    Scope::<smol_str::SmolStr>::parse(raw)
+pub fn parse_server_scope(raw: &str) -> Option<Scope> {
+    Scope::parse(raw)
         .ok()
         .map(with_reference_space_action_default)
 }
@@ -750,7 +724,7 @@ impl OAuthUpgradeService {
         let parsed_current = current_scopes
             .iter()
             .map(|scope| {
-                Scope::<smol_str::SmolStr>::parse(scope)
+                Scope::parse(scope)
                     .map(with_reference_space_action_default)
                     .map_err(|_| {
                         UpgradeError::DisallowedScope(format!("invalid current scope: {scope}"))
@@ -769,7 +743,7 @@ impl OAuthUpgradeService {
         let registered = registered_max_scopes
             .iter()
             .map(|raw| {
-                Scope::<smol_str::SmolStr>::parse(raw)
+                Scope::parse(raw)
                     .map(|parsed| (raw.trim().to_string(), parsed))
                     .map_err(|_| {
                         UpgradeError::DisallowedScope(format!(
@@ -787,7 +761,7 @@ impl OAuthUpgradeService {
             ));
         }
 
-        let registered_spelling = |grant: &Scope<smol_str::SmolStr>| {
+        let registered_spelling = |grant: &Scope| {
             registered
                 .iter()
                 .find(|(_, requested)| registered_scope_covers_grant(requested, grant, old_did))
@@ -802,7 +776,7 @@ impl OAuthUpgradeService {
             }
         }
         for scope in additional_scopes {
-            let parsed = Scope::<smol_str::SmolStr>::parse(scope)
+            let parsed = Scope::parse(scope)
                 .map_err(|_| UpgradeError::DisallowedScope(scope.clone()))?;
             let registered = registered_spelling(&parsed).ok_or_else(|| {
                 UpgradeError::DisallowedScope(format!(
@@ -1031,7 +1005,7 @@ impl OAuthUpgradeService {
         // Parse requested scopes from flow
         let mut parsed_requested = Vec::new();
         for s in &flow.requested_scopes {
-            let parsed = Scope::<smol_str::SmolStr>::parse(s).map_err(|_| {
+            let parsed = Scope::parse(s).map_err(|_| {
                 UpgradeError::ScopeDowngrade(format!("invalid or unparseable requested scope: {s}"))
             })?;
             parsed_requested.push(parsed);
@@ -2854,11 +2828,11 @@ mod reference_space_default_tests {
     const COLLECTIONS: &str =
         "collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch";
 
-    fn requested() -> Scope<smol_str::SmolStr> {
+    fn requested() -> Scope {
         let raw = format!(
             "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&{COLLECTIONS}&manage=create&manage=delete"
         );
-        Scope::<smol_str::SmolStr>::parse(&raw).expect("requested scope")
+        Scope::parse(&raw).expect("requested scope")
     }
 
     /// What the reference server (and Swan) writes back for `requested()`: the account DID
@@ -2882,7 +2856,7 @@ mod reference_space_default_tests {
     fn the_library_reading_alone_does_not_match() {
         // Pins the reason the helper exists: without it the grant reads as manage-only.
         let granted =
-            Scope::<smol_str::SmolStr>::parse(&server_written(DID)).expect("granted scope");
+            Scope::parse(&server_written(DID)).expect("granted scope");
         assert!(!space_scope_matches_lexicon_expansion(
             &requested(),
             &granted,
@@ -2912,7 +2886,7 @@ mod reference_space_default_tests {
         ));
         assert_eq!(
             server_scope_spelling(&raw),
-            Scope::<smol_str::SmolStr>::parse(&raw)
+            Scope::parse(&raw)
                 .unwrap()
                 .to_string_normalized()
                 .to_string()
