@@ -73,6 +73,21 @@ jobs:
           git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
           git -C PetrelCatbird checkout --detach "$overlay"
 
+      # The gateway's intel proxy end-to-end test starts a real catbird-intel
+      # Bun server from ../../catbird-intel and verifies its ES256 service auth.
+      - name: Clone catbird-intel for the intel proxy end-to-end test
+        if: matrix.service == 'catbird'
+        run: git clone --depth 1 https://github.com/joshlacal/catbird-intel.git catbird-intel
+
+      - name: Setup Bun
+        if: matrix.service == 'catbird'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install catbird-intel dependencies
+        if: matrix.service == 'catbird'
+        working-directory: catbird-intel
+        run: bun install --frozen-lockfile
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
         with:
