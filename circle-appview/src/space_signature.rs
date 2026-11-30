@@ -85,22 +85,23 @@ pub fn credential_headers(key: &SigningKey, credential: &str, audience: &str) ->
         petrel_spaces::SigningKeyPair::from_p256_bytes(&key.to_bytes()).and_then(|proof_key| {
             petrel_spaces::sign_credential_request_minimal(credential.trim(), &proof_key, audience)
         });
-    if let Ok(signed) = signed {
+    if let Ok(mut signed) = signed {
+        // SpaceRequestHeaders zeroizes its credential on drop, so take each value out.
         let label_prefix = format!("{}=", petrel_spaces::SPACE_SIGNATURE_LABEL);
         let signature_input = signed
             .signature_input
             .strip_prefix(&label_prefix)
             .map(|rest| format!("{SIGNATURE_LABEL}={rest}"))
-            .unwrap_or(signed.signature_input);
+            .unwrap_or_else(|| std::mem::take(&mut signed.signature_input));
         let signature = signed
             .signature
             .strip_prefix(&label_prefix)
             .map(|rest| format!("{SIGNATURE_LABEL}={rest}"))
-            .unwrap_or(signed.signature);
+            .unwrap_or_else(|| std::mem::take(&mut signed.signature));
         return SpaceAuthHeaders {
             mac: None,
-            authorization: signed.authorization,
-            audience: Some(signed.atproto_space_audience),
+            authorization: std::mem::take(&mut signed.authorization),
+            audience: Some(std::mem::take(&mut signed.atproto_space_audience)),
             signature_input,
             signature,
         };
