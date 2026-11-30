@@ -1,0 +1,120 @@
+name: nest CI
+
+# Builds and tests the gateway (catbird/) and the Circle AppView
+# (circle-appview/) against the Petrel and PetrelCatbird commits pinned in
+# scripts/canonical-sibling-provenance.conf, the same inputs a release uses.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nest-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  # Debug info roughly triples the test target size and is not needed in CI.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  test:
+    name: ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [catbird, circle-appview]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5440:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      # The default config's Redis, used by unit tests that build an AppState.
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      # A throwaway Redis on another port for the disposable-fixture tests.
+      redis-disposable:
+        image: redis:7
+        ports: ["6390:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: nest/${{ matrix.service }}
+
+      - name: Fetch locked dependencies
+        working-directory: nest/${{ matrix.service }}
+        run: cargo fetch --locked
+
+      - name: Verify sibling provenance
+        run: nest/scripts/check-canonical-sibling-provenance.sh "${{ matrix.service }}"
+
+      - name: Test environment
+        run: |
+          if [ "${{ matrix.service }}" = catbird ]; then
+            # One gateway unit test opens a Postgres pool; point it at the service.
+            echo "CATBIRD_REQUEST_PUSH_TEST_DB=postgres://postgres@127.0.0.1:5440/postgres" >> "$GITHUB_ENV"
+          else
+            # sqlx::test databases and a throwaway session key for the AppView config.
+            echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres" >> "$GITHUB_ENV"
+            key=$(openssl rand -hex 32)
+            echo "::add-mask::$key"
+            echo "SESSION_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+          fi
+
+      - name: Test
+        working-directory: nest/${{ matrix.service }}
+        run: cargo test --locked
+
+      # The database-backed set AGENTS.md lists, against disposable Postgres and
+      # Redis. Other ignored tests need a paired mls-ds process or a dedicated
+      # environment and run from mls-ds/e2e-tests.
+      - name: Test against disposable Postgres and Redis
+        if: matrix.service == 'catbird'
+        working-directory: nest/catbird
+        env:
+          LITE_PUSH_DISPOSABLE: "1"
+          DATABASE_URL: postgres://postgres@127.0.0.1:5440/postgres
+          REDIS_URL: redis://127.0.0.1:6390
+        run: cargo test --locked --test push_session_signout -- --include-ignored
