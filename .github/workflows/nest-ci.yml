@@ -108,8 +108,14 @@ jobs:
       - name: Test environment
         run: |
           if [ "${{ matrix.service }}" = catbird ]; then
-            # One gateway unit test opens a Postgres pool; point it at the service.
-            echo "CATBIRD_REQUEST_PUSH_TEST_DB=postgres://postgres@127.0.0.1:5440/postgres" >> "$GITHUB_ENV"
+            # The lite-push and request-push tests need explicit disposable stores
+            # on non-default ports.
+            {
+              echo "LITE_PUSH_DISPOSABLE=1"
+              echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres"
+              echo "REDIS_URL=redis://127.0.0.1:6390"
+              echo "CATBIRD_REQUEST_PUSH_TEST_DB=postgres://postgres@127.0.0.1:5440/postgres"
+            } >> "$GITHUB_ENV"
           else
             # sqlx::test databases and a throwaway session key for the AppView config.
             echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres" >> "$GITHUB_ENV"
@@ -120,7 +126,7 @@ jobs:
 
       - name: Test
         working-directory: nest/${{ matrix.service }}
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       # The database-backed set AGENTS.md lists, against disposable Postgres and
       # Redis. Other ignored tests need a paired mls-ds process or a dedicated
@@ -128,8 +134,4 @@ jobs:
       - name: Test against disposable Postgres and Redis
         if: matrix.service == 'catbird'
         working-directory: nest/catbird
-        env:
-          LITE_PUSH_DISPOSABLE: "1"
-          DATABASE_URL: postgres://postgres@127.0.0.1:5440/postgres
-          REDIS_URL: redis://127.0.0.1:6390
         run: cargo test --locked --test push_session_signout -- --include-ignored
