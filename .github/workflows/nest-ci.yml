@@ -43,13 +43,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
-      # The default config's Redis, used by unit tests that build an AppState.
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s --health-timeout 5s --health-retries 20
       # A throwaway Redis on another port for the disposable-fixture tests.
       redis-disposable:
         image: redis:7
@@ -87,6 +80,15 @@ jobs:
         if: matrix.service == 'catbird'
         working-directory: catbird-intel
         run: bun install --frozen-lockfile
+
+      # Ubuntu's redis-server serves the default config's Redis on 6379, and
+      # the OAuth upgrade tests start their own isolated instances from the
+      # same binary instead of pulling a Redis container.
+      - name: Install Redis
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          redis-cli -p 6379 ping
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
