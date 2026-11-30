@@ -17,8 +17,9 @@ use futures_util::StreamExt;
 use petrel_core::{Did, Handle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::config::AppState;
 use crate::error::{AppError, AppResult};
@@ -1662,6 +1663,41 @@ fn is_allowed_mls_service_auth_lxm(lxm: Option<&str>) -> bool {
     }
 }
 
+type MlsResolverKey = (String, String);
+
+const MLS_DID_CACHE_CAPACITY: usize = 16_384;
+
+#[derive(Default)]
+struct UserMlsDidCache {
+    entries: HashMap<MlsResolverKey, (Option<String>, Instant)>,
+    insertion_order: VecDeque<MlsResolverKey>,
+}
+
+impl UserMlsDidCache {
+    fn get(&self, key: &MlsResolverKey, now: Instant) -> Option<Option<String>> {
+        self.entries
+            .get(key)
+            .filter(|(_, expires)| *expires > now)
+            .map(|(answer, _)| answer.clone())
+    }
+
+    fn insert(&mut self, key: MlsResolverKey, answer: Option<String>, now: Instant) {
+        let ttl = if answer.is_some() { 300 } else { 15 };
+        let entry = (answer, now + Duration::from_secs(ttl));
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = entry;
+            return;
+        }
+        if self.insertion_order.len() == MLS_DID_CACHE_CAPACITY {
+            if let Some(oldest) = self.insertion_order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+}
+
 async fn resolve_user_declared_mls_did(state: &AppState, user_did: &str) -> Option<String> {
     if let Some(push) = state.push.as_ref() {
         return push
@@ -1671,19 +1707,17 @@ async fn resolve_user_declared_mls_did(state: &AppState, user_did: &str) -> Opti
             .await
             .ok();
     }
-    type UserMlsDidCache = dashmap::DashMap<(String, String), (Option<String>, std::time::Instant)>;
-    static USER_MLS_DID_CACHE: std::sync::LazyLock<UserMlsDidCache> =
-        std::sync::LazyLock::new(dashmap::DashMap::new);
-
+    static CACHE: LazyLock<Mutex<UserMlsDidCache>> = LazyLock::new(Mutex::default);
     let plc_url =
         std::env::var("PLC_DIRECTORY_URL").unwrap_or_else(|_| "https://plc.directory".to_string());
     let cache_key = (plc_url.clone(), user_did.to_string());
-    let now = std::time::Instant::now();
-    if let Some(entry) = USER_MLS_DID_CACHE.get(&cache_key) {
-        let (ref cached, expires_at) = *entry;
-        if now < expires_at {
-            return cached.clone();
-        }
+    let now = Instant::now();
+    if let Some(cached) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key, now)
+    {
+        return cached;
     }
     let fallback = crate::services::push::gateway::HttpMlsDsIdentityResolver::new(
         state.raw_http_client.clone(),
@@ -1691,15 +1725,10 @@ async fn resolve_user_declared_mls_did(state: &AppState, user_did: &str) -> Opti
     );
     use crate::services::push::gateway::MlsDsIdentityResolver as _;
     let resolved = fallback.resolve_user_mls_service_did(user_did).await.ok();
-    let ttl = if resolved.is_some() {
-        std::time::Duration::from_secs(300)
-    } else {
-        std::time::Duration::from_secs(15)
-    };
-    if USER_MLS_DID_CACHE.len() >= 16_384 {
-        USER_MLS_DID_CACHE.retain(|_, (_, exp)| *exp > now);
-    }
-    USER_MLS_DID_CACHE.insert(cache_key, (resolved.clone(), now + ttl));
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key, resolved.clone(), now);
     resolved
 }
 
@@ -2617,6 +2646,26 @@ fn moderation_record_write(body: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::config::OAuthConfig;
+
+    #[test]
+    fn mls_did_cache_bounds_unexpired_entries_and_honors_negative_ttl() {
+        let mut cache = UserMlsDidCache::default();
+        let now = Instant::now();
+        let key = |n: usize| ("https://directory.test".to_owned(), format!("did:plc:{n}"));
+        cache.insert(key(0), None, now);
+        assert_eq!(cache.get(&key(0), now), Some(None));
+        assert_eq!(cache.get(&key(0), now + Duration::from_secs(15)), None);
+        let did = Some("did:web:delivery.test".to_owned());
+        for i in 0..MLS_DID_CACHE_CAPACITY {
+            cache.insert(key(i), did.clone(), now);
+        }
+        assert_eq!(cache.insertion_order.len(), cache.entries.len());
+        cache.insert(key(MLS_DID_CACHE_CAPACITY), did.clone(), now);
+        assert_eq!(cache.entries.len(), MLS_DID_CACHE_CAPACITY);
+        assert_eq!(cache.get(&key(0), now), None);
+        assert_eq!(cache.get(&key(1), now), Some(did));
+        assert_eq!(cache.get(&key(1), now + Duration::from_secs(300)), None);
+    }
 
     #[test]
     fn moderation_record_writes_are_detected_including_batches() {
