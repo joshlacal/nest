@@ -683,6 +683,35 @@ impl MlsAuthService {
         device_id_override: Option<&str>,
         dpop_data: Option<&crate::middleware::SessionDpopData>,
     ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
+        self.proxy_clean_chat_request_with_read_headers(
+            session,
+            method,
+            lexicon,
+            query_string,
+            body,
+            content_type,
+            device_id_override,
+            dpop_data,
+            None,
+        )
+        .await
+    }
+
+    /// Make a clean-chat authenticated request while preserving optional Ed25519
+    /// `catbird-chat-read` / `catbird-chat-read-signature` headers (`M-F07`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_clean_chat_request_with_read_headers(
+        &self,
+        session: &CatbirdSession,
+        method: reqwest::Method,
+        lexicon: &str,
+        query_string: Option<&str>,
+        body: Option<bytes::Bytes>,
+        content_type: Option<&str>,
+        device_id_override: Option<&str>,
+        dpop_data: Option<&crate::middleware::SessionDpopData>,
+        chat_read_headers: Option<(Option<&str>, Option<&str>)>,
+    ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
         let service_url = self
             .service_url()
             .ok_or_else(|| AppError::Config("Chat delivery service URL not configured".into()))?;
@@ -740,6 +769,15 @@ impl MlsAuthService {
             .header("Authorization", format!("Bearer {}", token))
             .header("x-catbird-chat-device-id", &device_id);
 
+        if let Some((read_claim, read_sig)) = chat_read_headers {
+            if let Some(claim) = read_claim {
+                request = request.header("catbird-chat-read", claim);
+            }
+            if let Some(sig) = read_sig {
+                request = request.header("catbird-chat-read-signature", sig);
+            }
+        }
+
         if let Some(ct) = content_type {
             request = request.header("Content-Type", ct);
         }
@@ -757,7 +795,9 @@ impl MlsAuthService {
             .read_bounded_mls_response(session, response, "Chat")
             .await?;
 
-        probe_bytes_encoding(lexicon, status, &body);
+        if lexicon != "blue.catbird.chat.relaySpaceRead" {
+            probe_bytes_encoding(lexicon, status, &body);
+        }
 
         tracing::debug!(
             lexicon = %lexicon,

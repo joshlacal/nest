@@ -1671,14 +1671,36 @@ async fn resolve_user_declared_mls_did(state: &AppState, user_did: &str) -> Opti
             .await
             .ok();
     }
+    type UserMlsDidCache = dashmap::DashMap<(String, String), (Option<String>, std::time::Instant)>;
+    static USER_MLS_DID_CACHE: std::sync::LazyLock<UserMlsDidCache> =
+        std::sync::LazyLock::new(dashmap::DashMap::new);
+
     let plc_url =
         std::env::var("PLC_DIRECTORY_URL").unwrap_or_else(|_| "https://plc.directory".to_string());
+    let cache_key = (plc_url.clone(), user_did.to_string());
+    let now = std::time::Instant::now();
+    if let Some(entry) = USER_MLS_DID_CACHE.get(&cache_key) {
+        let (ref cached, expires_at) = *entry;
+        if now < expires_at {
+            return cached.clone();
+        }
+    }
     let fallback = crate::services::push::gateway::HttpMlsDsIdentityResolver::new(
         state.raw_http_client.clone(),
         plc_url,
     );
     use crate::services::push::gateway::MlsDsIdentityResolver as _;
-    fallback.resolve_user_mls_service_did(user_did).await.ok()
+    let resolved = fallback.resolve_user_mls_service_did(user_did).await.ok();
+    let ttl = if resolved.is_some() {
+        std::time::Duration::from_secs(300)
+    } else {
+        std::time::Duration::from_secs(15)
+    };
+    if USER_MLS_DID_CACHE.len() >= 16_384 {
+        USER_MLS_DID_CACHE.retain(|_, (_, exp)| *exp > now);
+    }
+    USER_MLS_DID_CACHE.insert(cache_key, (resolved.clone(), now + ttl));
+    resolved
 }
 
 /// Allows `getServiceAuth` as `GET` for:
@@ -1982,6 +2004,7 @@ fn forwards_proxy_response_header(name: &str) -> bool {
             | "cache-control"
             | "etag"
             | "last-modified"
+            | "atproto-space-mac"
             | "atproto-space-commit"
             | "atproto-space-record"
             | "signature-input"
@@ -2222,10 +2245,17 @@ pub async fn proxy_xrpc(
             .or_else(|| headers.get("x-device-id"))
             .and_then(|v| v.to_str().ok());
 
+        let chat_read_claim = headers
+            .get("catbird-chat-read")
+            .and_then(|v| v.to_str().ok());
+        let chat_read_sig = headers
+            .get("catbird-chat-read-signature")
+            .and_then(|v| v.to_str().ok());
+
         let (status, response_headers, response_body) =
             if MlsAuthService::is_clean_chat_lexicon(&lexicon) {
                 mls_service
-                    .proxy_clean_chat_request(
+                    .proxy_clean_chat_request_with_read_headers(
                         &session,
                         method.try_into().unwrap_or(reqwest::Method::GET),
                         &lexicon,
@@ -2234,6 +2264,7 @@ pub async fn proxy_xrpc(
                         content_type,
                         device_id_header,
                         dpop_data.as_ref().map(|ext| &ext.0),
+                        Some((chat_read_claim, chat_read_sig)),
                     )
                     .await?
             } else {
@@ -3466,6 +3497,7 @@ mod space_response_header_tests {
     #[test]
     fn forwards_http_signature_mac_headers_only() {
         for name in [
+            "atproto-space-mac",
             "atproto-space-commit",
             "atproto-space-record",
             "signature-input",

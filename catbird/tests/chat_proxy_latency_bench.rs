@@ -258,6 +258,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
 
     let send_resp = Arc::clone(&send_resp_bytes);
     let entries_resp = Arc::clone(&entries_resp_bytes);
+    let space_blob_resp = Arc::new(vec![0x7Au8; 65_536]);
     let ds_router = Router::new()
         .route(
             "/xrpc/blue.catbird.chat.sendMessage",
@@ -275,15 +276,52 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
         )
         .route(
             "/xrpc/blue.catbird.chat.getEntries",
-            get(move || {
+            get(move |req_headers: axum::http::HeaderMap| {
                 let body = Arc::clone(&entries_resp);
+                let saw_read_hdr = req_headers.contains_key("catbird-chat-read")
+                    && req_headers.contains_key("catbird-chat-read-signature");
                 async move {
-                    (
+                    let mut resp = (
                         StatusCode::OK,
                         [("content-type", "application/json")],
                         (*body).clone(),
                     )
-                        .into_response()
+                        .into_response();
+                    if saw_read_hdr {
+                        resp.headers_mut().insert(
+                            "etag",
+                            axum::http::HeaderValue::from_static("\"read-auth-verified\""),
+                        );
+                    }
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/xrpc/blue.catbird.chat.relaySpaceRead",
+            post({
+                let blob = Arc::clone(&space_blob_resp);
+                move |_req_body: axum::body::Bytes| {
+                    let body = Arc::clone(&blob);
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [
+                                ("content-type", "application/octet-stream"),
+                                ("atproto-space-mac", "mac-proof-v1"),
+                                ("atproto-space-commit", "commit-proof-v1"),
+                                ("atproto-space-record", "record-proof-v1"),
+                                (
+                                    "signature-input",
+                                    "sig1=(\"atproto-space-commit\");created=1700000000",
+                                ),
+                                ("signature", "sig1=:YWJj:"),
+                                ("vary", "Accept-Signature"),
+                            ],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
                 }
             }),
         )
@@ -444,7 +482,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
     }
 
     let get_uri = format!(
-        "/xrpc/blue.catbird.chat.getEntries?actorDeviceId={device_id}&conversationId={}&afterSeq=0&limit=40",
+        "/xrpc/blue.catbird.chat.getEntries?actorDeviceId={device_id}&conversationId={}&afterSeq=0&limit=40&includeState=true&deletionsAfter=0",
         Uuid::new_v4()
     );
     let mut get_samples = Vec::with_capacity(iters);
@@ -453,11 +491,18 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
             .method("GET")
             .uri(&get_uri)
             .header(AUTHORIZATION, &bearer)
+            .header("catbird-chat-read", "eyJ2IjoxfQ")
+            .header("catbird-chat-read-signature", "c2lnbmF0dXJl")
             .body(Body::empty())
             .unwrap();
         let t0 = Instant::now();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("etag").and_then(|v| v.to_str().ok()),
+            Some("\"read-auth-verified\""),
+            "nest must forward catbird-chat-read + catbird-chat-read-signature to mls-ds"
+        );
         let _ = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
@@ -465,6 +510,53 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
     }
     let (get_p50, get_p95, get_mean) = percentiles_us(&mut get_samples);
     println!(
-        "[BENCH nest::proxy_xrpc getEntries 40-rows (~110KiB)] p50={get_p50:.1}us p95={get_p95:.1}us mean={get_mean:.1}us (n={iters})"
+        "[BENCH nest::proxy_xrpc getEntries+includeState 40-rows (~110KiB)] p50={get_p50:.1}us p95={get_p95:.1}us mean={get_mean:.1}us (n={iters})"
+    );
+
+    let relay_body = serde_json::to_vec(&json!({
+        "actorDeviceId": device_id.to_string(),
+        "targetDid": "did:plc:z72i7hdynmk6r22z27h6tvur",
+        "nsid": "com.atproto.space.getBlob",
+        "query": "space=at%3Aspace%2Fdid%3Aplc%3Az72i7hdynmk6r22z27h6tvur%2Fblue.catbird.labyrinth.conversation%2Fc-0&cid=bafkreia",
+        "credential": "eyJhbGciOiJFUzI1NiJ9.e30.c2ln",
+        "spaceAudience": "did:plc:z72i7hdynmk6r22z27h6tvur",
+        "signatureInput": "sig1=(\"@method\" \"@target-uri\");created=1700000000",
+        "signature": "sig1=:YWJj:"
+    }))
+    .unwrap();
+    let mut relay_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/xrpc/blue.catbird.chat.relaySpaceRead")
+            .header(AUTHORIZATION, &bearer)
+            .header("content-type", "application/json")
+            .body(Body::from(relay_body.clone()))
+            .unwrap();
+        let t0 = Instant::now();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        for hdr in [
+            "atproto-space-mac",
+            "atproto-space-commit",
+            "atproto-space-record",
+            "signature-input",
+            "signature",
+            "vary",
+        ] {
+            assert!(
+                resp.headers().contains_key(hdr),
+                "nest must preserve Space proof response header {hdr}"
+            );
+        }
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 65_536);
+        relay_samples.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+    }
+    let (relay_p50, relay_p95, relay_mean) = percentiles_us(&mut relay_samples);
+    println!(
+        "[BENCH nest::proxy_xrpc relaySpaceRead 64KiB-blob] p50={relay_p50:.1}us p95={relay_p95:.1}us mean={relay_mean:.1}us (n={iters})"
     );
 }

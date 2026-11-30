@@ -1068,9 +1068,9 @@ pub fn validate_atproto_proxy_headers(
 /// All other headers (e.g. host, forwarded, x-forwarded-*, sec-*, cookie, authorization, dpop, hop-by-hop) are dropped.
 pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut HeaderMap) {
     for (name, value) in client_headers.iter() {
-        let name_lower = name.as_str().to_lowercase();
+        let name_str = name.as_str();
         if matches!(
-            name_lower.as_str(),
+            name_str,
             "accept"
                 | "accept-encoding"
                 | "accept-language"
@@ -1078,8 +1078,12 @@ pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut Heade
                 | "atproto-accept-labelers"
                 | "accept-signature"
                 | "atproto-space-credential"
+                | "atproto-space-audience"
+                | "atproto-space-want-mac"
+                | "signature-input"
+                | "signature"
         ) {
-            if name_lower == "content-type" && out_headers.contains_key(CONTENT_TYPE) {
+            if name_str == "content-type" && out_headers.contains_key(CONTENT_TYPE) {
                 continue;
             }
             out_headers.insert(name.clone(), value.clone());
