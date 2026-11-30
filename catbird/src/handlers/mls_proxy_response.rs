@@ -20,7 +20,18 @@ pub(super) fn build_response(
             response = response.header(name_str, response_body.len().to_string());
         } else if matches!(
             name_str,
-            "content-type" | "cache-control" | "etag" | "last-modified" | "retry-after"
+            "content-type"
+                | "cache-control"
+                | "etag"
+                | "last-modified"
+                | "retry-after"
+                | "atproto-space-mac"
+                | "atproto-space-commit"
+                | "atproto-space-record"
+                | "signature-input"
+                | "signature"
+                | "vary"
+                | "access-control-expose-headers"
         ) {
             if let Ok(v) = reqwest::header::HeaderValue::to_str(value) {
                 response = response.header(name_str, v);

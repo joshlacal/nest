@@ -266,17 +266,23 @@ impl ServiceAuthProvider {
                 });
             }
         };
-        let json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+        #[derive(serde::Deserialize)]
+        struct ServiceAuthTokenResponse {
+            token: Option<serde_json::Value>,
+        }
+
+        let parsed: ServiceAuthTokenResponse = serde_json::from_slice(&body).map_err(|e| {
             AppError::Internal(format!("Invalid getServiceAuth JSON response: {}", e))
         })?;
 
-        let token = json
-            .get("token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                AppError::Internal("getServiceAuth response missing 'token' string".into())
-            })?
-            .to_string();
+        let token = match parsed.token {
+            Some(serde_json::Value::String(s)) => s,
+            _ => {
+                return Err(AppError::Internal(
+                    "getServiceAuth response missing 'token' string".into(),
+                ))
+            }
+        };
 
         Ok(token)
     }

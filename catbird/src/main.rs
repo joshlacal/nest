@@ -184,12 +184,24 @@ async fn main() -> anyhow::Result<()> {
                 axum::http::header::CONTENT_TYPE,
                 axum::http::header::ACCEPT,
                 axum::http::HeaderName::from_static("accept-signature"),
+                axum::http::HeaderName::from_static("atproto-space-credential"),
+                axum::http::HeaderName::from_static("atproto-space-audience"),
+                axum::http::HeaderName::from_static("atproto-space-want-mac"),
+                axum::http::HeaderName::from_static("signature-input"),
+                axum::http::HeaderName::from_static("signature"),
+                axum::http::HeaderName::from_static("catbird-chat-read"),
+                axum::http::HeaderName::from_static("catbird-chat-read-signature"),
+                axum::http::HeaderName::from_static("x-catbird-chat-device-id"),
+                axum::http::HeaderName::from_static("x-catbird-device-id"),
+                axum::http::HeaderName::from_static("x-catbird-request-id"),
             ])
             .expose_headers([
+                axum::http::HeaderName::from_static("atproto-space-mac"),
                 axum::http::HeaderName::from_static("atproto-space-commit"),
                 axum::http::HeaderName::from_static("atproto-space-record"),
                 axum::http::HeaderName::from_static("signature-input"),
                 axum::http::HeaderName::from_static("signature"),
+                axum::http::header::RETRY_AFTER,
             ])
     };
 

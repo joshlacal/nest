@@ -96,3 +96,43 @@ fn existing_metadata_and_error_body_are_preserved() {
         .unwrap();
     assert_eq!(forwarded, body);
 }
+
+#[test]
+fn relay_space_read_proof_headers_are_preserved_and_auth_excluded() {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("content-type", "application/octet-stream"),
+        ("atproto-space-mac", "mac-proof-b64"),
+        ("atproto-space-commit", "commit-proof-b64"),
+        ("atproto-space-record", "record-proof-b64"),
+        ("signature-input", "sig1=(\"atproto-space-commit\");created=1700000000"),
+        ("signature", "sig1=:YWJj:"),
+        ("vary", "Accept-Signature"),
+        (
+            "access-control-expose-headers",
+            "Atproto-Space-Commit, Atproto-Space-Record, Signature-Input, Signature, Atproto-Space-Mac",
+        ),
+        ("authorization", "Bearer must-not-leak"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+
+    let response = build_response(200, &headers, Bytes::from_static(b"cipherblob"));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("authorization"));
+    for expected in [
+        "content-type",
+        "atproto-space-mac",
+        "atproto-space-commit",
+        "atproto-space-record",
+        "signature-input",
+        "signature",
+        "vary",
+        "access-control-expose-headers",
+    ] {
+        assert!(
+            response.headers().contains_key(expected),
+            "missing Space proof header {expected}"
+        );
+    }
+}

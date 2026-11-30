@@ -631,7 +631,7 @@ impl MlsAuthService {
 
         let session_id_str = session.id.to_string();
         let mut stream = response.bytes_stream();
-        let mut body_vec = Vec::new();
+        let mut body_vec = Vec::with_capacity(content_length.unwrap_or(0).min(256 * 1024));
 
         while let Some(chunk_result) = stream.next().await {
             let chunk = chunk_result
@@ -683,6 +683,35 @@ impl MlsAuthService {
         device_id_override: Option<&str>,
         dpop_data: Option<&crate::middleware::SessionDpopData>,
     ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
+        self.proxy_clean_chat_request_with_read_headers(
+            session,
+            method,
+            lexicon,
+            query_string,
+            body,
+            content_type,
+            device_id_override,
+            dpop_data,
+            None,
+        )
+        .await
+    }
+
+    /// Make a clean-chat authenticated request while preserving optional Ed25519
+    /// `catbird-chat-read` / `catbird-chat-read-signature` headers (`M-F07`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_clean_chat_request_with_read_headers(
+        &self,
+        session: &CatbirdSession,
+        method: reqwest::Method,
+        lexicon: &str,
+        query_string: Option<&str>,
+        body: Option<bytes::Bytes>,
+        content_type: Option<&str>,
+        device_id_override: Option<&str>,
+        dpop_data: Option<&crate::middleware::SessionDpopData>,
+        chat_read_headers: Option<(Option<&str>, Option<&str>)>,
+    ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
         let service_url = self
             .service_url()
             .ok_or_else(|| AppError::Config("Chat delivery service URL not configured".into()))?;
@@ -701,11 +730,14 @@ impl MlsAuthService {
         // Determine device ID:
         // 1. Explicit override (e.g. from x-catbird-chat-device-id header)
         // 2. Request body (actorDeviceId / deviceId / recipientDeviceId)
-        // 3. Database lookup for session.did in chat.devices (active device)
-        // 4. Fallback UUIDv4
+        // 3. Query string (actorDeviceId / deviceId / recipientDeviceId on GET procedures)
+        // 4. Database lookup for session.did in chat.devices (active device)
+        // 5. Fallback UUIDv4
         let device_id = if let Some(id) =
             extract_chat_device_id(device_id_override, body.as_deref())?
         {
+            id
+        } else if let Some(id) = extract_chat_device_id_from_query(query_string)? {
             id
         } else if let Some(ref pool) = self.state.push_db {
             let row: Option<(Uuid,)> = sqlx::query_as(
@@ -737,6 +769,15 @@ impl MlsAuthService {
             .header("Authorization", format!("Bearer {}", token))
             .header("x-catbird-chat-device-id", &device_id);
 
+        if let Some((read_claim, read_sig)) = chat_read_headers {
+            if let Some(claim) = read_claim {
+                request = request.header("catbird-chat-read", claim);
+            }
+            if let Some(sig) = read_sig {
+                request = request.header("catbird-chat-read-signature", sig);
+            }
+        }
+
         if let Some(ct) = content_type {
             request = request.header("Content-Type", ct);
         }
@@ -754,7 +795,9 @@ impl MlsAuthService {
             .read_bounded_mls_response(session, response, "Chat")
             .await?;
 
-        probe_bytes_encoding(lexicon, status, &body);
+        if lexicon != "blue.catbird.chat.relaySpaceRead" {
+            probe_bytes_encoding(lexicon, status, &body);
+        }
 
         tracing::debug!(
             lexicon = %lexicon,
@@ -780,7 +823,280 @@ pub fn validate_chat_device_id(id: &str) -> AppResult<&str> {
     Ok(id)
 }
 
-/// Extract and validate `x-catbird-chat-device-id` from client header override or JSON body.
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrIgnore;
+    impl<'de> serde::de::Visitor<'de> for StringOrIgnore {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or any JSON value")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrIgnore)
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ChatDeviceIdFields {
+    #[serde(
+        rename = "actorDeviceId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    actor_device_id: Option<String>,
+    #[serde(
+        rename = "deviceId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    device_id: Option<String>,
+    #[serde(
+        rename = "recipientDeviceId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    recipient_device_id: Option<String>,
+}
+
+impl ChatDeviceIdFields {
+    fn into_first_id(self) -> Option<String> {
+        self.actor_device_id
+            .or(self.device_id)
+            .or(self.recipient_device_id)
+    }
+}
+
+fn deserialize_optional_fields<'de, D>(
+    deserializer: D,
+) -> Result<Option<ChatDeviceIdFields>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct FieldsOrIgnore;
+    impl<'de> serde::de::Visitor<'de> for FieldsOrIgnore {
+        type Value = Option<ChatDeviceIdFields>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object or any JSON value")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let de = serde::de::value::MapAccessDeserializer::new(map);
+            ChatDeviceIdFields::deserialize(de).map(Some)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(FieldsOrIgnore)
+}
+
+#[derive(Default, serde::Deserialize)]
+struct SignedRequestInner {
+    #[serde(default, deserialize_with = "deserialize_optional_fields")]
+    body: Option<ChatDeviceIdFields>,
+}
+
+fn deserialize_optional_signed_request<'de, D>(
+    deserializer: D,
+) -> Result<Option<SignedRequestInner>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SignedReqOrIgnore;
+    impl<'de> serde::de::Visitor<'de> for SignedReqOrIgnore {
+        type Value = Option<SignedRequestInner>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("signedRequest object or any JSON value")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let de = serde::de::value::MapAccessDeserializer::new(map);
+            SignedRequestInner::deserialize(de).map(Some)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(SignedReqOrIgnore)
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ChatDeviceIdEnvelope {
+    #[serde(
+        rename = "signedRequest",
+        default,
+        deserialize_with = "deserialize_optional_signed_request"
+    )]
+    signed_request: Option<SignedRequestInner>,
+    #[serde(default, deserialize_with = "deserialize_optional_fields")]
+    body: Option<ChatDeviceIdFields>,
+    #[serde(
+        rename = "actorDeviceId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    actor_device_id: Option<String>,
+    #[serde(
+        rename = "deviceId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    device_id: Option<String>,
+    #[serde(
+        rename = "recipientDeviceId",
+        default,
+        deserialize_with = "deserialize_optional_string"
+    )]
+    recipient_device_id: Option<String>,
+}
+
+/// Extract and validate `x-catbird-chat-device-id` from client header override or JSON body
+/// without allocating a full `serde_json::Value` DOM over ciphertext/commit payloads.
 pub fn extract_chat_device_id(
     device_id_override: Option<&str>,
     body: Option<&[u8]>,
@@ -789,22 +1105,109 @@ pub fn extract_chat_device_id(
         return Ok(Some(validate_chat_device_id(id)?.to_string()));
     }
     if let Some(raw_body) = body {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw_body) {
-            let inner = v
-                .get("signedRequest")
-                .and_then(|sr| sr.get("body"))
-                .unwrap_or_else(|| v.get("body").unwrap_or(&v));
-            if let Some(id) = inner
-                .get("actorDeviceId")
-                .or_else(|| inner.get("deviceId"))
-                .or_else(|| inner.get("recipientDeviceId"))
-                .and_then(|d| d.as_str())
-            {
-                return Ok(Some(validate_chat_device_id(id)?.to_string()));
+        if let Ok(env) = serde_json::from_slice::<ChatDeviceIdEnvelope>(raw_body) {
+            let candidate = if let Some(sr_body) = env.signed_request.and_then(|sr| sr.body) {
+                sr_body.into_first_id()
+            } else if let Some(inner_body) = env.body {
+                inner_body.into_first_id()
+            } else {
+                env.actor_device_id
+                    .or(env.device_id)
+                    .or(env.recipient_device_id)
+            };
+            if let Some(id) = candidate {
+                return Ok(Some(validate_chat_device_id(&id)?.to_string()));
             }
         }
     }
     Ok(None)
+}
+
+/// Extract and validate `actorDeviceId` / `deviceId` / `recipientDeviceId` from an XRPC query string.
+fn extract_chat_device_id_from_query(query_string: Option<&str>) -> AppResult<Option<String>> {
+    let Some(qs) = query_string.filter(|q| !q.is_empty()) else {
+        return Ok(None);
+    };
+    let mut actor_device_id = None;
+    let mut device_id = None;
+    let mut recipient_device_id = None;
+    for (key, value) in url::form_urlencoded::parse(qs.as_bytes()) {
+        match key.as_ref() {
+            "actorDeviceId" if actor_device_id.is_none() => {
+                actor_device_id = Some(value.into_owned());
+            }
+            "deviceId" if device_id.is_none() => {
+                device_id = Some(value.into_owned());
+            }
+            "recipientDeviceId" if recipient_device_id.is_none() => {
+                recipient_device_id = Some(value.into_owned());
+            }
+            _ => {}
+        }
+    }
+    if let Some(id) = actor_device_id.or(device_id).or(recipient_device_id) {
+        return Ok(Some(validate_chat_device_id(&id)?.to_string()));
+    }
+    Ok(None)
+}
+
+/// Fast byte-level check for `probe_bytes_encoding`:
+/// - Returns `Some(false)` when none of `BYTE_FIELDS` appear in `body` at all.
+/// - Returns `Some(true)` when at least one `BYTE_FIELDS` key appears and EVERY occurrence
+///   is immediately encoded as `{"$bytes": ...}` or `null` (so no bare-string fault exists).
+/// - Returns `None` if any occurrence might be a bare string or malformed object, triggering
+///   the full structured `serde_json::Value` diagnostic walk.
+fn fast_check_byte_fields_clean(body: &[u8]) -> Option<bool> {
+    let len = body.len();
+    let mut saw_any = false;
+    let mut i = 0usize;
+    while i + 9 < len {
+        if body[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_len = match body[i + 1] {
+            b'g' if body[i..].starts_with(b"\"groupId\"") => 9,
+            b'g' if body[i..].starts_with(b"\"groupContextHash\"") => 18,
+            b'c' if body[i..].starts_with(b"\"confirmationTag\"") => 17,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut cursor = i + key_len;
+        i = cursor;
+        while cursor < len && body[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= len || body[cursor] != b':' {
+            continue;
+        }
+        saw_any = true;
+        cursor += 1;
+        while cursor < len && body[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= len {
+            return None;
+        }
+        if body[cursor..].starts_with(b"null") {
+            i = cursor + 4;
+            continue;
+        }
+        if body[cursor] != b'{' {
+            return None;
+        }
+        cursor += 1;
+        while cursor < len && body[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if !body[cursor..].starts_with(b"\"$bytes\"") {
+            return None;
+        }
+        i = cursor + 8;
+    }
+    Some(saw_any)
 }
 
 /// TEMPORARY diagnostic (2026-08-22). The iOS client cannot decode
@@ -829,6 +1232,12 @@ fn probe_bytes_encoding(lexicon: &str, status: u16, body: &[u8]) {
         || body.len() > MAX_PROBE_BYTES
     {
         return;
+    }
+
+    match fast_check_byte_fields_clean(body) {
+        Some(false) => return,
+        Some(true) if !tracing::enabled!(tracing::Level::DEBUG) => return,
+        _ => {}
     }
 
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1185,5 +1594,62 @@ mod tests {
                 "Expected BadRequest for invalid body actorDeviceId '{bad_id}', got: {body_err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_zero_dom_extract_chat_device_id_and_query_and_fast_bytes_probe() {
+        let nested = serde_json::to_vec(&serde_json::json!({
+            "signedRequest": {
+                "signature": "c2ln",
+                "body": {
+                    "actorDeviceId": "018f3f6a-7b2c-4d91-8a5e-0f123456789a",
+                    "applicationMessage": { "bytes": "A".repeat(32_768) }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_chat_device_id(None, Some(&nested))
+                .unwrap()
+                .as_deref(),
+            Some("018f3f6a-7b2c-4d91-8a5e-0f123456789a")
+        );
+
+        let non_string_fallback = serde_json::to_vec(&serde_json::json!({
+            "actorDeviceId": 12345,
+            "deviceId": "dev-valid-01"
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_chat_device_id(None, Some(&non_string_fallback))
+                .unwrap()
+                .as_deref(),
+            Some("dev-valid-01")
+        );
+
+        assert_eq!(
+            extract_chat_device_id_from_query(Some(
+                "conversationId=abc&actorDeviceId=018f3f6a-7b2c-4d91-8a5e-0f123456789a&limit=20"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("018f3f6a-7b2c-4d91-8a5e-0f123456789a")
+        );
+        assert!(extract_chat_device_id_from_query(Some("actorDeviceId=bad%20id")).is_err());
+
+        assert_eq!(
+            fast_check_byte_fields_clean(br#"{"entries":[]}"#),
+            Some(false)
+        );
+        assert_eq!(
+            fast_check_byte_fields_clean(
+                br#"{"coordinates":{"groupId":{"$bytes":"AA=="},"confirmationTag":null}}"#
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            fast_check_byte_fields_clean(br#"{"coordinates":{"groupId":"bareString=="}}"#),
+            None
+        );
     }
 }

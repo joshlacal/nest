@@ -729,9 +729,15 @@ impl AtProtoClient {
         session_id: Option<&str>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> AppResult<bytes::Bytes> {
+        let initial_cap = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(max_size)
+            .min(64 * 1024);
         let mut held_permit = permit;
         let mut stream = response.bytes_stream();
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity(initial_cap);
 
         while let Some(chunk_result) = stream.next().await {
             let chunk = chunk_result?;
@@ -810,8 +816,27 @@ impl AtProtoClient {
         };
         let key = p256::SecretKey::try_from(ec)
             .map_err(|_| AppError::Crypto("Invalid session DPoP private key".into()))?;
-        let signer = petrel::crypto::SoftwareDpopSigner::from_bytes(&key.to_bytes().into())
-            .map_err(|e| AppError::Crypto(e.to_string()))?;
+        let key_bytes: [u8; 32] = key.to_bytes().into();
+        static DPOP_SIGNER_CACHE: std::sync::LazyLock<
+            dashmap::DashMap<[u8; 32], Arc<petrel::crypto::SoftwareDpopSigner>>,
+        > = std::sync::LazyLock::new(dashmap::DashMap::new);
+        let cache_key: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(key_bytes).into()
+        };
+        let signer = if let Some(cached) = DPOP_SIGNER_CACHE.get(&cache_key) {
+            Arc::clone(cached.value())
+        } else {
+            let built = Arc::new(
+                petrel::crypto::SoftwareDpopSigner::from_bytes(&key_bytes)
+                    .map_err(|e| AppError::Crypto(e.to_string()))?,
+            );
+            if DPOP_SIGNER_CACHE.len() >= 16_384 {
+                DPOP_SIGNER_CACHE.clear();
+            }
+            DPOP_SIGNER_CACHE.insert(cache_key, Arc::clone(&built));
+            built
+        };
         let method = http::Method::from_bytes(method.as_bytes())
             .map_err(|_| AppError::Internal("Invalid proxy method".into()))?;
         let target =
@@ -821,7 +846,7 @@ impl AtProtoClient {
             .try_into()
             .map_err(|_| AppError::Internal("Invalid system time".into()))?;
         let dpop_proof = petrel::oauth::dpop_proof(
-            &signer,
+            signer.as_ref(),
             &method,
             &target,
             now,
@@ -1043,9 +1068,9 @@ pub fn validate_atproto_proxy_headers(
 /// All other headers (e.g. host, forwarded, x-forwarded-*, sec-*, cookie, authorization, dpop, hop-by-hop) are dropped.
 pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut HeaderMap) {
     for (name, value) in client_headers.iter() {
-        let name_lower = name.as_str().to_lowercase();
+        let name_str = name.as_str();
         if matches!(
-            name_lower.as_str(),
+            name_str,
             "accept"
                 | "accept-encoding"
                 | "accept-language"
@@ -1053,8 +1078,12 @@ pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut Heade
                 | "atproto-accept-labelers"
                 | "accept-signature"
                 | "atproto-space-credential"
+                | "atproto-space-audience"
+                | "atproto-space-want-mac"
+                | "signature-input"
+                | "signature"
         ) {
-            if name_lower == "content-type" && out_headers.contains_key(CONTENT_TYPE) {
+            if name_str == "content-type" && out_headers.contains_key(CONTENT_TYPE) {
                 continue;
             }
             out_headers.insert(name.clone(), value.clone());
