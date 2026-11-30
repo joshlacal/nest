@@ -838,3 +838,230 @@ async fn stale_auth_failure_cannot_unenroll_newer_sign_in() {
     );
     db.finish().await;
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated disposable LITE-001 PostgreSQL"]
+async fn poller_adaptive_tier_stays_hot_after_empty_poll_and_decays_after_window() {
+    use super::super::types::{TIER_COLD, TIER_HOT, TIER_IDLE, TIER_WARM};
+
+    let db = TestDb::new().await;
+    let row = db.account().await;
+
+    // 1. Incoming message promotes to TIER_HOT (5s) and records last_chat_activity_at.
+    let incoming = page(vec![LogEntry::CreateMessage(message("convo", "3la", "m1"))]);
+    persist_log_page(&db.pool, &row, &incoming, 1)
+        .await
+        .unwrap();
+    let after_msg = db.row().await;
+    assert_eq!(after_msg.poll_tier, TIER_HOT);
+    assert!(after_msg.last_chat_activity_at.is_some());
+
+    // 2. Subsequent empty page stays TIER_HOT while within the 10-minute hot window.
+    let empty = GetLogResponse {
+        cursor: "after2".into(),
+        logs: vec![],
+    };
+    persist_log_page(&db.pool, &after_msg, &empty, 1)
+        .await
+        .unwrap();
+    let after_empty_hot = db.row().await;
+    assert_eq!(
+        after_empty_hot.poll_tier, TIER_HOT,
+        "empty poll inside 10m hot window must not drop back to WARM"
+    );
+
+    // 3. After 15 minutes with no chat (app activity still recent) -> TIER_WARM (15s).
+    sqlx::query(
+        "UPDATE chat_poll_state SET last_chat_activity_at = NOW() - INTERVAL '15 minutes', last_app_activity_at = NOW() - INTERVAL '30 minutes' WHERE account_did = $1",
+    )
+    .bind(&row.account_did)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    persist_log_page_with_multiplier(
+        &db.pool,
+        &db.row().await,
+        &GetLogResponse {
+            cursor: "after3".into(),
+            logs: vec![],
+        },
+        1,
+        2,
+    )
+    .await
+    .unwrap();
+    let after_warm = db.row().await;
+    assert_eq!(after_warm.poll_tier, TIER_WARM);
+    let warm_wait = (after_warm.next_poll_at - time::OffsetDateTime::now_utc()).whole_seconds();
+    assert!(
+        (20..=35).contains(&warm_wait),
+        "2x PDS pressure multiplier should stretch 15s WARM interval to ~30s, got {warm_wait}s"
+    );
+
+    // 4. After 6 hours quiet -> TIER_IDLE (60s).
+    sqlx::query(
+        "UPDATE chat_poll_state SET last_chat_activity_at = NOW() - INTERVAL '6 hours', last_app_activity_at = NOW() - INTERVAL '6 hours' WHERE account_did = $1",
+    )
+    .bind(&row.account_did)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    persist_log_page(
+        &db.pool,
+        &db.row().await,
+        &GetLogResponse {
+            cursor: "after4".into(),
+            logs: vec![],
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.row().await.poll_tier, TIER_IDLE);
+
+    // 5. After 30 hours quiet -> TIER_COLD (300s).
+    sqlx::query(
+        "UPDATE chat_poll_state SET last_chat_activity_at = NOW() - INTERVAL '30 hours', last_app_activity_at = NOW() - INTERVAL '30 hours' WHERE account_did = $1",
+    )
+    .bind(&row.account_did)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    persist_log_page(
+        &db.pool,
+        &db.row().await,
+        &GetLogResponse {
+            cursor: "after5".into(),
+            logs: vec![],
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.row().await.poll_tier, TIER_COLD);
+
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated disposable LITE-001 PostgreSQL"]
+async fn poller_activity_bumps_promote_without_overriding_429_or_catchup_hold() {
+    use super::super::types::{TIER_COLD, TIER_HOT, TIER_WARM};
+
+    let db = TestDb::new().await;
+    let row = db.account().await;
+    let scheduler = ChatPollScheduler::new(db.pool.clone());
+
+    // Push account to COLD with next_poll_at 5 minutes out.
+    sqlx::query(
+        "UPDATE chat_poll_state SET poll_tier = $2, next_poll_at = NOW() + INTERVAL '300 seconds' WHERE account_did = $1",
+    )
+    .bind(&row.account_did)
+    .bind(TIER_COLD)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // App activity wakes COLD -> WARM and pulls next_poll_at to <= 15s.
+    assert_eq!(
+        scheduler
+            .record_app_activity(&row.account_did)
+            .await
+            .unwrap(),
+        1
+    );
+    let warmed = db.row().await;
+    assert_eq!(warmed.poll_tier, TIER_WARM);
+    assert!((warmed.next_poll_at - time::OffsetDateTime::now_utc()).whole_seconds() <= 16);
+
+    // Chat send promotes -> HOT and pulls next_poll_at to <= 5s.
+    sqlx::query(
+        "UPDATE chat_poll_state SET next_poll_at = NOW() + INTERVAL '120 seconds' WHERE account_did = $1",
+    )
+    .bind(&row.account_did)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        scheduler
+            .record_chat_activity(&row.account_did)
+            .await
+            .unwrap(),
+        1
+    );
+    let hot = db.row().await;
+    assert_eq!(hot.poll_tier, TIER_HOT);
+    assert!((hot.next_poll_at - time::OffsetDateTime::now_utc()).whole_seconds() <= 6);
+
+    // Active 429 backoff must NOT be shortened by activity bumps.
+    scheduler
+        .backoff_account_fenced(&row.account_did, 120, 1)
+        .await
+        .unwrap();
+    scheduler
+        .record_chat_activity(&row.account_did)
+        .await
+        .unwrap();
+    let backed_off = db.row().await;
+    assert!(
+        (backed_off.next_poll_at - time::OffsetDateTime::now_utc()).whole_seconds() >= 90,
+        "activity bump must not override an active 429 backoff window"
+    );
+
+    // Held catch-up account must not be modified by activity bumps.
+    sqlx::query(
+        "UPDATE chat_poll_state SET catch_up_required_at = NOW(), catch_up_reason = 'test_hold' WHERE account_did = $1",
+    )
+    .bind(&row.account_did)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        scheduler
+            .record_chat_activity(&row.account_did)
+            .await
+            .unwrap(),
+        0
+    );
+
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated disposable LITE-001 PostgreSQL"]
+async fn poller_account_scoped_429_does_not_stall_peer_on_same_pds() {
+    let db = TestDb::new().await;
+    let scheduler = ChatPollScheduler::new(db.pool.clone());
+    let shared_pds = "inkcap.us-east.host.bsky.network";
+
+    for (did, session) in [("did:plc:alice429", "sess-a"), ("did:plc:bob429", "sess-b")] {
+        sqlx::query(
+            "INSERT INTO push_accounts (account_did, session_id, pds_url, auth_generation) VALUES ($1, $2, 'https://inkcap.us-east.host.bsky.network', 1)",
+        )
+        .bind(did)
+        .bind(session)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        scheduler.enroll_account(did, shared_pds).await.unwrap();
+        sqlx::query(
+            "UPDATE chat_poll_state SET primed_at = NOW(), last_successful_poll_at = NOW(), next_poll_at = NOW() - INTERVAL '1 second' WHERE account_did = $1",
+        )
+        .bind(did)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    // Account-scoped 429 backs off only Alice; Bob remains immediately claimable.
+    scheduler
+        .backoff_account_fenced("did:plc:alice429", 90, 1)
+        .await
+        .unwrap();
+
+    let claimed = scheduler.claim_due_accounts(10).await.unwrap();
+    let claimed_dids: Vec<&str> = claimed.iter().map(|r| r.account_did.as_str()).collect();
+    assert_eq!(claimed_dids, vec!["did:plc:bob429"]);
+
+    db.finish().await;
+}

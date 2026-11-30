@@ -4,7 +4,8 @@
 
 use lazy_static::lazy_static;
 use prometheus::{
-    self, CounterVec, Gauge, HistogramOpts, HistogramVec, IntCounter, Opts, Registry, TextEncoder,
+    self, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, Opts, Registry,
+    TextEncoder,
 };
 
 lazy_static! {
@@ -84,6 +85,23 @@ lazy_static! {
         "Whether chat polling subsystem is active and release gate is open (0 = disabled, 1 = enabled)"
     ).unwrap();
 
+    pub static ref CHAT_POLL_REQUESTS_TOTAL: CounterVec = CounterVec::new(
+        Opts::new("catbird_chat_poll_requests_total", "Total Bluesky chat getLog poll attempts by outcome"),
+        &["outcome"]
+    ).unwrap();
+
+    pub static ref CHAT_POLL_DURATION: Histogram = Histogram::with_opts(
+        HistogramOpts::new(
+            "catbird_chat_poll_duration_seconds",
+            "End-to-end duration of a single account chat poll cycle in seconds"
+        ).buckets(vec![0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0])
+    ).unwrap();
+
+    pub static ref CHAT_POLL_PDS_PRESSURE_TOTAL: IntCounter = IntCounter::new(
+        "catbird_chat_poll_pds_pressure_throttle_total",
+        "Total chat poll responses where PDS RateLimit-Remaining triggered interval stretching or pause"
+    ).unwrap();
+
     // Authenticated Push Gateway (D2) Metrics
     pub static ref PUSH_GATEWAY_DELIVERIES_TOTAL: IntCounter = IntCounter::new(
         "catbird_push_gateway_deliveries_total",
@@ -149,6 +167,15 @@ pub fn register_metrics() {
         .register(Box::new(CHAT_POLL_ENABLED_GAUGE.clone()))
         .unwrap();
     REGISTRY
+        .register(Box::new(CHAT_POLL_REQUESTS_TOTAL.clone()))
+        .unwrap();
+    REGISTRY
+        .register(Box::new(CHAT_POLL_DURATION.clone()))
+        .unwrap();
+    REGISTRY
+        .register(Box::new(CHAT_POLL_PDS_PRESSURE_TOTAL.clone()))
+        .unwrap();
+    REGISTRY
         .register(Box::new(PUSH_GATEWAY_DELIVERIES_TOTAL.clone()))
         .unwrap();
     REGISTRY
@@ -184,6 +211,21 @@ pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs:
 /// Update the chat poll enabled gauge metric
 pub fn set_chat_poll_enabled_metric(enabled: bool) {
     CHAT_POLL_ENABLED_GAUGE.set(if enabled { 1.0 } else { 0.0 });
+}
+
+/// Record a chat poll cycle outcome (`ok`, `local_budget`, `pds_429`, `account_429`, `auth_401`, `error`)
+pub fn record_chat_poll_request(outcome: &str) {
+    CHAT_POLL_REQUESTS_TOTAL.with_label_values(&[outcome]).inc();
+}
+
+/// Record a chat poll cycle duration in seconds
+pub fn record_chat_poll_duration(duration_secs: f64) {
+    CHAT_POLL_DURATION.observe(duration_secs);
+}
+
+/// Record that PDS rate-limit headers triggered dynamic chat poll pressure throttling
+pub fn record_chat_poll_pds_pressure() {
+    CHAT_POLL_PDS_PRESSURE_TOTAL.inc();
 }
 
 /// Record a proxy request metric

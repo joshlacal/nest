@@ -2597,6 +2597,11 @@ pub async fn proxy_xrpc(
             }
 
             if (200..300).contains(&status) {
+                crate::services::chat_poll::activity::record_proxied_activity(
+                    &state,
+                    &session.did,
+                    &lexicon,
+                );
                 if let Err(err) =
                     apply_moderation_mutation(&state, &session, &lexicon, &body_bytes).await
                 {
@@ -2637,6 +2642,13 @@ pub async fn proxy_xrpc(
                 max_bytes = max_bytes,
                 "[BFF-RESP] PDS response (streaming)"
             );
+            if (200..300).contains(&status) {
+                crate::services::chat_poll::activity::record_proxied_activity(
+                    &state,
+                    &session.did,
+                    &lexicon,
+                );
+            }
             let mut response = Response::builder()
                 .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
             for (name, value) in resp_headers.iter() {

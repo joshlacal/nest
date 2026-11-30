@@ -11,6 +11,7 @@ use sqlx::{Pool, Postgres};
 use crate::config::AppState;
 use crate::services::push::{is_auth_revocation_error, resolve_background_session};
 
+use super::rate_budget::PdsRateBudget;
 use super::scheduler::ChatPollScheduler;
 use super::types::ListConvosResponse;
 
@@ -29,11 +30,8 @@ pub const MAX_MUTE_SYNC_DURATION: std::time::Duration = std::time::Duration::fro
 /// Maximum length in bytes for a pagination cursor.
 pub const MAX_MUTE_SYNC_CURSOR_LEN: usize = 512;
 
-/// Run a mute sync for all enrolled accounts.
-///
-/// This is intended to be called periodically (e.g. every 10 minutes) from
-/// the main chat poll service loop. It iterates all distinct accounts in
-/// `chat_poll_state` and syncs their muted conversation set.
+/// Run a mute sync for all enrolled accounts without rate-budget gating.
+#[allow(dead_code)]
 pub async fn sync_all_mutes(
     state: &Arc<AppState>,
     db_pool: &Pool<Postgres>,
@@ -44,6 +42,38 @@ pub async fn sync_all_mutes(
         .await?;
 
     for did in &dids {
+        if let Err(err) = sync_mutes_for_account(state, db_pool, scheduler, did).await {
+            tracing::warn!(did = %did, error = %err, "Mute sync failed for account");
+        }
+    }
+
+    Ok(())
+}
+
+/// Run periodic backstop mute sync across enrolled accounts, deferring accounts whose
+/// PDS host is currently under headroom pressure or lacks rate-budget permits so
+/// `listConvos` never competes with interactive traffic or `getLog` polling.
+pub async fn sync_all_mutes_with_budget(
+    state: &Arc<AppState>,
+    db_pool: &Pool<Postgres>,
+    scheduler: &ChatPollScheduler,
+    rate_budget: &PdsRateBudget,
+) -> Result<()> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT account_did, pds_host FROM chat_poll_state WHERE catch_up_required_at IS NULL",
+    )
+    .fetch_all(db_pool)
+    .await?;
+
+    for (did, pds_host) in &rows {
+        if rate_budget.is_host_under_pressure(pds_host) || !rate_budget.try_acquire(pds_host) {
+            tracing::debug!(
+                did = %did,
+                pds = %pds_host,
+                "Deferring periodic mute sync: PDS host under rate pressure"
+            );
+            continue;
+        }
         if let Err(err) = sync_mutes_for_account(state, db_pool, scheduler, did).await {
             tracing::warn!(did = %did, error = %err, "Mute sync failed for account");
         }
