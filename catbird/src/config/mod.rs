@@ -1244,6 +1244,9 @@ impl AppState {
     /// sessions without profile metadata to `"catbird"`.
     pub async fn session_oauth_profile(&self, did: &str, session_id: &str) -> String {
         if let Some(store) = self.auth_store.as_ref() {
+            if let Some(cached) = store.cached_session_oauth_profile(did, session_id) {
+                return cached;
+            }
             if let Ok(Some(profile)) = store.lookup_session_oauth_profile(did, session_id).await {
                 return profile;
             }

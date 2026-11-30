@@ -12,14 +12,13 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use dashmap::DashMap;
 use serde_json::json;
 use std::{
-    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
 
 use crate::metrics;
 
@@ -55,7 +54,7 @@ struct RateLimitEntry {
 /// are shared across all Nest instances.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    entries: RwLock<HashMap<String, RateLimitEntry>>,
+    entries: DashMap<String, RateLimitEntry>,
 }
 
 impl RateLimiter {
@@ -67,26 +66,40 @@ impl RateLimiter {
     /// Returns Ok(remaining) if allowed, Err(retry_after_secs) if rate limited
     pub async fn check(&self, key: &str, config: &RateLimitConfig) -> Result<u32, u64> {
         let now = Instant::now();
-        let mut entries = self.entries.write().await;
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            if now.duration_since(entry.window_start) >= config.window {
+                entry.count = 0;
+                entry.window_start = now;
+            }
+            if entry.count >= config.max_requests {
+                let retry_after = config
+                    .window
+                    .as_secs()
+                    .saturating_sub(now.duration_since(entry.window_start).as_secs());
+                return Err(retry_after.max(1));
+            }
+            entry.count += 1;
+            return Ok(config.max_requests - entry.count);
+        }
 
-        let entry = entries.entry(key.to_string()).or_insert(RateLimitEntry {
-            count: 0,
-            window_start: now,
-        });
-
-        // Reset window if expired
+        let mut entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert(RateLimitEntry {
+                count: 0,
+                window_start: now,
+            });
         if now.duration_since(entry.window_start) >= config.window {
             entry.count = 0;
             entry.window_start = now;
         }
-
-        // Check limit
         if entry.count >= config.max_requests {
-            let retry_after =
-                config.window.as_secs() - now.duration_since(entry.window_start).as_secs();
+            let retry_after = config
+                .window
+                .as_secs()
+                .saturating_sub(now.duration_since(entry.window_start).as_secs());
             return Err(retry_after.max(1));
         }
-
         entry.count += 1;
         Ok(config.max_requests - entry.count)
     }
@@ -94,8 +107,8 @@ impl RateLimiter {
     /// Periodically clean up expired entries to prevent memory growth
     pub async fn cleanup(&self, max_age: Duration) {
         let now = Instant::now();
-        let mut entries = self.entries.write().await;
-        entries.retain(|_, entry| now.duration_since(entry.window_start) < max_age);
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.window_start) < max_age);
     }
 }
 
@@ -126,7 +139,8 @@ struct ByteRateLimitEntry {
 /// In-memory byte-rate limiter state for cumulative bandwidth tracking
 #[derive(Debug, Default)]
 pub struct ByteRateLimiter {
-    entries: RwLock<HashMap<String, ByteRateLimitEntry>>,
+    entries: DashMap<String, ByteRateLimitEntry>,
+    global_entry: Mutex<Option<ByteRateLimitEntry>>,
 }
 
 impl ByteRateLimiter {
@@ -142,20 +156,58 @@ impl ByteRateLimiter {
         config: &ByteRateLimitConfig,
     ) -> Result<(), u64> {
         let now = Instant::now();
-        let mut entries = self.entries.write().await;
 
-        let entry = entries
+        if key == "global" {
+            let mut guard = self
+                .global_entry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = guard.get_or_insert(ByteRateLimitEntry {
+                bytes: 0,
+                window_start: now,
+            });
+            if now.duration_since(entry.window_start) >= config.window {
+                entry.bytes = 0;
+                entry.window_start = now;
+            }
+            if entry.bytes + bytes > config.max_bytes {
+                let retry_after = config
+                    .window
+                    .as_secs()
+                    .saturating_sub(now.duration_since(entry.window_start).as_secs());
+                return Err(retry_after.max(1));
+            }
+            entry.bytes += bytes;
+            return Ok(());
+        }
+
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            if now.duration_since(entry.window_start) >= config.window {
+                entry.bytes = 0;
+                entry.window_start = now;
+            }
+            if entry.bytes + bytes > config.max_bytes {
+                let retry_after = config
+                    .window
+                    .as_secs()
+                    .saturating_sub(now.duration_since(entry.window_start).as_secs());
+                return Err(retry_after.max(1));
+            }
+            entry.bytes += bytes;
+            return Ok(());
+        }
+
+        let mut entry = self
+            .entries
             .entry(key.to_string())
             .or_insert(ByteRateLimitEntry {
                 bytes: 0,
                 window_start: now,
             });
-
         if now.duration_since(entry.window_start) >= config.window {
             entry.bytes = 0;
             entry.window_start = now;
         }
-
         if entry.bytes + bytes > config.max_bytes {
             let retry_after = config
                 .window
@@ -163,15 +215,22 @@ impl ByteRateLimiter {
                 .saturating_sub(now.duration_since(entry.window_start).as_secs());
             return Err(retry_after.max(1));
         }
-
         entry.bytes += bytes;
         Ok(())
     }
 
     pub async fn cleanup(&self, max_age: Duration) {
         let now = Instant::now();
-        let mut entries = self.entries.write().await;
-        entries.retain(|_, entry| now.duration_since(entry.window_start) < max_age);
+        self.entries
+            .retain(|_, entry| now.duration_since(entry.window_start) < max_age);
+        if let Ok(mut guard) = self.global_entry.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|e| now.duration_since(e.window_start) >= max_age)
+            {
+                *guard = None;
+            }
+        }
     }
 }
 

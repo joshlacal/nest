@@ -211,15 +211,28 @@ async fn resolve_oauth_session(
 
     // Step 1b: Resolve which OAuth client profile owns this session so token refresh
     // uses the matching confidential client metadata (`catbird` vs `catmos`).
-    let oauth_profile = auth_store
-        .lookup_session_oauth_profile(&did_str, session_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(crate::services::redis_auth_store::default_oauth_profile);
-    let oauth_client = state
-        .oauth_client_for_profile(&oauth_profile)
-        .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?;
+    // Fast-path: skip Redis + AES-256-GCM decryption when only one profile is configured
+    // or when the immutable session->profile mapping is already cached in memory
+    // (`get_refreshed_session` below still enforces authoritative Redis retirement/erasure).
+    let oauth_client = if state.catmos_oauth_client.is_none() {
+        state
+            .oauth_client
+            .as_ref()
+            .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?
+    } else {
+        let oauth_profile = match auth_store.cached_session_oauth_profile(&did_str, session_id) {
+            Some(cached) => cached,
+            None => auth_store
+                .lookup_session_oauth_profile(&did_str, session_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(crate::services::redis_auth_store::default_oauth_profile),
+        };
+        state
+            .oauth_client_for_profile(&oauth_profile)
+            .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?
+    };
 
     // Step 2: Get the session, refreshing its tokens if they are about to expire. The read
     // runs on its own task: a client that drops this request must not take a refresh in

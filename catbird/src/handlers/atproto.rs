@@ -2053,8 +2053,15 @@ pub async fn proxy_xrpc(
     // Bounded before minting any service auth: an oversized body is refused
     // here and never reaches the delivery service or the PDS.
     let limit = crate::services::proxy_body_limit(&lexicon);
+    let initial_body_cap = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(limit)
+        .min(256 * 1024);
     let mut body_stream = body.into_data_stream();
-    let mut buffered = Vec::new();
+    let mut buffered = Vec::with_capacity(initial_body_cap);
     while let Some(chunk) = body_stream.next().await {
         let chunk =
             chunk.map_err(|e| AppError::BadRequest(format!("Failed to read body: {}", e)))?;
@@ -2403,7 +2410,16 @@ fn query_param_names(query: &str) -> Vec<String> {
 }
 
 /// Extract JSON shape information for logging (top-level keys and array lengths).
+/// Skips full DOM deserialization when `INFO` logging is disabled or when payloads
+/// exceed 2 KiB (unless `TRACE` is enabled) so large XRPC/MLS payloads never pay
+/// multi-megabyte `serde_json::Value` allocations twice per request.
 fn json_shape(data: &[u8]) -> Option<String> {
+    if data.is_empty() || !tracing::enabled!(tracing::Level::INFO) {
+        return None;
+    }
+    if data.len() > 2048 && !tracing::enabled!(tracing::Level::TRACE) {
+        return Some(format!("<{}B>", data.len()));
+    }
     let json: Value = serde_json::from_slice(data).ok()?;
     Some(describe_json_shape(&json, 0))
 }

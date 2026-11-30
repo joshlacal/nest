@@ -290,6 +290,33 @@ return 0
 
 "#;
 
+static GET_SESSION_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_GET_SESSION_SCRIPT));
+static TOUCH_VERIFIED_SESSION_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_TOUCH_VERIFIED_SESSION));
+static LOOKUP_INDEX_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_LOOKUP_INDEX_SCRIPT));
+static UPSERT_SESSION_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_UPSERT_SESSION_SCRIPT));
+static LOGOUT_RETIRE_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_LOGOUT_RETIRE_SCRIPT));
+static RESOLVE_FINGERPRINT_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_RESOLVE_FINGERPRINT_SCRIPT));
+static INSTALL_FP_INDEX_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_INSTALL_FP_INDEX_SCRIPT));
+
+/// Bounded in-memory cache of `hashed_session_key -> oauth_profile` (`"catbird"` | `"catmos"`).
+/// Keys are already HMAC-SHA256 digests (`{prefix}session:{did}_{hmac_fp}`), never raw bearers.
+static SESSION_OAUTH_PROFILE_CACHE: std::sync::LazyLock<dashmap::DashMap<String, String>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn cache_session_oauth_profile(hashed_session_key: &str, profile: &str) {
+    if SESSION_OAUTH_PROFILE_CACHE.len() >= 32_768 {
+        SESSION_OAUTH_PROFILE_CACHE.clear();
+    }
+    SESSION_OAUTH_PROFILE_CACHE.insert(hashed_session_key.to_owned(), profile.to_owned());
+}
+
 fn redis_err(e: redis::RedisError) -> SessionStoreError {
     SessionStoreError::Other(e.into())
 }
@@ -674,13 +701,12 @@ impl RedisAuthStore {
         &self,
         session_id: &str,
     ) -> Result<Option<String>, redis::RedisError> {
-        let hashed_index = self.session_index_key(session_id);
-        let hashed_retired = self.retired_key(session_id);
         let fingerprint = self.fingerprint(session_id);
+        let hashed_index = format!("{}session_index:{}", self.key_prefix, fingerprint);
+        let hashed_retired = format!("{}upgrade_retired:{}", self.key_prefix, fingerprint);
 
         let mut conn = self.redis.clone();
-        let script = redis::Script::new(LUA_LOOKUP_INDEX_SCRIPT);
-        let did: Option<String> = script
+        let did: Option<String> = LOOKUP_INDEX_SCRIPT
             .key(&hashed_index)
             .key(&hashed_retired)
             .arg(SESSION_INDEX_TTL_SECONDS)
@@ -699,23 +725,66 @@ impl RedisAuthStore {
         session_id: &str,
         encrypted: &str,
     ) -> Result<bool, SessionStoreError> {
+        let hmac_fp = self.fingerprint(session_id);
+        let hashed_session = format!("{}session:{}_{}", self.key_prefix, did, hmac_fp);
+        let hashed_index = format!("{}session_index:{}", self.key_prefix, hmac_fp);
+        let hashed_retired = format!("{}upgrade_retired:{}", self.key_prefix, hmac_fp);
+        let hashed_fp_index = self.session_fp_index_key(session_id);
+        let did_idx = self.did_index_key(did);
+        let erasure_key = self.account_erasure_key(did);
+        self.touch_verified_session_with_keys(
+            did,
+            &hmac_fp,
+            &hashed_session,
+            &hashed_index,
+            &hashed_retired,
+            &hashed_fp_index,
+            &did_idx,
+            &erasure_key,
+            encrypted,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn touch_verified_session_with_keys(
+        &self,
+        did: &str,
+        hmac_fp: &str,
+        hashed_session: &str,
+        hashed_index: &str,
+        hashed_retired: &str,
+        hashed_fp_index: &str,
+        did_idx: &str,
+        erasure_key: &str,
+        encrypted: &str,
+    ) -> Result<bool, SessionStoreError> {
         let mut conn = self.redis.clone();
-        let changed: i32 = redis::Script::new(LUA_TOUCH_VERIFIED_SESSION)
-            .key(self.session_key(did, session_id))
-            .key(self.session_index_key(session_id))
-            .key(self.retired_key(session_id))
-            .key(self.session_fp_index_key(session_id))
-            .key(self.did_index_key(did))
-            .key(self.account_erasure_key(did))
+        let changed: i32 = TOUCH_VERIFIED_SESSION_SCRIPT
+            .key(hashed_session)
+            .key(hashed_index)
+            .key(hashed_retired)
+            .key(hashed_fp_index)
+            .key(did_idx)
+            .key(erasure_key)
             .arg(encrypted)
             .arg(self.session_ttl)
             .arg(SESSION_INDEX_TTL_SECONDS)
             .arg(did)
-            .arg(self.fingerprint(session_id))
+            .arg(hmac_fp)
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
         Ok(changed == 1)
+    }
+
+    /// Return the cached OAuth client profile (`"catbird"` or `"catmos"`) for `(did, session_id)`
+    /// if already observed in memory, avoiding redundant Redis roundtrips + AES-GCM decryption.
+    pub fn cached_session_oauth_profile(&self, did: &str, session_id: &str) -> Option<String> {
+        let hashed_session_key = self.session_key(did, session_id);
+        SESSION_OAUTH_PROFILE_CACHE
+            .get(&hashed_session_key)
+            .map(|entry| entry.value().clone())
     }
 
     /// Look up the persisted OAuth client profile (`"catbird"` or `"catmos"`) for an active session.
@@ -729,12 +798,17 @@ impl RedisAuthStore {
         let hashed_retired_key = self.retired_key(session_id);
         let mut conn = self.redis.clone();
 
-        let is_retired: bool = conn.exists(&hashed_retired_key).await.map_err(redis_err)?;
-        if is_retired {
+        let (retired_val, data): (Option<String>, Option<String>) = redis::cmd("MGET")
+            .arg(&hashed_retired_key)
+            .arg(&hashed_session_key)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        if retired_val.is_some() {
+            SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session_key);
             return Ok(None);
         }
 
-        let data: Option<String> = conn.get(&hashed_session_key).await.map_err(redis_err)?;
         let Some(encrypted) = data else {
             return Ok(None);
         };
@@ -753,7 +827,9 @@ impl RedisAuthStore {
             }
         }
 
-        Ok(Some(extract_oauth_profile_from_session_json(&json)))
+        let profile = extract_oauth_profile_from_session_json(&json);
+        cache_session_oauth_profile(&hashed_session_key, &profile);
+        Ok(Some(profile))
     }
 
     /// Repair/slide indexes only through an authenticated, locally live grant read.
@@ -1049,8 +1125,7 @@ impl RedisAuthStore {
             // Atomic fallback installation of the new fingerprint index & DID index
             let session_k = self.session_key(did, session.session_id.as_str());
             let retired_k = self.retired_key(session.session_id.as_str());
-            let install_script = redis::Script::new(LUA_INSTALL_FP_INDEX_SCRIPT);
-            let verdict: i32 = install_script
+            let verdict: i32 = INSTALL_FP_INDEX_SCRIPT
                 .key(&fp_index_key)
                 .key(&did_index_key)
                 .key(&session_k)
@@ -1338,22 +1413,22 @@ impl RedisAuthStore {
         did: &Did,
         session_id: &str,
     ) -> Result<Option<ClientSessionData>, SessionStoreError> {
-        let hashed_session_key = self.session_key(did.as_str(), session_id);
-        let hashed_index_key = self.session_index_key(session_id);
-        let hashed_retired_key = self.retired_key(session_id);
+        let hmac_fp = self.fingerprint(session_id);
+        let hashed_session_key = format!("{}session:{}_{}", self.key_prefix, did.as_str(), hmac_fp);
+        let hashed_index_key = format!("{}session_index:{}", self.key_prefix, hmac_fp);
+        let hashed_retired_key = format!("{}upgrade_retired:{}", self.key_prefix, hmac_fp);
         let hashed_fp_index_key = self.session_fp_index_key(session_id);
         let did_idx_key = self.did_index_key(did.as_str());
-        let hmac_fp = self.fingerprint(session_id);
+        let erasure_key = self.account_erasure_key(did.as_str());
 
         let mut conn = self.redis.clone();
-        let script = redis::Script::new(LUA_GET_SESSION_SCRIPT);
-        let data: Option<String> = script
+        let data: Option<String> = GET_SESSION_SCRIPT
             .key(&hashed_session_key)
             .key(&hashed_index_key)
             .key(&hashed_retired_key)
             .key(&hashed_fp_index_key)
             .key(&did_idx_key)
-            .key(self.account_erasure_key(did.as_str()))
+            .key(&erasure_key)
             .arg(self.session_ttl)
             .arg(SESSION_INDEX_TTL_SECONDS)
             .arg(did.as_str())
@@ -1381,11 +1456,26 @@ impl RedisAuthStore {
             }
 
             if !self
-                .touch_verified_session(did.as_str(), session_id, &encrypted)
+                .touch_verified_session_with_keys(
+                    did.as_str(),
+                    &hmac_fp,
+                    &hashed_session_key,
+                    &hashed_index_key,
+                    &hashed_retired_key,
+                    &hashed_fp_index_key,
+                    &did_idx_key,
+                    &erasure_key,
+                    &encrypted,
+                )
                 .await?
             {
+                SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session_key);
                 return Ok(None);
             }
+            cache_session_oauth_profile(
+                &hashed_session_key,
+                &extract_oauth_profile_from_session_json(&json),
+            );
 
             // Safe dual-read re-encrypt on access: if session was stored as legacy v1, upgrade it to v2 envelope with AAD
             if is_v1 {
@@ -1431,8 +1521,7 @@ impl RedisAuthStore {
         let encrypted = seal_v2_with_metadata(&self.encryption_key, &json, &meta)
             .map_err(|e| other_err(&format!("Session encryption failed: {e}")))?;
         let mut conn = self.redis.clone();
-        let script = redis::Script::new(LUA_UPSERT_SESSION_SCRIPT);
-        let res: i32 = script
+        let res: i32 = UPSERT_SESSION_SCRIPT
             .key(&hashed_session)
             .key(&hashed_index)
             .key(&hashed_retired)
@@ -1453,6 +1542,7 @@ impl RedisAuthStore {
         if res == 2 {
             return Err(other_err("account erasure pending"));
         }
+        cache_session_oauth_profile(&hashed_session, &self.oauth_profile);
 
         Ok(())
     }
@@ -1482,8 +1572,7 @@ impl RedisAuthStore {
         let did_idx_key = self.did_index_key(did.as_str());
 
         let mut conn = self.redis.clone();
-        let script = redis::Script::new(LUA_LOGOUT_RETIRE_SCRIPT);
-        let result: i32 = script
+        let result: i32 = LOGOUT_RETIRE_SCRIPT
             .key(&hashed_retired)
             .key(&hashed_session)
             .key(&hashed_index)
@@ -1503,6 +1592,7 @@ impl RedisAuthStore {
             .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
+        SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session);
 
         Ok(result == 0)
     }
