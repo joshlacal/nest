@@ -496,13 +496,27 @@ struct RawOAuthConfig {
     scopes: Option<Vec<String>>,
 }
 
+fn expand_initial_scope_preset(scopes: Vec<String>) -> (Vec<String>, bool) {
+    if scopes.len() == 1 {
+        let token = scopes[0].trim();
+        if token.eq_ignore_ascii_case("granular") {
+            return (granular_initial_scopes(), true);
+        }
+        if token.eq_ignore_ascii_case("legacy") {
+            return (legacy_initial_scopes(), true);
+        }
+    }
+    (scopes, false)
+}
+
 impl TryFrom<RawOAuthConfig> for OAuthConfig {
     type Error = String;
 
     fn try_from(raw: RawOAuthConfig) -> Result<Self, Self::Error> {
         let (initial_scopes, max_scopes) = match (raw.initial_scopes, raw.max_scopes, raw.scopes) {
             // Case 1: initial_scopes is explicitly provided (authoritative)
-            (Some(initial), maybe_max, maybe_legacy) => {
+            (Some(raw_initial), maybe_max, maybe_legacy) => {
+                let (initial, used_preset) = expand_initial_scope_preset(raw_initial);
                 if initial.is_empty() {
                     return Err("OAuth initial_scopes cannot be empty".to_string());
                 }
@@ -517,7 +531,24 @@ impl TryFrom<RawOAuthConfig> for OAuthConfig {
                 }
                 let max = match maybe_max {
                     Some(configured_max) => derive_max_scopes(&initial, &configured_max),
-                    None => derive_max_scopes(&initial, &default_optional_scopes()),
+                    None => {
+                        let is_granular = Self::parse_and_validate_scopes(&initial)
+                            .ok()
+                            .as_deref()
+                            .is_some_and(
+                                crate::services::oauth_authorize::is_granular_sign_in_scopes,
+                            );
+                        if used_preset || is_granular {
+                            // Keep both legacy fallback scopes (`transition:generic`,
+                            // `transition:chat.bsky`) and granular + progressive scopes in
+                            // `max_scopes` so pre-cutover sessions can still upgrade cleanly
+                            // and older PDSes can fall back on `invalid_scope` without a
+                            // separate `CATBIRD__OAUTH__MAX_SCOPES` override.
+                            derive_max_scopes(&initial, &default_max_scopes())
+                        } else {
+                            derive_max_scopes(&initial, &default_optional_scopes())
+                        }
+                    }
                 };
                 (initial, max)
             }
@@ -656,27 +687,74 @@ fn default_session_ttl() -> u64 {
     86400 * 30 // 30 days
 }
 
-/// Default explicit initial scopes requested during sign-in.
-/// Initial sign-in retains the core request for full-client compatibility.
-/// Account and identity permissions are never in the initial request.
+/// Legacy initial sign-in scopes (`atproto`, `transition:generic`, `transition:chat.bsky`).
 ///
-/// Deliberately does NOT request a chat-specific scope. Verified 2026-08-22 by
-/// live call against two PDS hosts (selfhosted.social,
-/// enoki.us-east.host.bsky.network): a session holding only these three scopes
-/// mints com.atproto.server.getServiceAuth for
-/// aud=did:web:chat.catbird.blue#atproto_mls with HTTP 200, and the returned JWT
-/// satisfies every constraint in mls-ds validate_mls_service_claims. Adding an
-/// unrecognised scope here would risk the OAuth authorize path for zero gain.
+/// Retained as the safe live default until `https://catbird.blue/oauth-client-metadata.json`
+/// on netcup publishes the granular scopes in [`GRANULAR_INITIAL_SCOPES`], and used as the
+/// automatic one-shot fallback when an older PDS rejects granular scopes with `invalid_scope`
+/// or silently drops `include:app.bsky.authFullApp`.
+pub const LEGACY_INITIAL_SCOPES: &[&str] =
+    &["atproto", "transition:generic", "transition:chat.bsky"];
+
+/// Granular initial sign-in scopes replacing `transition:generic` and `transition:chat.bsky`.
+///
+/// Plan: `docs/execution-plans/2026-12-01-granular-sign-in-scopes.md`.
+///
+/// Important notes:
+/// - Video upload scopes use `aud=*` (not bare `aud=did:web:video.bsky.app`) because ATProto
+///   OAuth scope grammar (`isAtprotoDidRefAbsolute`) requires `aud` to be `*` or `did#fragment`,
+///   and `getServiceAuth` for video mints tokens for bare `did:web:video.bsky.app`.
+/// - Encrypted chat keeps `rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls` until the
+///   `blue.catbird.chat.authFull` Lexicon permission-set record is published on `pds.catbird.blue`
+///   (do NOT request `include:blue.catbird.chat.authFull` yet — unresolvable sets fail PAR).
+/// - Live cutover: once `https://catbird.blue/oauth-client-metadata.json` lists these scopes,
+///   set `CATBIRD__OAUTH__INITIAL_SCOPES=granular` (or pass the explicit comma-separated list)
+///   to switch new sign-ins without rebuilding nest. Set `CATBIRD__OAUTH__INITIAL_SCOPES=legacy`
+///   (or unset it) to roll back immediately.
+pub const GRANULAR_INITIAL_SCOPES: &[&str] = &[
+    "atproto",
+    "include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview",
+    "include:chat.bsky.authFullChatClient?aud=did:web:api.bsky.chat%23bsky_chat",
+    crate::models::oauth_upgrade::BLOB_ALL_SCOPE,
+    "rpc:com.atproto.moderation.createReport?aud=*",
+    "rpc:app.bsky.video.getUploadLimits?aud=*",
+    "rpc:app.bsky.video.uploadVideo?aud=*",
+    "rpc:com.atproto.repo.uploadBlob?aud=*",
+    "rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls",
+    "rpc:*?aud=did:web:circles.catbird.blue%23atproto_circles",
+    "rpc:*?aud=did:web:intel.catbird.blue%23catbird_intel",
+    "repo:blue.catbird.chat.declaration",
+];
+
+/// Returns the legacy initial sign-in scope list.
+pub fn legacy_initial_scopes() -> Vec<String> {
+    LEGACY_INITIAL_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Returns the granular initial sign-in scope list replacing `transition:generic`.
+pub fn granular_initial_scopes() -> Vec<String> {
+    GRANULAR_INITIAL_SCOPES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Default explicit initial scopes requested during sign-in.
+///
+/// LIVE SAFETY: intentionally defaults to [`legacy_initial_scopes()`] while
+/// `https://catbird.blue/oauth-client-metadata.json` on netcup does not yet list
+/// [`GRANULAR_INITIAL_SCOPES`]. Once netcup client metadata is updated, flip live
+/// sign-ins without a rebuild by setting `CATBIRD__OAUTH__INITIAL_SCOPES=granular`
+/// (or an explicit comma-separated scope list).
 pub fn default_initial_scopes() -> Vec<String> {
-    vec![
-        "atproto".to_string(),
-        "transition:generic".to_string(),
-        "transition:chat.bsky".to_string(),
-    ]
+    legacy_initial_scopes()
 }
 
 /// Default optional progressive scopes (identity, account management,
-/// Circle Spaces, and MLS Clean-Slate Labyrinth/device/blob scopes).
+/// Circle Spaces, MLS Clean-Slate Labyrinth/device/blob scopes, and Web Tile publishing).
 /// App-password management and account deletion are excluded by design.
 pub fn default_optional_scopes() -> Vec<String> {
     vec![
@@ -691,6 +769,7 @@ pub fn default_optional_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
     ]
 }
 
@@ -752,10 +831,12 @@ pub fn derive_max_scopes(initial: &[String], optional_or_max: &[String]) -> Vec<
 }
 
 /// Default declared maximum scopes for OAuth client metadata.
-/// Defaults to union(default_initial_scopes(), default_optional_scopes()).
+/// Defaults to union(default_initial_scopes(), default_optional_scopes(), granular_initial_scopes()),
+/// so both legacy sessions/fallbacks and granular sign-ins are permitted without rebuilding.
 /// Note: App-password management and account deletion are excluded by design.
 pub fn default_max_scopes() -> Vec<String> {
-    derive_max_scopes(&default_initial_scopes(), &default_optional_scopes())
+    let with_optional = derive_max_scopes(&default_initial_scopes(), &default_optional_scopes());
+    derive_max_scopes(&with_optional, &granular_initial_scopes())
 }
 
 impl AppConfig {
@@ -1634,28 +1715,44 @@ mod tests {
         .unwrap()
         .to_string_normalized()
         .to_string();
-        assert_eq!(
-            config.normalized_max_scopes().unwrap(),
-            vec![
-                "atproto".to_string(),
-                "transition:generic".to_string(),
-                "transition:chat.bsky".to_string(),
-                "identity:handle".to_string(),
-                "account:email?action=manage".to_string(),
-                "account:status?action=manage".to_string(),
-                crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
-                crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
-                crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
-                crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
-                crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-                expected_conv_normalized,
-            ]
-        );
+        let mut expected_max = vec![
+            "atproto".to_string(),
+            "transition:generic".to_string(),
+            "transition:chat.bsky".to_string(),
+            "identity:handle".to_string(),
+            "account:email?action=manage".to_string(),
+            "account:status?action=manage".to_string(),
+            crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
+            crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
+            crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
+            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
+            crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
+            crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
+            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
+            expected_conv_normalized,
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ];
+        for raw_granular in granular_initial_scopes() {
+            let norm = crate::services::gateway_scope::Scope::parse(&raw_granular)
+                .unwrap()
+                .to_string_normalized();
+            if !expected_max.contains(&norm) {
+                expected_max.push(norm);
+            }
+        }
+        assert_eq!(config.normalized_max_scopes().unwrap(), expected_max);
 
         assert!(config.is_scope_allowed("identity:handle").unwrap());
         assert!(config.is_scope_allowed("atproto").unwrap());
+        assert!(config
+            .is_scope_allowed(crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE)
+            .unwrap());
+        for granular in GRANULAR_INITIAL_SCOPES {
+            assert!(
+                config.is_scope_allowed(granular).unwrap(),
+                "default_max_scopes must allow granular scope {granular}"
+            );
+        }
         assert!(!config
             .is_scope_allowed("account:repo?action=manage")
             .unwrap());
@@ -1726,9 +1823,112 @@ mod tests {
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
                 crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
             ]
         );
         assert_eq!(config.scopes, config.max_scopes);
+    }
+
+    #[test]
+    fn granular_initial_scopes_are_valid_strict_atproto_scopes_and_omit_unpublished_chat_set() {
+        assert!(!GRANULAR_INITIAL_SCOPES.contains(&"transition:generic"));
+        assert!(!GRANULAR_INITIAL_SCOPES.contains(&"transition:chat.bsky"));
+        assert!(
+            !GRANULAR_INITIAL_SCOPES
+                .iter()
+                .any(|s| s.contains("blue.catbird.chat.authFull")),
+            "blue.catbird.chat.authFull must not be requested until published on pds.catbird.blue"
+        );
+        assert!(
+            GRANULAR_INITIAL_SCOPES.contains(&"rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls")
+        );
+        assert!(GRANULAR_INITIAL_SCOPES.contains(&"rpc:app.bsky.video.getUploadLimits?aud=*"));
+        assert!(GRANULAR_INITIAL_SCOPES.contains(&"rpc:app.bsky.video.uploadVideo?aud=*"));
+
+        for scope in GRANULAR_INITIAL_SCOPES.iter().chain(std::iter::once(
+            &crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
+        )) {
+            assert!(
+                crate::services::gateway_scope::Scope::parse(scope).is_ok(),
+                "gateway Scope::parse rejected '{scope}'"
+            );
+            assert!(
+                petrel_oauth_scopes::AtProtoScope::parse(scope).is_ok(),
+                "strict petrel_oauth_scopes::AtProtoScope::parse rejected '{scope}'"
+            );
+        }
+
+        let max = default_max_scopes();
+        for scope in GRANULAR_INITIAL_SCOPES {
+            assert!(
+                max.iter().any(|m| m == scope),
+                "default_max_scopes missing granular scope '{scope}'"
+            );
+        }
+        assert!(max
+            .iter()
+            .any(|m| m == crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE));
+    }
+
+    #[test]
+    fn env_initial_scopes_granular_preset_and_explicit_list_preserve_legacy_and_upgrade_max_scopes()
+    {
+        // Case 1: Preset `granular` via CATBIRD__OAUTH__INITIAL_SCOPES=granular
+        {
+            let _guard =
+                EnvGuard::set(&[("TEST_GRANULAR_CATBIRD__OAUTH__INITIAL_SCOPES", "granular")]);
+            let cfg = base_test_config_builder()
+                .add_source(AppConfig::env_source("TEST_GRANULAR_CATBIRD"))
+                .build()
+                .unwrap();
+            let app: AppConfig = cfg.try_deserialize().unwrap();
+            assert_eq!(app.oauth.initial_scopes, granular_initial_scopes());
+            // Legacy fallback scopes and progressive upgrade scopes remain in max_scopes
+            assert!(app.oauth.is_scope_allowed("transition:generic").unwrap());
+            assert!(app.oauth.is_scope_allowed("transition:chat.bsky").unwrap());
+            assert!(app
+                .oauth
+                .is_scope_allowed(crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE)
+                .unwrap());
+            assert!(app
+                .oauth
+                .is_scope_allowed(crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE)
+                .unwrap());
+            for s in GRANULAR_INITIAL_SCOPES {
+                assert!(app.oauth.is_scope_allowed(s).unwrap(), "missing {s}");
+            }
+        }
+
+        // Case 2: Preset `legacy` rollback keeps granular scopes in max_scopes
+        {
+            let _guard = EnvGuard::set(&[("TEST_LEGACY_CATBIRD__OAUTH__INITIAL_SCOPES", "legacy")]);
+            let cfg = base_test_config_builder()
+                .add_source(AppConfig::env_source("TEST_LEGACY_CATBIRD"))
+                .build()
+                .unwrap();
+            let app: AppConfig = cfg.try_deserialize().unwrap();
+            assert_eq!(app.oauth.initial_scopes, default_initial_scopes());
+            assert!(app
+                .oauth
+                .is_scope_allowed(
+                    "include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview"
+                )
+                .unwrap());
+        }
+
+        // Case 3: Explicit comma-separated granular scope list via env var
+        {
+            let csv = GRANULAR_INITIAL_SCOPES.join(",");
+            let _guard = EnvGuard::set(&[("TEST_EXPLICIT_CATBIRD__OAUTH__INITIAL_SCOPES", &csv)]);
+            let cfg = base_test_config_builder()
+                .add_source(AppConfig::env_source("TEST_EXPLICIT_CATBIRD"))
+                .build()
+                .unwrap();
+            let app: AppConfig = cfg.try_deserialize().unwrap();
+            assert_eq!(app.oauth.initial_scopes, granular_initial_scopes());
+            assert!(app.oauth.is_scope_allowed("transition:generic").unwrap());
+            assert!(app.oauth.is_scope_allowed("transition:chat.bsky").unwrap());
+        }
     }
 
     #[test]

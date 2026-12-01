@@ -428,6 +428,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
                 ),
             },
             resolved_scopes: None,
+            requested_scopes: None,
         })
         .await
         .expect("seed encrypted session");

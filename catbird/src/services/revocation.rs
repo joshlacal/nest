@@ -336,6 +336,7 @@ pub(crate) mod tests {
                 expires_at: None,
             },
             resolved_scopes: None,
+            requested_scopes: None,
         }
     }
 
