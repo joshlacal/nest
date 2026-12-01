@@ -1,0 +1,226 @@
+name: Release binaries
+
+# Builds the production gateway (catbird) and Circle AppView (circle-appview)
+# Linux x86_64 binaries from the sibling commits pinned in
+# scripts/canonical-sibling-provenance.conf. Today both are built by hand on
+# the netcup host; this makes the same binary in CI instead.
+#
+# The build job compiles with read-only permissions, on pull requests and on
+# main. Only on main does a second job, which compiles nothing, attach a signed
+# build-provenance attestation to each binary and publish it to GHCR inside a
+# single-file image, so the production host can pull a chosen digest, extract
+# the binary and verify the attestation before installing it. Nothing here
+# deploys. Plan: docs/execution-plans/2026-12-01-server-cicd.md in the
+# Catbird+Petrel workspace.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build ${{ matrix.service }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Debian bookworm (glibc 2.36, OpenSSL 3.0) is older than the production
+    # host (Debian 13), so the binary runs there; the same image builds mls-ds.
+    container: rust:1.97.1-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [catbird, circle-appview]
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Clone pinned Petrel siblings
+        id: siblings
+        run: |
+          set -eu
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+          echo "petrel=$petrel" >> "$GITHUB_OUTPUT"
+          echo "overlay=$overlay" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: nest/${{ matrix.service }}
+          key: release
+
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends jq
+
+      # The provenance check resolves the dependency graph offline.
+      - name: Fetch locked dependencies
+        working-directory: nest/${{ matrix.service }}
+        run: cargo fetch --locked
+
+      - name: Verify sibling provenance
+        run: nest/scripts/check-canonical-sibling-provenance.sh "${{ matrix.service }}"
+
+      - name: Build release binary
+        working-directory: nest/${{ matrix.service }}
+        run: cargo build --release --locked --bin "${{ matrix.service }}"
+
+      - name: Write release manifest
+        env:
+          SERVICE: ${{ matrix.service }}
+          PETREL: ${{ steps.siblings.outputs.petrel }}
+          OVERLAY: ${{ steps.siblings.outputs.overlay }}
+        run: |
+          set -eu
+          mkdir -p out
+          cp "nest/${SERVICE}/target/release/${SERVICE}" "out/${SERVICE}"
+          sha=$(sha256sum "out/${SERVICE}" | cut -d' ' -f1)
+          glibc=$(ldd --version | head -n1 | awk '{print $NF}')
+          rustc=$(rustc --version)
+          newest_migration=$(ls "nest/${SERVICE}/migrations" | grep -E '^[0-9]+_.*[.]sql$' | sort | tail -n1 | cut -d_ -f1)
+          if [ "${SERVICE}" = "circle-appview" ]; then
+            migrations_behavior="embedded sqlx migrations run unconditionally on startup (circle-appview/src/main.rs)"
+          else
+            migrations_behavior="embedded sqlx migrations run on startup when push_db is configured (catbird/src/main.rs)"
+          fi
+          cat > out/release-manifest.json <<JSON
+          {
+            "schema": 1,
+            "service": "nest-${SERVICE}",
+            "repository": "${GITHUB_REPOSITORY}",
+            "commit": "${GITHUB_SHA}",
+            "binary": "${SERVICE}",
+            "binary_sha256": "${sha}",
+            "petrel_commit": "${PETREL}",
+            "petrel_catbird_commit": "${OVERLAY}",
+            "rustc": "${rustc}",
+            "built_against_glibc": "${glibc}",
+            "newest_migration": "${newest_migration}",
+            "migrations": "${migrations_behavior}",
+            "run": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          }
+          JSON
+          cat out/release-manifest.json
+          ldd "out/${SERVICE}"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.service }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attest and publish ${{ matrix.service }}
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [catbird, circle-appview]
+    env:
+      IMAGE: ghcr.io/joshlacal/nest/${{ matrix.service }}
+    steps:
+      - name: Download binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-${{ matrix.service }}
+          path: out
+
+      - name: Check manifest matches binary
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -eu
+          want=$(jq -r .binary_sha256 out/release-manifest.json)
+          got=$(sha256sum "out/${SERVICE}" | cut -d' ' -f1)
+          test "$want" = "$got"
+          chmod 0755 "out/${SERVICE}"
+
+      - name: Attest binary provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/${{ matrix.service }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      # A FROM-scratch image is only a carrier: the host extracts the binary
+      # with `docker create` + `docker cp` and runs it natively, as today.
+      - name: Write carrier Dockerfile
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          printf 'FROM scratch\nCOPY %s /%s\nCOPY release-manifest.json /release-manifest.json\n' \
+            "$SERVICE" "$SERVICE" > out/Dockerfile
+          short=$(printf '%s' "$GITHUB_SHA" | cut -c1-8)
+          echo "TAGS=${IMAGE}:main-${short},${IMAGE}:sha-${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      - name: Push carrier image
+        id: push
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        with:
+          context: out
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### ${IMAGE}"
+            echo
+            echo "\`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "binary sha256 \`$(jq -r .binary_sha256 out/release-manifest.json)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
