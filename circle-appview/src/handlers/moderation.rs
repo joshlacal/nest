@@ -10,15 +10,18 @@ use petrel_catbird::generated::blue::catbird::circle::report_record::Output as R
 use petrel_catbird::generated::blue::catbird::circle::update_preferences::Input as UpdatePreferences;
 use petrel_catbird::generated::blue::catbird::circle::update_preferences::Output as UpdatePreferencesOutput;
 
-/// Decode a procedure body whose `space` field is a space reference, rewriting the
-/// spaces-alpha form (`at://{did}/space/...`) to `at:space/...` first. Any other
-/// malformed value still fails the typed decode and is answered with 400.
-fn decode_space_body<T: serde::de::DeserializeOwned>(
+/// Decode a procedure body whose `space` (and optional `uri`) field may use the
+/// spaces-alpha form (`at://{did}/space/...`), rewriting it to `at:space/...`
+/// first. Any other malformed value still fails the typed decode and is answered
+/// with JSON 400.
+pub(crate) fn decode_space_body<T: serde::de::DeserializeOwned>(
     mut body: serde_json::Value,
 ) -> Result<T, AppError> {
-    if let Some(serde_json::Value::String(space)) = body.get_mut("space") {
-        if let std::borrow::Cow::Owned(current) = crate::space_uri::normalize_legacy(space) {
-            *space = current;
+    for field in ["space", "uri"] {
+        if let Some(serde_json::Value::String(raw)) = body.get_mut(field) {
+            if let std::borrow::Cow::Owned(current) = crate::space_uri::normalize_legacy(raw) {
+                *raw = current;
+            }
         }
     }
     serde_json::from_value(body)
@@ -96,6 +99,44 @@ mod tests {
                 ),
                 Err(AppError::InvalidRequest(_))
             ));
+        }
+    }
+
+    #[test]
+    fn activate_circle_and_report_record_normalize_legacy_space_and_uri() {
+        use petrel_catbird::generated::blue::catbird::circle::activate_circle::Input as ActivateCircle;
+
+        let canonical_space = "at:space/did:plc:owner/blue.catbird.circle/c1";
+        let legacy_space = "at://did:plc:owner/space/blue.catbird.circle/c1";
+        let canonical_uri =
+            "at:space/did:plc:owner/blue.catbird.circle/c1/did:plc:bob/app.bsky.feed.post/3k2";
+        let legacy_uri =
+            "at://did:plc:owner/space/blue.catbird.circle/c1/did:plc:bob/app.bsky.feed.post/3k2";
+        let std_uri = "at://did:plc:bob/app.bsky.feed.post/3k2";
+
+        for space in [canonical_space, legacy_space] {
+            let input: ActivateCircle =
+                decode_space_body(serde_json::json!({ "space": space })).unwrap();
+            assert_eq!(input.space.as_str(), canonical_space);
+        }
+        assert!(matches!(
+            decode_space_body::<ActivateCircle>(serde_json::json!({ "space": "garbage" })),
+            Err(AppError::InvalidRequest(_))
+        ));
+
+        for (space, uri, expected_uri) in [
+            (canonical_space, canonical_uri, canonical_uri),
+            (legacy_space, legacy_uri, canonical_uri),
+            (canonical_space, std_uri, std_uri),
+        ] {
+            let input: ReportRecord = decode_space_body(serde_json::json!({
+                "space": space,
+                "uri": uri,
+                "reason": "spam"
+            }))
+            .unwrap();
+            assert_eq!(input.space.as_str(), canonical_space);
+            assert_eq!(input.uri.as_str(), expected_uri);
         }
     }
 }
