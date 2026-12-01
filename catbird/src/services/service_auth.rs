@@ -206,7 +206,11 @@ impl ServiceAuthProvider {
     ) -> AppResult<String> {
         let client = AtProtoClient::new(self.state.clone());
         let now = Utc::now().timestamp();
-        let requested_exp = now + 60;
+        // Leave 10s of clock-skew headroom under the 60s lifetime ceiling enforced by
+        // `circle-appview` and `mls-ds` (`exp - iat <= 60`). Requesting `now + 60`
+        // causes `lifetime_exceeded` (401 AuthRequired) whenever the PDS clock is even
+        // 1 second behind the gateway.
+        let requested_exp = now + 50;
 
         let query = format!(
             "aud={}&lxm={}&exp={}",
@@ -611,8 +615,8 @@ mod tests {
         let requested_exp: i64 = call.query("exp").expect("exp requested").parse().unwrap();
         let now = Utc::now().timestamp();
         assert!(
-            requested_exp - now <= 60,
-            "requested lifetime {} exceeds the mls-ds ceiling of 60s",
+            requested_exp - now <= 55,
+            "requested lifetime {} leaves insufficient clock-skew margin under the 60s AppView ceiling",
             requested_exp - now
         );
         assert!(
