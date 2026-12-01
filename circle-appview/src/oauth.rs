@@ -580,6 +580,7 @@ impl OAuthService {
                 ("state", state.as_str()),
                 ("code_challenge", code_challenge.as_str()),
                 ("code_challenge_method", "S256"),
+                ("login_hint", user_did),
                 (
                     "client_assertion_type",
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
@@ -627,13 +628,14 @@ impl OAuthService {
         } else {
             // Standard authorization endpoint with query parameters only where metadata genuinely lacks PAR
             format!(
-                "{}?client_id={}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+                "{}?client_id={}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256&login_hint={}",
                 auth_endpoint,
                 url_encode(&self.client_id),
                 url_encode(&redirect_uri),
                 url_encode(CIRCLE_SCOPE),
                 url_encode(&state),
-                url_encode(&code_challenge)
+                url_encode(&code_challenge),
+                url_encode(user_did)
             )
         };
         {
@@ -1583,10 +1585,25 @@ pub fn create_dpop_proof(
         "jwk": jwk
     });
 
+    // RFC 9449 §4.2: `htu` is the HTTP target URI without query and fragment parts.
+    // Strict resource servers (e.g. Swan) reject proofs whose `htu` retains `?space=...`.
+    let htu = match url::Url::parse(target_url) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => target_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(target_url)
+            .to_string(),
+    };
+
     let mut claims = serde_json::json!({
         "jti": jti,
         "htm": method,
-        "htu": target_url,
+        "htu": htu,
         "iat": now
     });
 
@@ -2915,6 +2932,10 @@ mod tests {
             "auth_url must contain code_challenge="
         );
         assert!(
+            auth_url.contains(&format!("login_hint={}", url_encode(user_did))),
+            "auth_url must contain login_hint for initiating DID, got: {auth_url}"
+        );
+        assert!(
             !auth_url.contains("request_uri="),
             "auth_url must not contain request_uri"
         );
@@ -3019,5 +3040,98 @@ mod tests {
                 "Oldest idle pending state `{key}` should have been evicted at capacity"
             );
         }
+    }
+
+    #[test]
+    fn create_dpop_proof_strips_query_and_fragment_from_htu() {
+        let key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        let proof = create_dpop_proof(
+            &key,
+            "GET",
+            "https://pds.example/xrpc/com.atproto.space.getDelegationToken?space=at%3Aspace%2Fdid%3Aplc%3Aalice%2Fblue.catbird.circle%2F3k2#frag",
+            Some("tok-123"),
+            Some("nonce-456"),
+        )
+        .expect("create_dpop_proof");
+
+        let parts: Vec<&str> = proof.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let claims_bytes = URL_SAFE_NO_PAD.decode(parts[1]).expect("decode claims");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&claims_bytes).expect("parse claims JSON");
+        assert_eq!(
+            claims["htu"],
+            "https://pds.example/xrpc/com.atproto.space.getDelegationToken"
+        );
+        assert_eq!(claims["htm"], "GET");
+        assert_eq!(claims["nonce"], "nonce-456");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn start_flow_par_sends_login_hint_for_initiating_did(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+        let user_did = "did:plc:7nmnou7umkr46rp7u2hbd3nb";
+
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": mock_server.uri(),
+                "authorization_endpoint": format!("{}/oauth/authorize", mock_server.uri()),
+                "token_endpoint": format!("{}/oauth/token", mock_server.uri()),
+                "pushed_authorization_request_endpoint": format!("{}/oauth/par", mock_server.uri()),
+            })))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/par"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "request_uri": "urn:ietf:params:oauth:request_uri:test-login-hint",
+                "expires_in": 60
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let did_resolver = DidResolver::new("https://plc.directory".into(), http_client.clone());
+        did_resolver.insert_cached(
+            user_did.into(),
+            crate::auth::DidDocument {
+                id: user_did.into(),
+                verification_method: vec![],
+                service: vec![crate::auth::DidService {
+                    id: "#atproto_pds".into(),
+                    r#type: "AtprotoPersonalDataServer".into(),
+                    service_endpoint: mock_server.uri(),
+                }],
+            },
+        );
+
+        let _auth_url = service
+            .start_flow(user_did, &did_resolver, &http_client)
+            .await
+            .expect("start_flow with PAR must succeed");
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let par_req = requests
+            .iter()
+            .find(|r| r.url.path() == "/oauth/par")
+            .expect("PAR request recorded");
+        let params: HashMap<String, String> = url::form_urlencoded::parse(&par_req.body)
+            .into_owned()
+            .collect();
+        assert_eq!(
+            params.get("login_hint").map(String::as_str),
+            Some(user_did),
+            "PAR must include login_hint bound to the initiating user_did"
+        );
     }
 }
