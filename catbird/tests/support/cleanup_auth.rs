@@ -97,5 +97,6 @@ pub fn grant(did: &str, bearer: &str, pds_url: &str) -> ClientSessionData {
             expires_at: None,
         },
         resolved_scopes: None,
+        requested_scopes: None,
     }
 }

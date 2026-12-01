@@ -46,7 +46,314 @@ pub const ALLOWED_UPGRADE_SCOPES: &[&str] = &[
     crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
     crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE,
     crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE,
+    crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
 ];
+
+const BSKY_AUTH_FULL_APP_NSID: &str = "app.bsky.authFullApp";
+const BSKY_AUTH_FULL_CHAT_NSID: &str = "chat.bsky.authFullChatClient";
+
+/// Core RPC methods that any valid expansion of `app.bsky.authFullApp` grants.
+const BSKY_AUTH_FULL_APP_CORE_RPC_METHODS: &[&str] = &[
+    "app.bsky.actor.getPreferences",
+    "app.bsky.actor.getProfile",
+    "app.bsky.feed.getAuthorFeed",
+    "app.bsky.feed.getPostThread",
+    "app.bsky.feed.getTimeline",
+    "app.bsky.notification.listNotifications",
+];
+
+/// Core repository collections that any valid expansion of `app.bsky.authFullApp` grants.
+const BSKY_AUTH_FULL_APP_CORE_REPO_COLLECTIONS: &[&str] = &[
+    "app.bsky.actor.profile",
+    "app.bsky.feed.like",
+    "app.bsky.feed.post",
+    "app.bsky.feed.repost",
+    "app.bsky.graph.block",
+    "app.bsky.graph.follow",
+    "app.bsky.graph.list",
+    "app.bsky.notification.declaration",
+];
+
+/// Core RPC methods that any valid expansion of `chat.bsky.authFullChatClient` grants.
+const BSKY_AUTH_FULL_CHAT_CORE_RPC_METHODS: &[&str] = &[
+    "chat.bsky.convo.getLog",
+    "chat.bsky.convo.getMessages",
+    "chat.bsky.convo.listConvos",
+    "chat.bsky.convo.sendMessage",
+];
+
+/// Core repository collections that any valid expansion of `chat.bsky.authFullChatClient` grants.
+const BSKY_AUTH_FULL_CHAT_CORE_REPO_COLLECTIONS: &[&str] = &["chat.bsky.actor.declaration"];
+
+fn known_permission_set_core_anchors(
+    nsid: &str,
+) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match nsid {
+        BSKY_AUTH_FULL_APP_NSID => Some((
+            BSKY_AUTH_FULL_APP_CORE_RPC_METHODS,
+            BSKY_AUTH_FULL_APP_CORE_REPO_COLLECTIONS,
+        )),
+        BSKY_AUTH_FULL_CHAT_NSID => Some((
+            BSKY_AUTH_FULL_CHAT_CORE_RPC_METHODS,
+            BSKY_AUTH_FULL_CHAT_CORE_REPO_COLLECTIONS,
+        )),
+        _ => None,
+    }
+}
+
+fn rpc_anchor_scope(method: &str, aud: &str) -> Option<Scope> {
+    let wire = petrel_oauth_scopes::RpcPermission::new(&[method], aud)
+        .ok()?
+        .wire_scope_string()
+        .ok()?;
+    Scope::parse(&wire).ok()
+}
+
+fn repo_anchor_scope(collection: &str) -> Option<Scope> {
+    petrel_oauth_scopes::RepoPermission::new(&[collection], &["create", "update", "delete"])
+        .ok()
+        .map(|repo| Scope::Standard(petrel_oauth_scopes::AtProtoScope::Repo(repo)))
+}
+
+/// Returns `true` when `granted` contains the expanded concrete `rpc:` and `repo:` scopes
+/// corresponding to a recognized Lexicon permission set (`include:<nsid>?aud=...`).
+pub(crate) fn include_scope_covered_by_grants(
+    inc: &petrel_oauth_scopes::IncludeScope,
+    granted: &[Scope],
+) -> bool {
+    let Some(nsid) = inc.parameters().single("nsid") else {
+        return false;
+    };
+    let Some((core_rpcs, core_repos)) = known_permission_set_core_anchors(nsid) else {
+        return false;
+    };
+    let repos_covered = core_repos.iter().all(|collection| {
+        repo_anchor_scope(collection)
+            .is_some_and(|anchor| granted.iter().any(|g| g.grants(&anchor)))
+    });
+    if !repos_covered {
+        return false;
+    }
+    if let Some(aud) = inc.parameters().single("aud") {
+        let rpcs_covered = core_rpcs.iter().all(|method| {
+            rpc_anchor_scope(method, aud)
+                .is_some_and(|anchor| granted.iter().any(|g| g.grants(&anchor)))
+        });
+        if !rpcs_covered {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `grant` is a legitimate concrete permission produced by expanding a
+/// recognized requested `include:<nsid>?aud=...` permission set within its namespace authority.
+pub(crate) fn include_scope_allows_expanded_grant(requested: &Scope, grant: &Scope) -> bool {
+    let Scope::Standard(petrel_oauth_scopes::AtProtoScope::Include(inc)) = requested else {
+        return false;
+    };
+    let Some(nsid) = inc.parameters().single("nsid") else {
+        return false;
+    };
+    if known_permission_set_core_anchors(nsid).is_none() {
+        return false;
+    }
+    match grant {
+        Scope::Rpc(rpc) => {
+            let Some(expected_aud) = inc.parameters().single("aud") else {
+                return false;
+            };
+            !rpc.audiences().is_empty()
+                && rpc.audiences().iter().all(|aud| aud == expected_aud)
+                && !rpc.methods().is_empty()
+                && rpc
+                    .methods()
+                    .iter()
+                    .all(|method| petrel_oauth_scopes::is_parent_authority_of(nsid, method))
+        }
+        Scope::Standard(petrel_oauth_scopes::AtProtoScope::Repo(repo)) => {
+            let collections = repo.parameters().multiple("collection");
+            !collections.is_empty()
+                && collections
+                    .iter()
+                    .all(|col| petrel_oauth_scopes::is_parent_authority_of(nsid, col))
+        }
+        _ => false,
+    }
+}
+
+fn scope_covered_by_grants(req: &Scope, parsed_granted: &[Scope], account_did: &str) -> bool {
+    if parsed_granted.iter().any(|g| {
+        g == req || g.grants(req) || space_scope_matches_lexicon_expansion(req, g, account_did)
+    }) {
+        return true;
+    }
+    if let Scope::Standard(petrel_oauth_scopes::AtProtoScope::Include(inc)) = req {
+        return include_scope_covered_by_grants(inc, parsed_granted);
+    }
+    false
+}
+
+/// Plans the exact scope strings to send in an upgrade PAR.
+///
+/// Re-requests remembered sign-in / prior-upgrade scopes (still present in
+/// `registered_max_scopes` and covered by the current grant) before scanning
+/// `current_scopes`, so servers that expand `include:<nsid>?aud=...` into
+/// concrete `rpc:`/`repo:` scopes do not lose Bluesky app/chat access on the
+/// first permission upgrade.
+pub(crate) fn plan_upgrade_requested_scopes(
+    current_scopes: &[String],
+    remembered_requested_scopes: Option<&[String]>,
+    registered_max_scopes: &[String],
+    additional_scopes: &[String],
+    old_did: &str,
+) -> Result<Vec<String>, UpgradeError> {
+    if current_scopes.is_empty() {
+        return Err(UpgradeError::ScopeDowngrade(
+            "current scopes empty: must contain atproto".into(),
+        ));
+    }
+
+    let parsed_current = current_scopes
+        .iter()
+        .map(|scope| {
+            Scope::parse(scope)
+                .map(with_reference_space_action_default)
+                .map_err(|_| {
+                    UpgradeError::DisallowedScope(format!("invalid current scope: {scope}"))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !parsed_current
+        .iter()
+        .any(|scope| matches!(scope, Scope::Atproto))
+    {
+        return Err(UpgradeError::ScopeDowngrade(
+            "current scopes missing required atproto scope".into(),
+        ));
+    }
+
+    let registered = registered_max_scopes
+        .iter()
+        .map(|raw| {
+            Scope::parse(raw)
+                .map(|parsed| (raw.trim().to_string(), parsed))
+                .map_err(|_| {
+                    UpgradeError::DisallowedScope(format!(
+                        "invalid registered maximum scope: {raw}"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !registered
+        .iter()
+        .any(|(_, scope)| matches!(scope, Scope::Atproto))
+    {
+        return Err(UpgradeError::ScopeDowngrade(
+            "registered maximum scopes missing required atproto scope".into(),
+        ));
+    }
+
+    let registered_entry = |grant: &Scope| {
+        registered
+            .iter()
+            .find(|(_, requested)| registered_scope_covers_grant(requested, grant, old_did))
+    };
+
+    let mut requested_scopes = Vec::new();
+    let mut selected_parsed = Vec::new();
+
+    if let Some(remembered) = remembered_requested_scopes {
+        for raw_rem in remembered {
+            let Ok(parsed_rem) = Scope::parse(raw_rem) else {
+                continue;
+            };
+            if let Some((reg_raw, reg_parsed)) = registered_entry(&parsed_rem) {
+                if scope_covered_by_grants(reg_parsed, &parsed_current, old_did)
+                    && !requested_scopes.contains(reg_raw)
+                {
+                    requested_scopes.push(reg_raw.clone());
+                    selected_parsed.push(reg_parsed.clone());
+                }
+            }
+        }
+    }
+
+    for parsed in &parsed_current {
+        let already_represented = selected_parsed.iter().any(|r| {
+            r == parsed
+                || r.grants(parsed)
+                || space_scope_matches_lexicon_expansion(r, parsed, old_did)
+                || include_scope_allows_expanded_grant(r, parsed)
+        });
+        if already_represented {
+            continue;
+        }
+        if let Some((reg_raw, reg_parsed)) = registered_entry(parsed) {
+            if !requested_scopes.contains(reg_raw) {
+                requested_scopes.push(reg_raw.clone());
+                selected_parsed.push(reg_parsed.clone());
+            }
+        }
+    }
+
+    for scope in additional_scopes {
+        let parsed =
+            Scope::parse(scope).map_err(|_| UpgradeError::DisallowedScope(scope.clone()))?;
+        let (reg_raw, reg_parsed) = registered_entry(&parsed).ok_or_else(|| {
+            UpgradeError::DisallowedScope(format!(
+                "scope is absent from current client registration: {scope}"
+            ))
+        })?;
+        if !requested_scopes.contains(reg_raw) {
+            requested_scopes.push(reg_raw.clone());
+            selected_parsed.push(reg_parsed.clone());
+        }
+    }
+
+    Ok(requested_scopes)
+}
+
+/// Verifies bidirectional scope coverage on an upgrade callback, accepting both
+/// verbatim `include:<nsid>?aud=...` grants and expanded concrete `rpc:`/`repo:`
+/// grants from recognized Bluesky permission sets.
+pub(crate) fn verify_upgrade_scope_coverage(
+    parsed_requested: &[Scope],
+    parsed_granted: &[Scope],
+    old_did: &str,
+) -> Result<(), UpgradeError> {
+    if !parsed_granted.iter().any(|s| matches!(s, Scope::Atproto)) {
+        return Err(UpgradeError::ScopeDowngrade(
+            "missing required atproto scope in granted scopes".into(),
+        ));
+    }
+
+    for req in parsed_requested {
+        if !scope_covered_by_grants(req, parsed_granted, old_did) {
+            return Err(UpgradeError::ScopeDowngrade(format!(
+                "requested scope '{}' not granted",
+                req.to_string_normalized()
+            )));
+        }
+    }
+
+    for grant in parsed_granted {
+        let allowed = parsed_requested.iter().any(|r| {
+            r == grant
+                || r.grants(grant)
+                || space_scope_matches_lexicon_expansion(r, grant, old_did)
+                || include_scope_allows_expanded_grant(r, grant)
+        });
+        if !allowed {
+            return Err(UpgradeError::ScopeDowngrade(format!(
+                "unexpected scope '{}' granted beyond requested target",
+                grant.to_string_normalized()
+            )));
+        }
+    }
+
+    Ok(())
+}
 
 fn known_space_lexicon_collections(space_nsid: &str) -> Option<&'static [&'static str]> {
     match space_nsid {
@@ -719,78 +1026,15 @@ impl OAuthUpgradeService {
         if Uuid::parse_str(old_session_id).is_err() {
             return Err(UpgradeError::InvalidSessionId);
         }
-        if current_scopes.is_empty() {
-            return Err(UpgradeError::ScopeDowngrade(
-                "current scopes empty: must contain atproto".into(),
-            ));
-        }
-
-        let parsed_current = current_scopes
-            .iter()
-            .map(|scope| {
-                Scope::parse(scope)
-                    .map(with_reference_space_action_default)
-                    .map_err(|_| {
-                        UpgradeError::DisallowedScope(format!("invalid current scope: {scope}"))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !parsed_current
-            .iter()
-            .any(|scope| matches!(scope, Scope::Atproto))
-        {
-            return Err(UpgradeError::ScopeDowngrade(
-                "current scopes missing required atproto scope".into(),
-            ));
-        }
-
-        let registered = registered_max_scopes
-            .iter()
-            .map(|raw| {
-                Scope::parse(raw)
-                    .map(|parsed| (raw.trim().to_string(), parsed))
-                    .map_err(|_| {
-                        UpgradeError::DisallowedScope(format!(
-                            "invalid registered maximum scope: {raw}"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if !registered
-            .iter()
-            .any(|(_, scope)| matches!(scope, Scope::Atproto))
-        {
-            return Err(UpgradeError::ScopeDowngrade(
-                "registered maximum scopes missing required atproto scope".into(),
-            ));
-        }
-
-        let registered_spelling = |grant: &Scope| {
-            registered
-                .iter()
-                .find(|(_, requested)| registered_scope_covers_grant(requested, grant, old_did))
-                .map(|(raw, _)| raw.clone())
-        };
-        let mut requested_scopes = Vec::new();
-        for parsed in parsed_current {
-            if let Some(registered) = registered_spelling(&parsed) {
-                if !requested_scopes.contains(&registered) {
-                    requested_scopes.push(registered);
-                }
-            }
-        }
-        for scope in additional_scopes {
-            let parsed =
-                Scope::parse(scope).map_err(|_| UpgradeError::DisallowedScope(scope.clone()))?;
-            let registered = registered_spelling(&parsed).ok_or_else(|| {
-                UpgradeError::DisallowedScope(format!(
-                    "scope is absent from current client registration: {scope}"
-                ))
-            })?;
-            if !requested_scopes.contains(&registered) {
-                requested_scopes.push(registered);
-            }
-        }
+        // Validate current_scopes, registered_max_scopes, and additional_scopes
+        // before touching Redis so error precedence stays deterministic.
+        let _ = plan_upgrade_requested_scopes(
+            current_scopes,
+            None,
+            registered_max_scopes,
+            additional_scopes,
+            old_did,
+        )?;
 
         let mut conn = self.redis.clone();
 
@@ -804,14 +1048,32 @@ impl OAuthUpgradeService {
             return Err(UpgradeError::OldSessionInactive);
         }
 
-        let oauth_profile =
+        let (oauth_profile, remembered_requested_scopes) =
             open_v2_with_metadata(self.enc_key(), &old_sess_str, "session", &old_session_k)
                 .map(|(old_json, _, _)| {
-                    crate::services::redis_auth_store::extract_oauth_profile_from_session_json(
-                        &old_json,
-                    )
+                    (
+                crate::services::redis_auth_store::extract_oauth_profile_from_session_json(
+                    &old_json,
+                ),
+                crate::services::redis_auth_store::extract_requested_scopes_from_session_json(
+                    &old_json,
+                ),
+            )
                 })
-                .unwrap_or_else(|_| crate::services::redis_auth_store::default_oauth_profile());
+                .unwrap_or_else(|_| {
+                    (
+                        crate::services::redis_auth_store::default_oauth_profile(),
+                        None,
+                    )
+                });
+
+        let requested_scopes = plan_upgrade_requested_scopes(
+            current_scopes,
+            remembered_requested_scopes.as_deref(),
+            registered_max_scopes,
+            additional_scopes,
+            old_did,
+        )?;
 
         // Generate cryptographically random OAuth state for the upgrade flow
         let state = format!("upg_{}", Uuid::new_v4().simple());
@@ -1015,43 +1277,11 @@ impl OAuthUpgradeService {
             parsed_requested.push(parsed);
         }
 
-        // Must contain atproto scope
-        if !parsed_granted.iter().any(|s| matches!(s, Scope::Atproto)) {
-            return Err(UpgradeError::ScopeDowngrade(
-                "missing required atproto scope in granted scopes".into(),
-            ));
-        }
-
-        // Exact/semantic scope verification: every requested scope must be covered by granted scopes,
-        // including Swan / atproto#5187 `expandSpaceCollections` + `resolveSpaceSelfAuthority` expansions.
-        for req in &parsed_requested {
-            let covered = parsed_granted.iter().any(|g| {
-                g == req
-                    || g.grants(req)
-                    || space_scope_matches_lexicon_expansion(req, g, &flow.old_did)
-            });
-            if !covered {
-                return Err(UpgradeError::ScopeDowngrade(format!(
-                    "requested scope '{}' not granted",
-                    req.to_string_normalized()
-                )));
-            }
-        }
-
-        // No unexpected grant beyond target: every granted scope must be covered by requested scopes
-        for grant in &parsed_granted {
-            let allowed = parsed_requested.iter().any(|r| {
-                r == grant
-                    || r.grants(grant)
-                    || space_scope_matches_lexicon_expansion(r, grant, &flow.old_did)
-            });
-            if !allowed {
-                return Err(UpgradeError::ScopeDowngrade(format!(
-                    "unexpected scope '{}' granted beyond requested target",
-                    grant.to_string_normalized()
-                )));
-            }
-        }
+        // Exact/semantic scope verification: every requested scope must be covered by granted
+        // scopes, and no unexpected grant beyond the requested target is accepted. Accepts both
+        // verbatim `include:<nsid>?aud=...` and expanded concrete scopes from recognized Bluesky
+        // permission sets, plus Swan / atproto#5187 Space expansions.
+        verify_upgrade_scope_coverage(&parsed_requested, &parsed_granted, &flow.old_did)?;
 
         // Require session_data.scopes agrees with the passed grants. The session's scopes
         // are the server's own writing too, so they are read the same way.
@@ -1091,9 +1321,11 @@ impl OAuthUpgradeService {
         let candidate_session_id = Uuid::new_v4().to_string();
 
         // Rewrite staged ClientSessionData.session_id to candidate UUID before serialization
-        // so token refresh persists under candidate session ID
+        // so token refresh persists under candidate session ID, and carry the exact requested
+        // scopes forward so subsequent upgrades preserve permission sets (`include:*`).
         let mut session_data = session_data;
         session_data.session_id = candidate_session_id.clone().into();
+        session_data.requested_scopes = Some(flow.requested_scopes.clone());
 
         // Generate 32 random bytes encoded as 43-char base64url for one-time exchange code
         let exchange_code = generate_exchange_code();
@@ -2649,6 +2881,7 @@ mod disposable_fence_tests {
                 expires_at: None,
             },
             resolved_scopes: None,
+            requested_scopes: None,
         }
     }
 
@@ -2922,5 +3155,220 @@ mod reference_space_default_tests {
             "transition:generic"
         );
         assert_eq!(server_scope_spelling("not a scope"), "not a scope");
+    }
+}
+
+#[cfg(test)]
+mod granular_permission_set_upgrade_tests {
+    use super::*;
+
+    const DID: &str = "did:plc:6u6rzv6fk3ga37kgs3tybgdk";
+    const APP_INCLUDE: &str =
+        "include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview";
+    const CHAT_INCLUDE: &str =
+        "include:chat.bsky.authFullChatClient?aud=did:web:api.bsky.chat%23bsky_chat";
+
+    fn expanded_bsky_app_scopes_split() -> Vec<String> {
+        let mut scopes = Vec::new();
+        for method in BSKY_AUTH_FULL_APP_CORE_RPC_METHODS {
+            scopes.push(format!(
+                "rpc:{method}?aud=did:web:api.bsky.app%23bsky_appview"
+            ));
+        }
+        // Include an extra non-anchor app.bsky.* method (simulating future additions to the set).
+        scopes.push(
+            "rpc:app.bsky.draft.getDrafts?aud=did:web:api.bsky.app%23bsky_appview".to_string(),
+        );
+        for col in BSKY_AUTH_FULL_APP_CORE_REPO_COLLECTIONS {
+            scopes.push(format!(
+                "repo:{col}?action=create&action=update&action=delete"
+            ));
+        }
+        scopes.push("repo:app.bsky.graph.verification".to_string());
+        scopes
+    }
+
+    fn expanded_bsky_chat_scopes_combined() -> Vec<String> {
+        vec![
+            "rpc?aud=did:web:api.bsky.chat%23bsky_chat&lxm=chat.bsky.convo.getLog&lxm=chat.bsky.convo.getMessages&lxm=chat.bsky.convo.listConvos&lxm=chat.bsky.convo.sendMessage&lxm=chat.bsky.group.createGroup".to_string(),
+            "repo:chat.bsky.actor.declaration".to_string(),
+        ]
+    }
+
+    fn parse_all(raw: &[String]) -> Vec<Scope> {
+        raw.iter()
+            .map(|s| parse_server_scope(s).unwrap_or_else(|| panic!("invalid scope: {s}")))
+            .collect()
+    }
+
+    #[test]
+    fn upgrade_preserves_include_sets_when_token_is_verbatim() {
+        let remembered = crate::config::granular_initial_scopes();
+        let current = remembered.clone();
+        let max_scopes = crate::config::default_max_scopes();
+        let additional = vec![
+            crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ];
+
+        let planned = plan_upgrade_requested_scopes(
+            &current,
+            Some(&remembered),
+            &max_scopes,
+            &additional,
+            DID,
+        )
+        .expect("plan upgrade");
+
+        assert!(planned.contains(&APP_INCLUDE.to_string()));
+        assert!(planned.contains(&CHAT_INCLUDE.to_string()));
+        assert!(planned.contains(&crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string()));
+        assert!(
+            planned.contains(&crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string())
+        );
+
+        // Verbatim callback grants pass coverage check
+        let parsed_req: Vec<Scope> = planned.iter().map(|s| Scope::parse(s).unwrap()).collect();
+        let parsed_granted = parse_all(&planned);
+        verify_upgrade_scope_coverage(&parsed_req, &parsed_granted, DID)
+            .expect("verbatim include grants must pass coverage");
+    }
+
+    #[test]
+    fn upgrade_preserves_include_sets_when_server_expands_into_concrete_scopes() {
+        let remembered = crate::config::granular_initial_scopes();
+        let max_scopes = crate::config::default_max_scopes();
+
+        // Simulate a server that expanded both `include:` sets in the access token's `scope`.
+        let mut expanded_current = vec![
+            "atproto".to_string(),
+            "blob:*/*".to_string(),
+            "rpc:com.atproto.moderation.createReport?aud=*".to_string(),
+            "rpc:app.bsky.video.getUploadLimits?aud=*".to_string(),
+            "rpc:app.bsky.video.uploadVideo?aud=*".to_string(),
+            "rpc:com.atproto.repo.uploadBlob?aud=*".to_string(),
+            "rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls".to_string(),
+            "rpc:*?aud=did:web:circles.catbird.blue%23atproto_circles".to_string(),
+            "rpc:*?aud=did:web:intel.catbird.blue%23catbird_intel".to_string(),
+            "repo:blue.catbird.chat.declaration".to_string(),
+        ];
+        expanded_current.extend(expanded_bsky_app_scopes_split());
+        expanded_current.extend(expanded_bsky_chat_scopes_combined());
+
+        let additional = vec![crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string()];
+        let planned = plan_upgrade_requested_scopes(
+            &expanded_current,
+            Some(&remembered),
+            &max_scopes,
+            &additional,
+            DID,
+        )
+        .expect("plan upgrade on expanded token");
+
+        // Must re-request both `include:*` scopes verbatim and must NOT drop Bluesky access.
+        assert!(planned.contains(&APP_INCLUDE.to_string()));
+        assert!(planned.contains(&CHAT_INCLUDE.to_string()));
+        assert!(planned.contains(&"rpc:app.bsky.video.getUploadLimits?aud=*".to_string()));
+        assert!(planned.contains(&"rpc:app.bsky.video.uploadVideo?aud=*".to_string()));
+        assert!(planned.contains(&crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string()));
+        // Expanded individual `app.bsky.feed.post` etc. should not be duplicated outside the set.
+        assert!(!planned
+            .iter()
+            .any(|s| s.starts_with("repo:app.bsky.feed.post")));
+
+        // Callback receives expanded grants again + the new Circle space scope -> must pass!
+        let mut expanded_callback = expanded_current.clone();
+        expanded_callback.push(crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string());
+        let parsed_req: Vec<Scope> = planned.iter().map(|s| Scope::parse(s).unwrap()).collect();
+        let parsed_granted = parse_all(&expanded_callback);
+        verify_upgrade_scope_coverage(&parsed_req, &parsed_granted, DID)
+            .expect("expanded include grants must pass coverage");
+    }
+
+    #[test]
+    fn upgrade_callback_rejects_dropped_or_out_of_authority_expansions() {
+        let planned = vec![
+            "atproto".to_string(),
+            APP_INCLUDE.to_string(),
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ];
+        let parsed_req: Vec<Scope> = planned.iter().map(|s| Scope::parse(s).unwrap()).collect();
+
+        // 1. Server dropped `include:app.bsky.authFullApp` entirely -> ScopeDowngrade
+        let dropped = parse_all(&[
+            "atproto".to_string(),
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ]);
+        assert!(matches!(
+            verify_upgrade_scope_coverage(&parsed_req, &dropped, DID),
+            Err(UpgradeError::ScopeDowngrade(_))
+        ));
+
+        // 2. Server granted expanded app RPC with wrong audience (`aud=*`) -> ScopeDowngrade
+        let mut wrong_aud = vec![
+            "atproto".to_string(),
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ];
+        wrong_aud.extend(expanded_bsky_app_scopes_split());
+        wrong_aud.push("rpc:app.bsky.feed.getTimeline?aud=*".to_string());
+        assert!(matches!(
+            verify_upgrade_scope_coverage(&parsed_req, &parse_all(&wrong_aud), DID),
+            Err(UpgradeError::ScopeDowngrade(_))
+        ));
+
+        // 3. Server granted out-of-namespace scope (`com.atproto.*`) -> ScopeDowngrade
+        let mut out_of_ns = vec![
+            "atproto".to_string(),
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ];
+        out_of_ns.extend(expanded_bsky_app_scopes_split());
+        out_of_ns.push(
+            "rpc:com.atproto.server.deleteAccount?aud=did:web:api.bsky.app%23bsky_appview"
+                .to_string(),
+        );
+        assert!(matches!(
+            verify_upgrade_scope_coverage(&parsed_req, &parse_all(&out_of_ns), DID),
+            Err(UpgradeError::ScopeDowngrade(_))
+        ));
+
+        // 4. Server granted wildcard `rpc:*` masquerading as permission-set expansion -> ScopeDowngrade
+        let mut wildcard_rpc = vec![
+            "atproto".to_string(),
+            crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        ];
+        wildcard_rpc.extend(expanded_bsky_app_scopes_split());
+        wildcard_rpc.push("rpc:*?aud=did:web:api.bsky.app%23bsky_appview".to_string());
+        assert!(matches!(
+            verify_upgrade_scope_coverage(&parsed_req, &parse_all(&wildcard_rpc), DID),
+            Err(UpgradeError::ScopeDowngrade(_))
+        ));
+    }
+
+    #[test]
+    fn upgrade_does_not_escalate_remembered_scope_not_held_in_current_grant() {
+        let remembered = vec![
+            "atproto".to_string(),
+            APP_INCLUDE.to_string(),
+            "identity:handle".to_string(),
+        ];
+        // Current session only holds `atproto` + `APP_INCLUDE`, NOT `identity:handle`.
+        let current = vec!["atproto".to_string(), APP_INCLUDE.to_string()];
+        let max_scopes = crate::config::default_max_scopes();
+        let additional = vec![crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string()];
+
+        let planned = plan_upgrade_requested_scopes(
+            &current,
+            Some(&remembered),
+            &max_scopes,
+            &additional,
+            DID,
+        )
+        .expect("plan upgrade");
+
+        assert!(planned.contains(&APP_INCLUDE.to_string()));
+        assert!(!planned.contains(&"identity:handle".to_string()));
+        assert!(
+            planned.contains(&crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string())
+        );
     }
 }

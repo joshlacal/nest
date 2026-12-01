@@ -70,6 +70,13 @@ pub struct LegacySessionV2 {
     pub token_set: TokenSet,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_scopes: Option<Vec<Value>>,
+    /// Exact OAuth scopes requested at sign-in (and carried through progressive
+    /// upgrades). Remembered so `start_upgrade_flow` can re-request permission
+    /// sets (`include:<nsid>?aud=...`) verbatim even if the authorization server
+    /// expands them into concrete `rpc:`/`repo:` scopes in the token's `scope`.
+    /// Defaults to `None` for existing Redis sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_scopes: Option<Vec<String>>,
 }
 
 pub type ClientSessionData = LegacySessionV2;
@@ -246,6 +253,7 @@ impl LegacySessionV2 {
             authserver_revocation_endpoint: metadata.revocation_endpoint.clone(),
             scopes,
             resolved_scopes: None,
+            requested_scopes: None,
             dpop_data: DpopClientData {
                 dpop_key: key,
                 dpop_authserver_nonce: String::new(),

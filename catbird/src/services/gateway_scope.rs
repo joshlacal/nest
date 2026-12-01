@@ -25,6 +25,16 @@ pub struct RpcGrant {
     audiences: Values,
 }
 
+impl RpcGrant {
+    pub fn methods(&self) -> &BTreeSet<String> {
+        &self.methods
+    }
+
+    pub fn audiences(&self) -> &BTreeSet<String> {
+        &self.audiences
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceGrant {
     pub space_type: String,

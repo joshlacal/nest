@@ -15,8 +15,102 @@ use petrel::{
     storage::{SessionStore, StoreError},
 };
 use petrel_core::{AtIdentifier, Did};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use url::Url;
+
+/// Error returned by [`GatewayOAuth::start_checked`], distinguishing an authorization
+/// server's explicit `invalid_scope` PAR rejection from other authorization errors.
+#[derive(Debug, thiserror::Error)]
+pub enum OAuthStartError {
+    #[error("authorization server rejected requested scopes with invalid_scope")]
+    InvalidScope(anyhow::Error),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+/// Error returned by [`GatewayOAuth::complete_initial_login`], distinguishing an older
+/// PDS that silently stripped granular app permissions (leaving only `atproto` without
+/// app access) so the handler can refuse to persist the session and retry with legacy scopes.
+#[derive(Debug, thiserror::Error)]
+pub enum OAuthCompleteError {
+    #[error(
+        "authorization server granted token lacking Bluesky app access (scope='{granted_scope}')"
+    )]
+    MissingAppAccess {
+        did: String,
+        pds_url: String,
+        granted_scope: String,
+    },
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+fn is_par_form_request(req: &http::Request<Bytes>) -> bool {
+    if req.method() != http::Method::POST {
+        return false;
+    }
+    let is_form = req
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|ct| {
+            ct.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !is_form {
+        return false;
+    }
+    let mut has_response_type = false;
+    let mut has_scope = false;
+    for (k, v) in url::form_urlencoded::parse(req.body()) {
+        if k == "response_type" && v == "code" {
+            has_response_type = true;
+        } else if k == "scope" {
+            has_scope = true;
+        }
+        if has_response_type && has_scope {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_invalid_scope_oauth_error(res: &http::Response<Bytes>) -> bool {
+    if !res.status().is_client_error() {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct OAuthErrorBody {
+        error: String,
+    }
+    serde_json::from_slice::<OAuthErrorBody>(res.body())
+        .ok()
+        .is_some_and(|body| body.error == "invalid_scope")
+}
+
+struct ParInvalidScopeDetector {
+    inner: SharedTransport,
+    saw_invalid_scope: Arc<AtomicBool>,
+}
+
+impl HttpTransport for ParInvalidScopeDetector {
+    async fn send(
+        &self,
+        req: http::Request<Bytes>,
+        opts: &SendOptions,
+    ) -> Result<http::Response<Bytes>, TransportError> {
+        let is_par = is_par_form_request(&req);
+        let res = self.inner.send_dyn(req, opts).await?;
+        if is_par && is_invalid_scope_oauth_error(&res) {
+            self.saw_invalid_scope.store(true, Ordering::Release);
+        }
+        Ok(res)
+    }
+}
 
 /// Retain Nest's issuer-origin policy in addition to Petrel's native transport
 /// policy. A public issuer cannot delegate credentials to another origin.
@@ -155,8 +249,16 @@ impl GatewayOAuth {
     }
 
     pub fn client(&self, storage: SessionStore) -> Result<OAuthClient, OAuthError> {
+        self.client_with_transport(storage, self.transport.clone())
+    }
+
+    fn client_with_transport(
+        &self,
+        storage: SessionStore,
+        transport: SharedTransport,
+    ) -> Result<OAuthClient, OAuthError> {
         OAuthClient::new(
-            self.transport.clone(),
+            transport,
             self.resolver.clone(),
             storage,
             self.config.clone(),
@@ -169,15 +271,40 @@ impl GatewayOAuth {
         scope: &str,
         route: &str,
     ) -> anyhow::Result<String> {
+        self.start_checked(identifier, scope, route)
+            .await
+            .map_err(|err| match err {
+                OAuthStartError::InvalidScope(e) | OAuthStartError::Other(e) => e,
+            })
+    }
+
+    pub async fn start_checked(
+        &self,
+        identifier: &str,
+        scope: &str,
+        route: &str,
+    ) -> Result<String, OAuthStartError> {
         let target = if identifier.starts_with("https://") || identifier.starts_with("http://") {
-            super::validate_pds_url(identifier)?;
-            OAuthTarget::Server(Url::parse(identifier)?)
+            super::validate_pds_url(identifier).map_err(|e| OAuthStartError::Other(e.into()))?;
+            OAuthTarget::Server(
+                Url::parse(identifier).map_err(|e| OAuthStartError::Other(e.into()))?,
+            )
         } else {
-            OAuthTarget::Identifier(AtIdentifier::parse(identifier)?)
+            OAuthTarget::Identifier(
+                AtIdentifier::parse(identifier).map_err(|e| OAuthStartError::Other(e.into()))?,
+            )
         };
-        let storage = RedisSessionSecrets::flow_store(&self.store, route)?;
-        let client = self.client(storage)?;
-        let flow = client
+        let storage = RedisSessionSecrets::flow_store(&self.store, route)
+            .map_err(|e| OAuthStartError::Other(e.into()))?;
+        let saw_invalid_scope = Arc::new(AtomicBool::new(false));
+        let transport: SharedTransport = Arc::new(ParInvalidScopeDetector {
+            inner: self.transport.clone(),
+            saw_invalid_scope: saw_invalid_scope.clone(),
+        });
+        let client = self
+            .client_with_transport(storage.clone(), transport)
+            .map_err(|e| OAuthStartError::Other(e.into()))?;
+        let flow = match client
             .start_authorization_with_options(
                 target,
                 OAuthStartOptions {
@@ -185,7 +312,20 @@ impl GatewayOAuth {
                     state_prefix: Some(route),
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(flow) => flow,
+            Err(err) => {
+                let _ = storage
+                    .secrets()
+                    .delete_namespace(storage.namespace())
+                    .await;
+                if saw_invalid_scope.load(Ordering::Acquire) {
+                    return Err(OAuthStartError::InvalidScope(err.into()));
+                }
+                return Err(OAuthStartError::Other(err.into()));
+            }
+        };
 
         // The UI's login or upgrade state and Petrel's full, single-use state
         // must both match on callback, including after process restart.
@@ -196,7 +336,8 @@ impl GatewayOAuth {
             .arg("EX")
             .arg(600)
             .query_async(&mut self.store.redis_connection())
-            .await?;
+            .await
+            .map_err(|e| OAuthStartError::Other(e.into()))?;
         Ok(flow.authorize_url.to_string())
     }
 
@@ -207,8 +348,24 @@ impl GatewayOAuth {
         code: &str,
         issuer: Option<&str>,
     ) -> anyhow::Result<ClientSessionData> {
-        let storage = RedisSessionSecrets::flow_store(&self.store, route)?;
-        let client = self.client(storage.clone())?;
+        self.complete_initial_login(route, wire_state, code, issuer, None)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn complete_initial_login(
+        &self,
+        route: &str,
+        wire_state: &str,
+        code: &str,
+        issuer: Option<&str>,
+        requested_scopes: Option<Vec<String>>,
+    ) -> Result<ClientSessionData, OAuthCompleteError> {
+        let storage = RedisSessionSecrets::flow_store(&self.store, route)
+            .map_err(|e| OAuthCompleteError::Other(e.into()))?;
+        let client = self
+            .client(storage.clone())
+            .map_err(|e| OAuthCompleteError::Other(e.into()))?;
         let mut callback = self.redirect.clone();
         {
             let mut query = callback.query_pairs_mut();
@@ -219,23 +376,69 @@ impl GatewayOAuth {
                 query.append_pair("iss", issuer);
             }
         }
-        let session = client.complete_authorization(&callback).await?;
+        let session = client
+            .complete_authorization(&callback)
+            .await
+            .map_err(|e| OAuthCompleteError::Other(e.into()))?;
         let record = storage
             .get_session(&session.did)
-            .await?
-            .context("missing new session")?;
+            .await
+            .map_err(|e| OAuthCompleteError::Other(e.into()))?
+            .context("missing new session")
+            .map_err(OAuthCompleteError::Other)?;
         let key = storage
             .get_dpop_key(&record.dpop_key_id)
-            .await?
-            .context("missing new session key")?;
+            .await
+            .map_err(|e| OAuthCompleteError::Other(e.into()))?
+            .context("missing new session key")
+            .map_err(OAuthCompleteError::Other)?;
         // The bearer given to the app is independent of the public authorization state.
         let id = uuid::Uuid::new_v4().to_string();
-        let data = ClientSessionData::from_petrel(&record, &key, &id)?;
+        let mut data = ClientSessionData::from_petrel(&record, &key, &id)
+            .map_err(|e| OAuthCompleteError::Other(e.into()))?;
+
+        // Refuse to persist a broken session when granular sign-in scopes requested
+        // Bluesky app access (`include:app.bsky.authFullApp?...`) and an older PDS
+        // silently dropped unknown scopes, returning `atproto` without app access.
+        if !route.starts_with("upg_") {
+            if let Some(ref req_raw) = requested_scopes {
+                let parsed_req: Vec<super::gateway_scope::Scope> = req_raw
+                    .iter()
+                    .filter_map(|s| super::gateway_scope::Scope::parse(s).ok())
+                    .collect();
+                if super::oauth_authorize::requested_scopes_expect_app_access(&parsed_req) {
+                    let parsed_granted: Vec<super::gateway_scope::Scope> = data
+                        .scopes
+                        .raw_scopes()
+                        .iter()
+                        .filter_map(|s| super::oauth_upgrade::parse_server_scope(s.as_str()))
+                        .collect();
+                    if !super::oauth_authorize::granted_scopes_satisfy_app_access(
+                        &parsed_req,
+                        &parsed_granted,
+                    ) {
+                        let granted_scope = record.session.scope().to_string();
+                        let did = data.account_did.as_str().to_string();
+                        let pds_url = data.host_url.to_string();
+                        let _ = client.revoke_session(&session.did).await;
+                        let _ = discard_flow(&self.store, route, wire_state).await;
+                        return Err(OAuthCompleteError::MissingAppAccess {
+                            did,
+                            pds_url,
+                            granted_scope,
+                        });
+                    }
+                }
+            }
+        }
+
+        data.requested_scopes = requested_scopes;
+
         if !route.starts_with("upg_") {
             if let Err(error) = self.store.upsert_session(data.clone()).await {
                 let _ = client.revoke_session(&session.did).await;
                 let _ = discard_flow(&self.store, route, wire_state).await;
-                return Err(error.into());
+                return Err(OAuthCompleteError::Other(error.into()));
             }
         }
         // A disconnected callback or transient cleanup failure is bounded by both TTLs.
@@ -414,5 +617,50 @@ mod tests {
             let err = transport.send(req, &SendOptions::new()).await.unwrap_err();
             assert!(matches!(err, TransportError::PolicyViolation(_)));
         }
+    }
+
+    #[test]
+    fn par_invalid_scope_detector_matches_only_par_invalid_scope_errors() {
+        let par_req = http::Request::post("https://pds.example/oauth/par")
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(Bytes::from_static(
+                b"response_type=code&scope=atproto+include%3Aapp.bsky.authFullApp",
+            ))
+            .unwrap();
+        assert!(is_par_form_request(&par_req));
+
+        let token_req = http::Request::post("https://pds.example/oauth/token")
+            .header(
+                http::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(Bytes::from_static(
+                b"grant_type=authorization_code&code=abc",
+            ))
+            .unwrap();
+        assert!(!is_par_form_request(&token_req));
+
+        let invalid_scope_resp = http::Response::builder()
+            .status(http::StatusCode::BAD_REQUEST)
+            .body(Bytes::from_static(
+                br#"{"error":"invalid_scope","error_description":"Unknown scope"}"#,
+            ))
+            .unwrap();
+        assert!(is_invalid_scope_oauth_error(&invalid_scope_resp));
+
+        let nonce_resp = http::Response::builder()
+            .status(http::StatusCode::BAD_REQUEST)
+            .body(Bytes::from_static(br#"{"error":"use_dpop_nonce"}"#))
+            .unwrap();
+        assert!(!is_invalid_scope_oauth_error(&nonce_resp));
+
+        let server_err = http::Response::builder()
+            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Bytes::from_static(br#"{"error":"invalid_scope"}"#))
+            .unwrap();
+        assert!(!is_invalid_scope_oauth_error(&server_err));
     }
 }

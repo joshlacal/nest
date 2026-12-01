@@ -379,6 +379,8 @@ pub fn default_oauth_profile() -> String {
 struct SessionProfileEnvelope {
     #[serde(default = "default_oauth_profile")]
     oauth_profile: String,
+    #[serde(default)]
+    requested_scopes: Option<Vec<String>>,
 }
 
 pub(crate) fn extract_oauth_profile_from_session_json(json: &str) -> String {
@@ -392,6 +394,13 @@ pub(crate) fn extract_oauth_profile_from_session_json(json: &str) -> String {
             }
         })
         .unwrap_or_else(|_| default_oauth_profile())
+}
+
+pub(crate) fn extract_requested_scopes_from_session_json(json: &str) -> Option<Vec<String>> {
+    serde_json::from_str::<SessionProfileEnvelope>(json)
+        .ok()
+        .and_then(|env| env.requested_scopes)
+        .filter(|scopes| !scopes.is_empty())
 }
 
 pub(crate) fn serialize_session_with_oauth_profile(
@@ -1900,6 +1909,7 @@ mod tests {
                 expires_at: None,
             },
             resolved_scopes: None,
+            requested_scopes: None,
         }
     }
 
@@ -1914,6 +1924,42 @@ mod tests {
         let val = validated.unwrap();
         assert_eq!(val.account_did, did);
         assert_eq!(val.session_id, session_id);
+    }
+
+    #[test]
+    fn session_requested_scopes_is_backwards_compatible_for_legacy_redis_payloads() {
+        let did: Did = Did::parse("did:plc:ragtjsm2j2vknq6z").unwrap();
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+
+        // Legacy Redis JSON without `requested_scopes` field deserializes cleanly as `None`.
+        let legacy = make_test_session_data(did.as_str(), session_id);
+        let legacy_json =
+            serialize_session_with_oauth_profile(&legacy, DEFAULT_OAUTH_PROFILE).unwrap();
+        assert!(
+            !legacy_json.contains("requested_scopes"),
+            "None requested_scopes must be omitted for v2 rollback compatibility"
+        );
+        assert_eq!(
+            extract_requested_scopes_from_session_json(&legacy_json),
+            None
+        );
+        let roundtripped = deserialize_client_session_data(&legacy_json).unwrap();
+        assert_eq!(roundtripped.requested_scopes, None);
+
+        // New sessions with `requested_scopes` round-trip and extract cleanly.
+        let mut granular = make_test_session_data(did.as_str(), session_id);
+        granular.requested_scopes = Some(crate::config::granular_initial_scopes());
+        let granular_json =
+            serialize_session_with_oauth_profile(&granular, DEFAULT_OAUTH_PROFILE).unwrap();
+        assert_eq!(
+            extract_requested_scopes_from_session_json(&granular_json),
+            Some(crate::config::granular_initial_scopes())
+        );
+        let roundtripped_granular = deserialize_client_session_data(&granular_json).unwrap();
+        assert_eq!(
+            roundtripped_granular.requested_scopes,
+            Some(crate::config::granular_initial_scopes())
+        );
     }
 
     #[test]

@@ -100,6 +100,7 @@ fn create_test_session_data_with_pds(
             ),
         },
         resolved_scopes: None,
+        requested_scopes: None,
     }
 }
 
@@ -1947,6 +1948,655 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
         extract_oauth_request_client_id(revoke_req).as_deref(),
         Some(catmos_client_id_str),
         "logout remote PDS revocation MUST use catmos OAuth client"
+    );
+}
+
+async fn setup_test_server_with_granular_initial_scopes(
+    provider: &MockServer,
+) -> (Arc<AppState>, TestServer, OAuthUpgradeService, RedisGuard) {
+    let (state, _server, upgrade_service, redis_guard) =
+        setup_test_server_with_provider(Some(provider)).await;
+    let mut cfg = (*state.config).clone();
+    cfg.oauth.initial_scopes = catbird::config::granular_initial_scopes();
+    cfg.oauth.max_scopes = catbird::config::default_max_scopes();
+    cfg.oauth.scopes = cfg.oauth.max_scopes.clone();
+
+    let mut cloned_state = (*state).clone();
+    cloned_state.config = Arc::new(cfg);
+    let updated_state = Arc::new(cloned_state);
+    let app = create_router(updated_state.clone()).with_state(updated_state.clone());
+    let server = TestServer::new(app).expect("create granular TestServer");
+    (updated_state, server, upgrade_service, redis_guard)
+}
+
+#[tokio::test]
+async fn test_granular_login_par_invalid_scope_retries_once_with_legacy_scopes() {
+    let mock = MockServer::start().await;
+    let did = FIXED_TEST_DID;
+    let provider_url = ISSUER;
+
+    // DID doc + OAuth discovery metadata
+    Mock::given(method("GET"))
+        .and(path(format!("/{did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "alsoKnownAs": ["at://alice.bsky.social"],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": provider_url
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": provider_url,
+            "authorization_servers": [provider_url],
+            "scopes_supported": ["atproto", "transition:generic", "transition:chat.bsky"]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": provider_url,
+            "authorization_endpoint": format!("{provider_url}/oauth/authorize"),
+            "token_endpoint": format!("{provider_url}/oauth/token"),
+            "pushed_authorization_request_endpoint": format!("{provider_url}/oauth/par"),
+            "require_pushed_authorization_requests": true,
+            "client_id_metadata_document_supported": true,
+            "dpop_signing_alg_values_supported": ["ES256"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
+            "token_endpoint_auth_signing_alg_values_supported": ["ES256"],
+            "authorization_response_iss_parameter_supported": true,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": ["atproto", "transition:generic", "transition:chat.bsky"],
+            "protected_resources": [provider_url]
+        })))
+        .mount(&mock)
+        .await;
+
+    // Reject granular PAR with `invalid_scope`; accept legacy PAR on retry.
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(|req: &WiremockRequest| {
+            let params: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&req.body)
+                    .into_owned()
+                    .collect();
+            let scope = params.get("scope").map(String::as_str).unwrap_or("");
+            if scope.contains("include:") {
+                ResponseTemplate::new(400)
+                    .insert_header("DPoP-Nonce", "mock-par-nonce-1")
+                    .set_body_json(json!({
+                        "error": "invalid_scope",
+                        "error_description": "Permission sets are not supported on this PDS"
+                    }))
+            } else {
+                ResponseTemplate::new(201)
+                    .insert_header("DPoP-Nonce", "mock-par-nonce-2")
+                    .set_body_json(json!({
+                        "request_uri": "urn:ietf:params:oauth:request_uri:legacy-fallback-1",
+                        "expires_in": 300
+                    }))
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    let (_state, server, _upgrade_service, _redis) =
+        setup_test_server_with_granular_initial_scopes(&mock).await;
+
+    let encoded_did = urlencoding::encode(did);
+    let login_resp = server
+        .get(&format!(
+            "/auth/login?identifier={encoded_did}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
+        ))
+        .await;
+    assert_status(
+        &login_resp,
+        StatusCode::FOUND,
+        "Granular login must fall back to legacy PAR on invalid_scope",
+    );
+    let location = login_resp.header("Location").to_str().unwrap().to_string();
+    assert!(
+        location.contains("legacy-fallback-1"),
+        "Expected redirect to legacy fallback request_uri, got: {location}"
+    );
+
+    let requests = mock.received_requests().await.unwrap();
+    let par_reqs: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/par")
+        .collect();
+    assert_eq!(
+        par_reqs.len(),
+        2,
+        "Expected exactly 2 PAR requests (granular attempt + 1 legacy retry), got {}",
+        par_reqs.len()
+    );
+
+    let first_params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&par_reqs[0].body)
+            .into_owned()
+            .collect();
+    let first_scopes: Vec<&str> = first_params["scope"].split_whitespace().collect();
+    assert!(first_scopes
+        .contains(&"include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview"));
+    assert!(first_scopes.contains(&"rpc:app.bsky.video.getUploadLimits?aud=*"));
+    assert!(first_scopes.contains(&"rpc:app.bsky.video.uploadVideo?aud=*"));
+    assert!(first_scopes.contains(&"rpc:com.atproto.moderation.createReport?aud=*"));
+
+    let second_params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&par_reqs[1].body)
+            .into_owned()
+            .collect();
+    let second_scopes: BTreeSet<&str> = second_params["scope"].split_whitespace().collect();
+    let expected_legacy: BTreeSet<&str> = ["atproto", "transition:generic", "transition:chat.bsky"]
+        .into_iter()
+        .collect();
+    assert_eq!(second_scopes, expected_legacy);
+}
+
+#[tokio::test]
+async fn test_granular_login_par_invalid_scope_stops_after_one_retry() {
+    let mock = MockServer::start().await;
+    let did = FIXED_TEST_DID;
+    let provider_url = ISSUER;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/{did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "alsoKnownAs": ["at://alice.bsky.social"],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": provider_url
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": provider_url,
+            "authorization_servers": [provider_url],
+            "scopes_supported": ["atproto"]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": provider_url,
+            "authorization_endpoint": format!("{provider_url}/oauth/authorize"),
+            "token_endpoint": format!("{provider_url}/oauth/token"),
+            "pushed_authorization_request_endpoint": format!("{provider_url}/oauth/par"),
+            "require_pushed_authorization_requests": true,
+            "client_id_metadata_document_supported": true,
+            "dpop_signing_alg_values_supported": ["ES256"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
+            "token_endpoint_auth_signing_alg_values_supported": ["ES256"],
+            "authorization_response_iss_parameter_supported": true,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": ["atproto"],
+            "protected_resources": [provider_url]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("DPoP-Nonce", "mock-par-nonce-fail")
+                .set_body_json(json!({
+                    "error": "invalid_scope",
+                    "error_description": "Scope rejected"
+                })),
+        )
+        .mount(&mock)
+        .await;
+
+    let (_state, server, _upgrade_service, _redis) =
+        setup_test_server_with_granular_initial_scopes(&mock).await;
+
+    let encoded_did = urlencoding::encode(did);
+    let login_resp = server
+        .get(&format!(
+            "/auth/login?identifier={encoded_did}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
+        ))
+        .await;
+    assert_status(
+        &login_resp,
+        StatusCode::BAD_REQUEST,
+        "Repeated invalid_scope must fail cleanly after one fallback attempt",
+    );
+    let par_reqs: Vec<_> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/oauth/par")
+        .collect();
+    assert_eq!(
+        par_reqs.len(),
+        2,
+        "Must attempt granular PAR + at most 1 legacy retry"
+    );
+}
+
+#[tokio::test]
+async fn test_granular_login_callback_refuses_stripped_token_and_falls_back_to_legacy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock = MockServer::start().await;
+    let did = FIXED_TEST_DID;
+    let provider_url = ISSUER;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/{did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "alsoKnownAs": ["at://alice.bsky.social"],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": provider_url
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resource": provider_url,
+            "authorization_servers": [provider_url],
+            "scopes_supported": ["atproto", "transition:generic", "transition:chat.bsky"]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": provider_url,
+            "authorization_endpoint": format!("{provider_url}/oauth/authorize"),
+            "token_endpoint": format!("{provider_url}/oauth/token"),
+            "revocation_endpoint": format!("{provider_url}/oauth/revoke"),
+            "pushed_authorization_request_endpoint": format!("{provider_url}/oauth/par"),
+            "require_pushed_authorization_requests": true,
+            "client_id_metadata_document_supported": true,
+            "dpop_signing_alg_values_supported": ["ES256"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt", "none"],
+            "token_endpoint_auth_signing_alg_values_supported": ["ES256"],
+            "authorization_response_iss_parameter_supported": true,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": ["atproto", "transition:generic", "transition:chat.bsky"],
+            "protected_resources": [provider_url]
+        })))
+        .mount(&mock)
+        .await;
+
+    let par_count = Arc::new(AtomicUsize::new(0));
+    let par_count_clone = par_count.clone();
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .respond_with(move |_req: &WiremockRequest| {
+            let n = par_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(201)
+                .insert_header("DPoP-Nonce", format!("par-nonce-{n}"))
+                .set_body_json(json!({
+                    "request_uri": format!("urn:ietf:params:oauth:request_uri:req-{n}"),
+                    "expires_in": 300
+                }))
+        })
+        .mount(&mock)
+        .await;
+
+    let token_count = Arc::new(AtomicUsize::new(0));
+    let token_count_clone = token_count.clone();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(move |_req: &WiremockRequest| {
+            let n = token_count_clone.fetch_add(1, Ordering::SeqCst);
+            let scope = if n == 0 {
+                // First token: older PDS silently stripped unknown granular scopes -> ONLY `atproto`!
+                "atproto"
+            } else {
+                // Second token (legacy retry): grants full legacy scopes
+                "atproto transition:generic transition:chat.bsky"
+            };
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", format!("token-nonce-{n}"))
+                .set_body_json(json!({
+                    "access_token": format!("mock-access-{n}"),
+                    "refresh_token": format!("mock-refresh-{n}"),
+                    "token_type": "DPoP",
+                    "expires_in": 3600,
+                    "sub": did,
+                    "scope": scope
+                }))
+        })
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200).insert_header("DPoP-Nonce", "revoke-nonce"))
+        .mount(&mock)
+        .await;
+
+    let (state, server, _upgrade_service, _redis) =
+        setup_test_server_with_granular_initial_scopes(&mock).await;
+
+    // 1. Start granular login
+    let encoded_did = urlencoding::encode(did);
+    let login_resp = server
+        .get(&format!(
+            "/auth/login?identifier={encoded_did}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
+        ))
+        .await;
+    assert_status(&login_resp, StatusCode::FOUND, "Initial granular login PAR");
+
+    let reqs1 = mock.received_requests().await.unwrap();
+    let par1 = reqs1.iter().find(|r| r.url.path() == "/oauth/par").unwrap();
+    let state1 = url::form_urlencoded::parse(&par1.body)
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // 2. Callback returns token with ONLY `atproto` -> must NOT persist session,
+    //    must revoke upstream token, and must 302 to legacy-scope PAR!
+    let cb1_resp = server
+        .get(&format!(
+            "/auth/callback?code=code-1&state={}&iss={}",
+            urlencoding::encode(&state1),
+            urlencoding::encode(provider_url)
+        ))
+        .await;
+    assert_status(
+        &cb1_resp,
+        StatusCode::FOUND,
+        "Stripped granular callback must redirect to legacy retry",
+    );
+    let cb1_loc = cb1_resp.header("Location").to_str().unwrap().to_string();
+    assert!(
+        cb1_loc.starts_with(&format!("{provider_url}/oauth/authorize"))
+            && cb1_loc.contains("req-2"),
+        "Callback must redirect to retry authorize URL, got: {cb1_loc}"
+    );
+
+    // Confirm ZERO sessions were persisted in Redis for this DID!
+    let mut redis_conn = state.redis.clone();
+    let session_keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{}session:{did}_*", state.config.redis.key_prefix))
+        .query_async(&mut redis_conn)
+        .await
+        .unwrap();
+    assert!(
+        session_keys.is_empty(),
+        "Broken scope-stripped session must NEVER be persisted in Redis; found: {session_keys:?}"
+    );
+
+    // Confirm upstream revocation was called and second PAR requested legacy scopes.
+    let reqs2 = mock.received_requests().await.unwrap();
+    assert!(
+        reqs2.iter().any(|r| r.url.path() == "/oauth/revoke"),
+        "Broken token must be revoked upstream"
+    );
+    let par_reqs: Vec<_> = reqs2
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/par")
+        .collect();
+    assert_eq!(par_reqs.len(), 2);
+    let par2_params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&par_reqs[1].body)
+            .into_owned()
+            .collect();
+    let par2_scopes: BTreeSet<&str> = par2_params["scope"].split_whitespace().collect();
+    let expected_legacy: BTreeSet<&str> = ["atproto", "transition:generic", "transition:chat.bsky"]
+        .into_iter()
+        .collect();
+    assert_eq!(par2_scopes, expected_legacy);
+    let state2 = par2_params["state"].clone();
+
+    // 3. Completing the second (legacy) callback succeeds and persists the session cleanly!
+    let cb2_resp = server
+        .get(&format!(
+            "/auth/callback?code=code-2&state={}&iss={}",
+            urlencoding::encode(&state2),
+            urlencoding::encode(provider_url)
+        ))
+        .await;
+    assert_status(
+        &cb2_resp,
+        StatusCode::FOUND,
+        "Legacy fallback callback must succeed",
+    );
+    let cb2_loc = cb2_resp.header("Location").to_str().unwrap().to_string();
+    assert!(
+        cb2_loc.starts_with("https://catbird.blue/oauth/callback?code="),
+        "Legacy fallback callback must return exchange redirect, got: {cb2_loc}"
+    );
+
+    let exchange_code = url::Url::parse(&cb2_loc)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let exchange_resp = server
+        .post("/auth/exchange")
+        .add_header("origin", CATBIRD_ORIGIN)
+        .json(&json!({
+            "code": exchange_code,
+            "browser_nonce": BROWSER_NONCE
+        }))
+        .await;
+    assert_status(
+        &exchange_resp,
+        StatusCode::OK,
+        "Legacy fallback /auth/exchange",
+    );
+    let session_id = exchange_resp.json::<Value>()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stored = state
+        .auth_store
+        .as_ref()
+        .unwrap()
+        .get_session(&Did::parse(did).unwrap(), &session_id)
+        .await
+        .unwrap()
+        .expect("fallback session persisted");
+    assert_eq!(
+        stored.requested_scopes,
+        Some(catbird::config::legacy_initial_scopes())
+    );
+}
+
+#[tokio::test]
+async fn test_granular_upgrade_preserves_include_sets_across_expanded_server_grants() {
+    let mock = MockServer::start().await;
+    let did = FIXED_TEST_DID;
+    let provider_url = ISSUER;
+
+    // Build an expanded token scope set simulating a PDS/Swan that expanded both Bluesky
+    // `include:` permission sets into concrete `rpc:` and `repo:` scopes.
+    let expanded_base_scopes = vec![
+        "atproto",
+        "blob:*/*",
+        "rpc:com.atproto.moderation.createReport?aud=*",
+        "rpc:app.bsky.video.getUploadLimits?aud=*",
+        "rpc:app.bsky.video.uploadVideo?aud=*",
+        "rpc:com.atproto.repo.uploadBlob?aud=*",
+        "rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls",
+        "rpc:*?aud=did:web:circles.catbird.blue%23atproto_circles",
+        "rpc:*?aud=did:web:intel.catbird.blue%23catbird_intel",
+        "repo:blue.catbird.chat.declaration",
+        // Expanded `app.bsky.authFullApp`
+        "rpc?aud=did:web:api.bsky.app%23bsky_appview&lxm=app.bsky.actor.getPreferences&lxm=app.bsky.actor.getProfile&lxm=app.bsky.feed.getAuthorFeed&lxm=app.bsky.feed.getPostThread&lxm=app.bsky.feed.getTimeline&lxm=app.bsky.notification.listNotifications",
+        "repo?action=create&action=delete&action=update&collection=app.bsky.actor.profile&collection=app.bsky.feed.like&collection=app.bsky.feed.post&collection=app.bsky.feed.repost&collection=app.bsky.graph.block&collection=app.bsky.graph.follow&collection=app.bsky.graph.list&collection=app.bsky.notification.declaration",
+        // Expanded `chat.bsky.authFullChatClient`
+        "rpc?aud=did:web:api.bsky.chat%23bsky_chat&lxm=chat.bsky.convo.getLog&lxm=chat.bsky.convo.getMessages&lxm=chat.bsky.convo.listConvos&lxm=chat.bsky.convo.sendMessage",
+        "repo:chat.bsky.actor.declaration",
+    ];
+    let mut upgraded_token_scopes = expanded_base_scopes.clone();
+    upgraded_token_scopes.push(catbird::models::oauth_upgrade::CIRCLE_SPACE_SCOPE);
+    upgraded_token_scopes.push(catbird::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE);
+    let upgraded_token_scope_str = upgraded_token_scopes.join(" ");
+
+    setup_mock_oauth_provider(&mock, did, &upgraded_token_scope_str).await;
+    let (state, server, _upgrade_service, _redis) =
+        setup_test_server_with_granular_initial_scopes(&mock).await;
+
+    // Seed an active session whose token has expanded concrete scopes, while
+    // `requested_scopes` remembers the original granular sign-in request (with `include:*`).
+    let old_session_id = Uuid::new_v4().to_string();
+    let mut seeded = create_test_session_data_with_pds(
+        &old_session_id,
+        did,
+        expanded_base_scopes.clone(),
+        provider_url,
+    );
+    seeded.requested_scopes = Some(catbird::config::granular_initial_scopes());
+    state
+        .auth_store
+        .as_ref()
+        .unwrap()
+        .upsert_session(seeded)
+        .await
+        .expect("seed granular expanded session");
+
+    // 1. Start upgrade adding Circle Space + Web Tile repo scopes
+    let start_resp = server
+        .post("/auth/upgrade")
+        .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+        .add_header("origin", CATBIRD_ORIGIN)
+        .json(&json!({
+            "additional_scopes": [
+                catbird::models::oauth_upgrade::CIRCLE_SPACE_SCOPE,
+                catbird::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
+            ],
+            "browser_nonce": BROWSER_NONCE
+        }))
+        .await;
+    assert_status(&start_resp, StatusCode::OK, "Granular /auth/upgrade start");
+
+    let reqs = mock.received_requests().await.unwrap();
+    let par_req = reqs
+        .iter()
+        .rfind(|r| r.url.path() == "/oauth/par")
+        .expect("upgrade PAR recorded");
+    let par_params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&par_req.body)
+            .into_owned()
+            .collect();
+    let par_scopes: Vec<&str> = par_params["scope"].split_whitespace().collect();
+    assert!(
+        par_scopes
+            .contains(&"include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview"),
+        "Upgrade PAR MUST preserve include:app.bsky.authFullApp; got: {:?}",
+        par_scopes
+    );
+    assert!(
+        par_scopes.contains(
+            &"include:chat.bsky.authFullChatClient?aud=did:web:api.bsky.chat%23bsky_chat"
+        ),
+        "Upgrade PAR MUST preserve include:chat.bsky.authFullChatClient; got: {:?}",
+        par_scopes
+    );
+    assert!(par_scopes.contains(&catbird::models::oauth_upgrade::CIRCLE_SPACE_SCOPE));
+    assert!(par_scopes.contains(&catbird::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE));
+    let upg_state = par_params["state"].clone();
+
+    // 2. Callback returns expanded concrete scopes + Circle + Web Tile -> must pass coverage!
+    let cb_resp = server
+        .get(&format!(
+            "/auth/callback?code=upg-code-1&state={}&iss={}",
+            urlencoding::encode(&upg_state),
+            urlencoding::encode(provider_url)
+        ))
+        .await;
+    assert_status(
+        &cb_resp,
+        StatusCode::FOUND,
+        "Upgrade callback with expanded include grants must succeed",
+    );
+    let cb_loc = cb_resp.header("Location").to_str().unwrap().to_string();
+    assert!(
+        cb_loc.starts_with(&format!("{FIXED_UPGRADE_CALLBACK_URL}?code=")),
+        "Expected upgrade permission callback with code, got: {cb_loc}"
+    );
+    let ex_code = url::Url::parse(&cb_loc)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+
+    // 3. Exchange + Commit
+    let ex_resp = server
+        .post("/auth/upgrade/exchange")
+        .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+        .add_header("origin", CATBIRD_ORIGIN)
+        .json(&json!({
+            "code": ex_code,
+            "browser_nonce": BROWSER_NONCE
+        }))
+        .await;
+    assert_status(&ex_resp, StatusCode::OK, "Granular /auth/upgrade/exchange");
+    let candidate_id = ex_resp.json::<Value>()["candidate_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let commit_resp = server
+        .post("/auth/upgrade/commit")
+        .add_header(AUTHORIZATION, format!("Bearer {candidate_id}"))
+        .await;
+    assert_status(
+        &commit_resp,
+        StatusCode::OK,
+        "Granular /auth/upgrade/commit",
+    );
+
+    // 4. Verify committed session remembered `requested_scopes` (preserving `include:*` + upgrades)
+    let committed = state
+        .auth_store
+        .as_ref()
+        .unwrap()
+        .get_session(&Did::parse(did).unwrap(), &candidate_id)
+        .await
+        .unwrap()
+        .expect("committed session present");
+    let remembered = committed
+        .requested_scopes
+        .expect("committed session remembers requested_scopes");
+    assert!(remembered.contains(
+        &"include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview".to_string()
+    ));
+    assert!(remembered.contains(
+        &"include:chat.bsky.authFullChatClient?aud=did:web:api.bsky.chat%23bsky_chat".to_string()
+    ));
+    assert!(remembered.contains(&catbird::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string()));
+    assert!(
+        remembered.contains(&catbird::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string())
     );
 }
 

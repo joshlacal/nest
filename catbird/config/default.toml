@@ -34,15 +34,16 @@ redirect_uri = "http://localhost:3000/auth/callback"
 # ]
 # active_key_id = "catbird-key-2"  # Which key to use for signing
 
-# Explicit initial scopes requested at login (full-client compatibility):
-# Deliberately does NOT request a chat-specific scope or JIT account/identity scopes.
-# Defaults to ["atproto", "transition:generic", "transition:chat.bsky"]
+# Explicit initial scopes requested at login.
+# Defaults to legacy ["atproto", "transition:generic", "transition:chat.bsky"] until
+# https://catbird.blue/oauth-client-metadata.json publishes the granular sign-in scopes.
+# Flip via CATBIRD__OAUTH__INITIAL_SCOPES=granular (or an explicit list) without rebuilding.
 # initial_scopes = ["atproto", "transition:generic", "transition:chat.bsky"]
 
-# Declared maximum scopes in client metadata (union of initial + optional progressive scopes).
+# Declared maximum scopes in client metadata (union of legacy initial + optional progressive + granular initial scopes).
 # Progressive requests request explicit subsets during authorization/upgrade.
 # Note: App-password management and account deletion scopes are excluded by design.
-# Defaults to union(initial_scopes, default_optional_scopes()):
+# Defaults to union(default_initial_scopes(), default_optional_scopes(), granular_initial_scopes()):
 # max_scopes = [
 #   "atproto",
 #   "transition:generic",
@@ -58,6 +59,17 @@ redirect_uri = "http://localhost:3000/auth/callback"
 #   "repo:blue.catbird.chat.deviceRevocation?action=create",
 #   "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
 #   "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
+#   "repo:ing.dasl.masl?action=create",
+#   "include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview",
+#   "include:chat.bsky.authFullChatClient?aud=did:web:api.bsky.chat%23bsky_chat",
+#   "rpc:com.atproto.moderation.createReport?aud=*",
+#   "rpc:app.bsky.video.getUploadLimits?aud=*",
+#   "rpc:app.bsky.video.uploadVideo?aud=*",
+#   "rpc:com.atproto.repo.uploadBlob?aud=*",
+#   "rpc:*?aud=did:web:chat.catbird.blue%23atproto_mls",
+#   "rpc:*?aud=did:web:circles.catbird.blue%23atproto_circles",
+#   "rpc:*?aud=did:web:intel.catbird.blue%23catbird_intel",
+#   "repo:blue.catbird.chat.declaration",
 # ]
 
 # Legacy compatibility alias (backward-compatible initial input when initial_scopes is absent; does not inherit optional max scopes)

@@ -109,6 +109,78 @@ pub struct OAuthFlowRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_nonce: Option<String>,
     pub created_at: i64,
+    /// Exact raw scopes requested in the PAR that initiated this login flow.
+    /// Persisted on the resulting session so later permission upgrades preserve
+    /// permission sets (`include:*`) verbatim even if the server expands them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_scopes: Option<Vec<String>>,
+    /// Original validated login identifier (Handle, DID, or PDS URL), used if an
+    /// older PDS silently drops granular app permissions and callback retries once
+    /// with legacy scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    /// True once a legacy-scope fallback attempt has been initiated, bounding
+    /// fallback retries to at most once per sign-in.
+    #[serde(default)]
+    pub legacy_fallback_attempted: bool,
+}
+
+async fn persist_oauth_flow_record(
+    conn: &mut redis::aio::ConnectionManager,
+    key_prefix: &str,
+    enc_key: &[u8; 32],
+    session_nonce: &str,
+    flow_record: &OAuthFlowRecord,
+) -> AppResult<()> {
+    let state_fp = crate::services::redis_auth_store::fingerprint_id(enc_key, session_nonce);
+    let flow_json = serde_json::to_string(flow_record).map_err(|e| {
+        tracing::error!(error = %e, "Failed to serialize OAuthFlowRecord");
+        AppError::Internal("Serialization error during login".into())
+    })?;
+
+    let flow_key = format!("{key_prefix}oauth_flow:{state_fp}");
+    let flow_aad = crate::services::redis_crypto::build_aad("oauth_flow", &flow_key, None, None);
+    let sealed_flow =
+        crate::services::redis_crypto::seal_strict_with_aad(enc_key, &flow_json, &flow_aad)
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to seal OAuthFlowRecord");
+                AppError::Internal("Encryption error during login".into())
+            })?;
+    redis::cmd("SET")
+        .arg(&flow_key)
+        .arg(&sealed_flow)
+        .arg("EX")
+        .arg(600)
+        .query_async::<_, ()>(conn)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to persist OAuthFlowRecord to Redis");
+            AppError::Internal("Database error during login".into())
+        })?;
+    Ok(())
+}
+
+fn legacy_fallback_scopes_for_login(
+    state: &AppState,
+    is_catmos: bool,
+    requested: &[crate::services::gateway_scope::Scope],
+) -> Option<Vec<String>> {
+    if !crate::services::oauth_authorize::is_granular_sign_in_scopes(requested) {
+        return None;
+    }
+    if is_catmos {
+        let legacy = vec!["atproto".to_string(), "transition:generic".to_string()];
+        let allowed = legacy
+            .iter()
+            .all(|s| state.catmos_oauth_upgrade_scopes.iter().any(|m| m == s));
+        allowed.then_some(legacy)
+    } else {
+        let legacy = crate::config::legacy_initial_scopes();
+        let allowed = legacy
+            .iter()
+            .all(|s| state.config.oauth.is_scope_allowed(s).unwrap_or(false));
+        allowed.then_some(legacy)
+    }
 }
 
 /// Handle login initiation (Redirect flow)
@@ -217,66 +289,32 @@ pub async fn login(
             .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?
     };
 
-    // Generate a correlation ID for this login before Petrel creates its single-use state.
-    let session_nonce = uuid::Uuid::new_v4().to_string();
-
-    // Persist versioned AES-GCM-encrypted flow record under v2 prefix keyed by HMAC/state fingerprint
-    let state_fp = crate::services::redis_auth_store::fingerprint_id(enc_key, &session_nonce);
-    let flow_record = OAuthFlowRecord {
-        version: 3,
-        mode,
-        client_selector: client_selector.to_string(),
-        redirect_to,
-        browser_nonce,
-        created_at: chrono::Utc::now().timestamp(),
-    };
-
-    let flow_json = serde_json::to_string(&flow_record).map_err(|e| {
-        tracing::error!(error = %e, "Failed to serialize OAuthFlowRecord");
-        AppError::Internal("Serialization error during login".into())
-    })?;
-
-    let flow_key = format!("{}oauth_flow:{}", &state.config.redis.key_prefix, state_fp);
-    let flow_aad = crate::services::redis_crypto::build_aad("oauth_flow", &flow_key, None, None);
-    let sealed_flow =
-        crate::services::redis_crypto::seal_strict_with_aad(enc_key, &flow_json, &flow_aad)
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to seal OAuthFlowRecord");
-                AppError::Internal("Encryption error during login".into())
-            })?;
-    let mut conn = state.redis.clone();
-    redis::cmd("SET")
-        .arg(&flow_key)
-        .arg(&sealed_flow)
-        .arg("EX")
-        .arg(600)
-        .query_async::<_, ()>(&mut conn)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to persist OAuthFlowRecord to Redis");
-            AppError::Internal("Database error during login".into())
-        })?;
-
-    // Explicit normalized initial scopes requested at login (never empty/max)
-    let requested_scopes = if is_catmos {
+    // Explicit normalized initial scopes requested at login (never empty/max).
+    // Raw configured spellings are passed to PAR byte-exact so parameterized
+    // `include:` and `rpc:...?aud=*` scopes match registered client metadata.
+    let (raw_requested_scopes, parsed_requested_scopes) = if is_catmos {
         if state.catmos_oauth_scopes.is_empty() {
             return Err(AppError::Internal(
                 "Configured catmos OAuth scopes must not be empty".into(),
             ));
         }
-        state.catmos_oauth_scopes.clone()
+        let parsed = state.catmos_oauth_scopes.clone();
+        let raw = parsed.iter().map(ToString::to_string).collect::<Vec<_>>();
+        (raw, parsed)
     } else {
-        let initial_scopes = crate::config::OAuthConfig::parse_and_validate_scopes(
-            &state.config.oauth.initial_scopes,
-        )
-        .map_err(|e| AppError::Internal(format!("Invalid initial OAuth scopes: {}", e)))?;
-        if initial_scopes.is_empty() {
+        let raw = state.config.oauth.initial_scopes.clone();
+        let parsed = crate::config::OAuthConfig::parse_and_validate_scopes(&raw)
+            .map_err(|e| AppError::Internal(format!("Invalid initial OAuth scopes: {}", e)))?;
+        if parsed.is_empty() {
             return Err(AppError::Internal(
                 "Configured initial OAuth scopes must not be empty".into(),
             ));
         }
-        initial_scopes
+        (raw, parsed)
     };
+
+    // Generate a correlation ID for this login before Petrel creates its single-use state.
+    let mut session_nonce = uuid::Uuid::new_v4().to_string();
 
     // `start_auth` would ignore a per-request scope set: it forwards only
     // `prompt` and `state` into the PAR, which then takes its scope from the
@@ -284,18 +322,85 @@ pub async fn login(
     // `max_scopes`, including the account-management permissions that are meant
     // to be asked for only on a later just-in-time upgrade. See
     // `services::oauth_authorize`.
-    let auth_url = crate::services::oauth_authorize::start_auth_with_scopes(
-        oauth_client,
-        identifier,
-        &requested_scopes,
+    //
+    // If granular sign-in scopes are rejected by an older authorization server
+    // with `invalid_scope`, retry PAR once with legacy scopes.
+    let (auth_url, final_requested_scopes, used_legacy_fallback) =
+        match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
+            oauth_client,
+            identifier,
+            &parsed_requested_scopes,
+            &raw_requested_scopes,
+            &session_nonce,
+            None,
+        )
+        .await
+        {
+            Ok(url) => (url, raw_requested_scopes, false),
+            Err(crate::services::petrel_oauth::OAuthStartError::InvalidScope(err)) => {
+                if let Some(fallback_raw) =
+                    legacy_fallback_scopes_for_login(&state, is_catmos, &parsed_requested_scopes)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        client_selector = %client_selector,
+                        "Authorization server rejected granular sign-in scopes with invalid_scope; retrying once with legacy scopes"
+                    );
+                    let fallback_parsed =
+                        crate::config::OAuthConfig::parse_and_validate_scopes(&fallback_raw)
+                            .map_err(|e| {
+                                AppError::Internal(format!("Invalid legacy fallback scopes: {e}"))
+                            })?;
+                    session_nonce = uuid::Uuid::new_v4().to_string();
+                    let url = crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
+                        oauth_client,
+                        identifier,
+                        &fallback_parsed,
+                        &fallback_raw,
+                        &session_nonce,
+                        None,
+                    )
+                    .await
+                    .map_err(|retry_err| {
+                        tracing::error!(
+                            error = %retry_err,
+                            "Legacy fallback authorization initiation failed after invalid_scope"
+                        );
+                        AppError::OAuth("Authorization initiation failed".into())
+                    })?;
+                    (url, fallback_raw, true)
+                } else {
+                    tracing::error!(error = %err, "Authorization initiation failed with invalid_scope");
+                    return Err(AppError::OAuth("Authorization initiation failed".into()));
+                }
+            }
+            Err(crate::services::petrel_oauth::OAuthStartError::Other(err)) => {
+                tracing::error!(error = %err, "Authorization initiation failed");
+                return Err(AppError::OAuth("Authorization initiation failed".into()));
+            }
+        };
+
+    // Persist versioned AES-GCM-encrypted flow record under v2 prefix keyed by HMAC/state fingerprint
+    let flow_record = OAuthFlowRecord {
+        version: 3,
+        mode,
+        client_selector: client_selector.to_string(),
+        redirect_to,
+        browser_nonce,
+        created_at: chrono::Utc::now().timestamp(),
+        requested_scopes: Some(final_requested_scopes),
+        identifier: Some(identifier.clone()),
+        legacy_fallback_attempted: used_legacy_fallback,
+    };
+    let mut conn = state.redis.clone();
+    persist_oauth_flow_record(
+        &mut conn,
+        &state.config.redis.key_prefix,
+        enc_key,
         &session_nonce,
-        None,
+        &flow_record,
     )
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "Authorization initiation failed");
-        AppError::OAuth("Authorization initiation failed".into())
-    })?;
+    .await?;
 
     // Redirect to the PDS authorization URL
     let mut resp = Response::builder()
@@ -592,11 +697,116 @@ pub async fn oauth_callback(
     };
 
     let session_data = match oauth_client
-        .complete(&callback.state, &wire_state, &code, callback.iss.as_deref())
+        .complete_initial_login(
+            &callback.state,
+            &wire_state,
+            &code,
+            callback.iss.as_deref(),
+            flow_record.requested_scopes.clone(),
+        )
         .await
     {
         Ok(session) => session,
-        Err(e) => {
+        Err(crate::services::petrel_oauth::OAuthCompleteError::MissingAppAccess {
+            did,
+            pds_url: _,
+            granted_scope,
+        }) => {
+            tracing::warn!(
+                did = %did,
+                granted_scope = %granted_scope,
+                legacy_fallback_attempted = flow_record.legacy_fallback_attempted,
+                "OAuth callback token lacked Bluesky app access after granular sign-in; refused to persist broken session"
+            );
+            let _ = redis::cmd("DEL")
+                .arg(&flow_key)
+                .arg(&claim_key)
+                .query_async::<_, ()>(&mut conn)
+                .await;
+
+            if !flow_record.legacy_fallback_attempted {
+                let parsed_req: Vec<crate::services::gateway_scope::Scope> = flow_record
+                    .requested_scopes
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|s| crate::services::gateway_scope::Scope::parse(s).ok())
+                    .collect();
+                if let Some(fallback_raw) =
+                    legacy_fallback_scopes_for_login(&state, is_catmos, &parsed_req)
+                {
+                    if let Ok(fallback_parsed) =
+                        crate::config::OAuthConfig::parse_and_validate_scopes(&fallback_raw)
+                    {
+                        let retry_identifier =
+                            flow_record.identifier.as_deref().unwrap_or(did.as_str());
+                        let retry_session_nonce = uuid::Uuid::new_v4().to_string();
+                        match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
+                            oauth_client,
+                            retry_identifier,
+                            &fallback_parsed,
+                            &fallback_raw,
+                            &retry_session_nonce,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(retry_auth_url) => {
+                                let retry_flow = OAuthFlowRecord {
+                                    version: 3,
+                                    mode: flow_record.mode.clone(),
+                                    client_selector: flow_record.client_selector.clone(),
+                                    redirect_to: flow_record.redirect_to.clone(),
+                                    browser_nonce: flow_record.browser_nonce.clone(),
+                                    created_at: chrono::Utc::now().timestamp(),
+                                    requested_scopes: Some(fallback_raw),
+                                    identifier: flow_record
+                                        .identifier
+                                        .clone()
+                                        .or_else(|| Some(did.clone())),
+                                    legacy_fallback_attempted: true,
+                                };
+                                persist_oauth_flow_record(
+                                    &mut conn,
+                                    &state.config.redis.key_prefix,
+                                    enc_key,
+                                    &retry_session_nonce,
+                                    &retry_flow,
+                                )
+                                .await?;
+                                let response = Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header("Location", retry_auth_url.as_str())
+                                    .body(Body::empty())
+                                    .map_err(|e| {
+                                        tracing::error!(
+                                            error = %e,
+                                            "Failed to build legacy-fallback redirect response"
+                                        );
+                                        AppError::Internal(
+                                            "Failed to build redirect response".into(),
+                                        )
+                                    })?;
+                                return Ok((jar, response));
+                            }
+                            Err(retry_err) => {
+                                tracing::error!(
+                                    did = %did,
+                                    error = %retry_err,
+                                    "Legacy-scope fallback PAR failed after missing app access on callback"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            metrics::record_oauth_login(false);
+            return Err(AppError::OAuth(
+                "Authorization server did not grant required app permissions".into(),
+            ));
+        }
+        Err(crate::services::petrel_oauth::OAuthCompleteError::Other(e)) => {
             tracing::error!(error = %e, "OAuth callback exchange failed");
             // Release claim on transient token failure, but retain flow record state for retry
             let _ = redis::cmd("DEL")
@@ -2842,6 +3052,38 @@ mod tests {
         // Must not contain max / progressive scopes like identity:handle or account:email
         assert!(!normalized.iter().any(|s| s.starts_with("identity:")));
         assert!(!normalized.iter().any(|s| s.starts_with("account:")));
+
+        // Granular scope list also parses cleanly and omits progressive-only scopes
+        let granular = crate::config::granular_initial_scopes();
+        let granular_parsed = OAuthConfig::parse_and_validate_scopes(&granular)
+            .expect("granular initial scopes should parse");
+        assert!(crate::services::oauth_authorize::is_granular_sign_in_scopes(&granular_parsed));
+        assert!(
+            crate::services::oauth_authorize::requested_scopes_expect_app_access(&granular_parsed)
+        );
+        assert!(!granular.iter().any(|s| s.starts_with("identity:")));
+        assert!(!granular.iter().any(|s| s.starts_with("account:")));
+        assert!(!granular
+            .iter()
+            .any(|s| s == crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE));
+    }
+
+    #[test]
+    fn oauth_flow_record_deserializes_legacy_v3_json_without_requested_scopes() {
+        let legacy_json = r#"{
+            "version": 3,
+            "mode": "exchange",
+            "client_selector": "default",
+            "redirect_to": "https://catbird.blue/oauth/callback",
+            "browser_nonce": "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8S9T0U1V",
+            "created_at": 1764620000
+        }"#;
+        let rec: OAuthFlowRecord =
+            serde_json::from_str(legacy_json).expect("legacy OAuthFlowRecord must deserialize");
+        assert_eq!(rec.version, 3);
+        assert!(rec.requested_scopes.is_none());
+        assert!(rec.identifier.is_none());
+        assert!(!rec.legacy_fallback_attempted);
     }
 
     #[test]
@@ -3059,6 +3301,9 @@ mod tests {
             redirect_to: Some("https://catmos.catbird.blue/callback".to_string()),
             browser_nonce: Some("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_string()),
             created_at: 1700000000,
+            requested_scopes: None,
+            identifier: None,
+            legacy_fallback_attempted: false,
         };
 
         let json = serde_json::to_string(&record).unwrap();
@@ -3128,6 +3373,9 @@ mod tests {
             redirect_to: None,
             browser_nonce: None,
             created_at: 1700000000,
+            requested_scopes: None,
+            identifier: None,
+            legacy_fallback_attempted: false,
         };
         assert_eq!(direct_flow.mode, OAuthMode::Direct);
         assert!(direct_flow.redirect_to.is_none());
@@ -3179,6 +3427,9 @@ mod tests {
             redirect_to: None,
             browser_nonce: Some(nonce.to_string()),
             created_at: 1700000000,
+            requested_scopes: None,
+            identifier: None,
+            legacy_fallback_attempted: false,
         };
 
         // Matching cookie -> OK

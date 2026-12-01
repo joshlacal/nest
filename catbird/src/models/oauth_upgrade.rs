@@ -44,6 +44,9 @@ pub const LABYRINTH_MAILBOX_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.ma
 /// conversation collections across any Space authority (`authority=*`).
 pub const LABYRINTH_CONVERSATION_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek";
 
+/// Create-only repository scope for Web Tile (`ing.dasl.masl`) publishing.
+pub const WEB_TILE_MASL_REPO_SCOPE: &str = "repo:ing.dasl.masl?action=create";
+
 /// Minimum length of browser nonce
 pub const MIN_BROWSER_NONCE_LEN: usize = 16;
 
@@ -69,6 +72,7 @@ pub const ALLOWLISTED_UPGRADE_SCOPES: &[&str] = &[
     MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
     LABYRINTH_MAILBOX_SPACE_SCOPE,
     LABYRINTH_CONVERSATION_SPACE_SCOPE,
+    WEB_TILE_MASL_REPO_SCOPE,
 ];
 
 /// Request payload for initiating progressive OAuth upgrade (`POST /auth/upgrade`).
