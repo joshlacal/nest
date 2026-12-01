@@ -374,8 +374,9 @@ async fn list_circles_handler(
 async fn activate_circle_handler(
     Extension(user): Extension<AuthenticatedUser>,
     State(state): State<AppState>,
-    Json(input): Json<ActivateCircle>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<ActivateCircleOutput>, AppError> {
+    let input: ActivateCircle = crate::handlers::moderation::decode_space_body(body)?;
     tracing::debug!("Handling activateCircle request");
 
     let summary = access::activate_circle(&state, &user.did, input.space.as_str()).await?;

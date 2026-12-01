@@ -34,7 +34,9 @@ mod space_ref_params {
         const SPACE_REF_PARAMS: &'static [&'static str] = &["space"];
     }
     impl SpaceRefParams for get_post_thread::Parameters {
-        const SPACE_REF_PARAMS: &'static [&'static str] = &["space"];
+        // Both `space` and `uri` may arrive in the spaces-alpha form; standard
+        // `at://{author}/{collection}/{rkey}` URIs pass through unchanged.
+        const SPACE_REF_PARAMS: &'static [&'static str] = &["space", "uri"];
     }
     impl SpaceRefParams for get_keys::Parameters {
         const SPACE_REF_PARAMS: &'static [&'static str] = &["space"];
@@ -121,7 +123,29 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(q.space.as_str(), CANONICAL);
+            assert_eq!(q.uri.as_str(), uri);
         }
+
+        let legacy_uri =
+            "at://did:plc:owner/space/blue.catbird.circle/c1/did:plc:bob/app.bsky.feed.post/3k2";
+        let XrpcQuery(q) = XrpcQuery::<GetPostThread>::from_query_str(&format!(
+            "uri={}&space={}",
+            enc(legacy_uri),
+            enc(LEGACY)
+        ))
+        .unwrap();
+        assert_eq!(q.space.as_str(), CANONICAL);
+        assert_eq!(q.uri.as_str(), uri);
+
+        let std_uri = "at://did:plc:bob/app.bsky.feed.post/3k2";
+        let XrpcQuery(q) = XrpcQuery::<GetPostThread>::from_query_str(&format!(
+            "uri={}&space={}",
+            enc(std_uri),
+            enc(CANONICAL)
+        ))
+        .unwrap();
+        assert_eq!(q.space.as_str(), CANONICAL);
+        assert_eq!(q.uri.as_str(), std_uri);
     }
 
     #[test]
