@@ -186,19 +186,30 @@ async fn commit_after_barrier(
         .await
 }
 
+fn env_var_mutex() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static LOCK: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+
 struct EnvVarGuard {
     key: &'static str,
     previous: Option<String>,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
+    async fn set(key: &'static str, value: &str) -> Self {
+        let lock = env_var_mutex().clone().lock_owned().await;
         let previous = std::env::var(key).ok();
-        // SAFETY: Test execution environment variable modification for test seam.
+        // SAFETY: Serialized across async tests via ENV_VAR_LOCK.
         unsafe {
             std::env::set_var(key, value);
         }
-        Self { key, previous }
+        Self {
+            key,
+            previous,
+            _lock: lock,
+        }
     }
 }
 
@@ -782,7 +793,7 @@ async fn test_upgrade_callback_denial_leaves_old_session_valid() {
 
 #[tokio::test]
 async fn test_upgrade_start_and_callback_flow_success() {
-    let _env_guard = EnvVarGuard::set("CATBIRD_TEST_OAUTH_IDENTIFIER", FIXED_TEST_DID);
+    let _env_guard = EnvVarGuard::set("CATBIRD_TEST_OAUTH_IDENTIFIER", FIXED_TEST_DID).await;
     let mock = MockServer::start().await;
     let did = FIXED_TEST_DID;
     setup_mock_oauth_provider(
@@ -1831,7 +1842,7 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
     );
 
     // 3. Upgrade start MUST use catmos OAuth client for PAR
-    let _id_guard = EnvVarGuard::set("CATBIRD_TEST_OAUTH_IDENTIFIER", did);
+    let _id_guard = EnvVarGuard::set("CATBIRD_TEST_OAUTH_IDENTIFIER", did).await;
     let upgrade_resp = server
         .post("/auth/upgrade")
         .add_header(AUTHORIZATION, &bearer)

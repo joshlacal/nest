@@ -2589,4 +2589,68 @@ mod wake_dispatch_tests {
             again.apns_envelope["catbird"]["sealed"]
         );
     }
+
+    #[test]
+    fn invite_link_wake_kinds_parse_and_seal_while_unknown_remains_rejected() {
+        for (raw_kind, expected_variant) in [
+            (
+                "group_join_fulfillment_needed",
+                WakePayloadWakeKind::GroupJoinFulfillmentNeeded,
+            ),
+            (
+                "group_join_request_pending",
+                WakePayloadWakeKind::GroupJoinRequestPending,
+            ),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "pushKey": PUSH_KEY,
+                "appId": "blue.catbird",
+                "payload": {
+                    "wakeKind": raw_kind,
+                    "conversationId": CONVO,
+                    "generation": 0,
+                    "seq": 2,
+                    "epoch": 1
+                }
+            }))
+            .unwrap();
+            let parsed = PushGatewayService::parse_and_validate_deliver_body(&body)
+                .unwrap_or_else(|e| panic!("wakeKind '{raw_kind}' must be accepted: {e:?}"));
+            assert_eq!(parsed.payload.wake_kind, expected_variant);
+            assert_eq!(parsed.payload.wake_kind.as_str(), raw_kind);
+
+            let mut dispatch_input = input(GatewayPlatform::Apns, None, "2026-12-02");
+            dispatch_input.wake_kind = parsed.payload.wake_kind.as_str();
+            let push = build_wake_dispatch(WakeEnvelopeMode::SealedV2, dispatch_input).unwrap();
+            let visible = format!(
+                "{}{}{}",
+                push.apns_envelope, push.fcm_envelope, push.collapse_id
+            );
+            assert!(
+                !visible.contains(raw_kind),
+                "sealed wake must not leak wakeKind '{raw_kind}' to push provider"
+            );
+            let keys = wake_envelope::WakeKeys::derive(PUSH_KEY);
+            let opened =
+                wake_envelope::open(&keys, "blue.catbird", &push.apns_envelope["catbird"]).unwrap();
+            assert_eq!(opened.header.wake_kind, raw_kind);
+        }
+
+        let bad_body = serde_json::to_vec(&json!({
+            "pushKey": PUSH_KEY,
+            "appId": "blue.catbird",
+            "payload": {
+                "wakeKind": "group_join_unknown",
+                "conversationId": CONVO,
+                "generation": 0,
+                "seq": 2,
+                "epoch": 1
+            }
+        }))
+        .unwrap();
+        let (status, err_json) = PushGatewayService::parse_and_validate_deliver_body(&bad_body)
+            .expect_err("unknown wakeKind must still be rejected");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_json["error"], "InvalidRequest");
+    }
 }

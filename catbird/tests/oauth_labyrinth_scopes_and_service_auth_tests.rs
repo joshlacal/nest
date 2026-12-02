@@ -57,9 +57,11 @@ const REQUIRED_CLEAN_SLATE_SCOPES: &[&str] = &[
     "repo:blue.catbird.labyrinth.mailboxKeys",
     "repo:blue.catbird.chat.device?action=create",
     "repo:blue.catbird.chat.deviceRevocation?action=create",
-    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
+    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
     "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
 ];
+
+const RETIRED_PRE_INVITE_MAILBOX_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
 
 const RETIRED_LABYRINTH_SPACE_SCOPES: &[&str] = &[
     "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
@@ -166,6 +168,7 @@ async fn well_known_oauth_client_metadata_and_allowlist_contain_all_labyrinth_an
     }
 
     for retired in RETIRED_LABYRINTH_SPACE_SCOPES.iter().chain([
+        &RETIRED_PRE_INVITE_MAILBOX_SCOPE,
         &"repo:blue.catbird.chat.device",
         &"repo:blue.catbird.chat.deviceRevocation",
     ]) {
@@ -305,6 +308,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
         );
     }
     for retired in RETIRED_LABYRINTH_SPACE_SCOPES.iter().chain([
+        &RETIRED_PRE_INVITE_MAILBOX_SCOPE,
         &"repo:blue.catbird.chat.device",
         &"repo:blue.catbird.chat.deviceRevocation",
     ]) {
@@ -504,7 +508,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
     // The retired mailbox grant states `manage` and no `action`. Read the way the reference
     // server writes scopes it carries the default actions, so the refusal now comes from
     // the "granted beyond the requested target" check (it names no collections, the
-    // request names nine) rather than from "requested scope not granted". Either way the
+    // request names ten) rather than from "requested scope not granted". Either way the
     // retired grant must not complete the upgrade.
     assert!(
         matches!(&err, UpgradeError::ScopeDowngrade(msg)

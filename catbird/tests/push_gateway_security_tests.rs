@@ -1631,3 +1631,115 @@ async fn an_account_with_only_a_chat_declaration_registers_and_is_woken_by_its_d
 
     env.teardown().await;
 }
+
+#[tokio::test]
+async fn deliver_accepts_invite_link_wake_kinds_end_to_end() {
+    let env = TestGatewayEnv::setup().await;
+    let alice_session = make_session("did:plc:alicecatbird000000000001");
+    let Json(reg_out) = push_gateway::register_key_with_service(
+        State(env.gateway.clone()),
+        Extension(alice_session),
+        Json(RegisterKey {
+            app_id: "blue.catbird".into(),
+            device_id: Uuid::new_v4().to_string().into(),
+            native_token: "apns_token_invite_link_wakes_1234567890".into(),
+            platform: RegisterKeyPlatform::Apns,
+        }),
+    )
+    .await
+    .expect("Alice registerKey should succeed");
+
+    let now = Utc::now().timestamp();
+    for (idx, wake_kind) in [
+        "group_join_fulfillment_needed",
+        "group_join_request_pending",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let conversation_id = Uuid::new_v4().to_string();
+        let body_bytes = serde_json::to_vec(&json!({
+            "pushKey": reg_out.push_key.as_str(),
+            "appId": "blue.catbird",
+            "payload": {
+                "wakeKind": wake_kind,
+                "conversationId": conversation_id,
+                "generation": 0,
+                "seq": (idx as i64) + 2,
+                "epoch": 1
+            }
+        }))
+        .unwrap();
+        let jwt = sign_ds_wake_jwt(
+            &env.catbird_ds_sk,
+            "did:web:chat.catbird.blue",
+            "https://api.catbird.blue/xrpc/blue.catbird.push.deliver",
+            &Uuid::new_v4().to_string(),
+            now,
+            now + 30,
+            &body_bytes,
+        );
+        let resp = env
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/xrpc/blue.catbird.push.deliver")
+                    .header("authorization", format!("Bearer {jwt}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED, "{wake_kind}");
+        let sent = env.spy_transport.sent_calls();
+        assert_eq!(sent.len(), idx + 1, "{wake_kind}");
+        assert_eq!(sent[idx].apns_envelope["catbird"]["wakeKind"], *wake_kind);
+        assert_eq!(
+            sent[idx].apns_envelope["catbird"]["conversationId"],
+            conversation_id
+        );
+        assert_eq!(sent[idx].apns_envelope["catbird"]["seq"], (idx as i64) + 2);
+    }
+
+    // Unknown wake kinds remain fail-closed with 400 and zero provider calls.
+    let bad_body = serde_json::to_vec(&json!({
+        "pushKey": reg_out.push_key.as_str(),
+        "appId": "blue.catbird",
+        "payload": {
+            "wakeKind": "group_join_unknown",
+            "conversationId": Uuid::new_v4().to_string(),
+            "generation": 0,
+            "seq": 4,
+            "epoch": 1
+        }
+    }))
+    .unwrap();
+    let bad_jwt = sign_ds_wake_jwt(
+        &env.catbird_ds_sk,
+        "did:web:chat.catbird.blue",
+        "https://api.catbird.blue/xrpc/blue.catbird.push.deliver",
+        &Uuid::new_v4().to_string(),
+        now,
+        now + 30,
+        &bad_body,
+    );
+    let bad_resp = env
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/blue.catbird.push.deliver")
+                .header("authorization", format!("Bearer {bad_jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(bad_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.spy_transport.sent_calls().len(), 2);
+
+    env.teardown().await;
+}

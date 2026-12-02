@@ -507,7 +507,7 @@ pub async fn get_post_thread(
         )?;
 
         let tvp = ThreadViewPost {
-            post: anc_post_view,
+            post: Box::new(anc_post_view),
             parent: parent_thread,
             replies: None,
             thread_context: None,
@@ -557,7 +557,7 @@ pub async fn get_post_thread(
             };
 
             let tvp = ThreadViewPost {
-                post: post_view,
+                post: Box::new(post_view),
                 parent: None,
                 replies: child_replies,
                 thread_context: None,
@@ -581,7 +581,7 @@ pub async fn get_post_thread(
     };
 
     let main_thread_view = ThreadViewPost {
-        post: root_post_view,
+        post: Box::new(root_post_view),
         parent: parent_thread,
         replies: replies_views,
         thread_context: None,

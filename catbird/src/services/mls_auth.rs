@@ -26,8 +26,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Every clean-chat procedure the delivery service serves under `blue.catbird.chat.*`
-/// (`D-01` + `Wave-1b`: exact 36 live RPCs from `blue.catbird.chat.authFull`).
+/// Every authenticated clean-chat procedure the delivery service serves under `blue.catbird.chat.*`
+/// (`D-01` + `Wave-1b` + invite links: exact 44 live RPCs from `blue.catbird.chat.authFull`;
+/// public unauthenticated `blue.catbird.chat.getInviteLinkPreview` and WS-only
+/// `blue.catbird.chat.subscribeEvents` are intentionally excluded).
 pub const CHAT_ENDPOINTS: &[&str] = &[
     "blue.catbird.chat.acceptConversation",
     "blue.catbird.chat.acknowledgeEntries",
@@ -39,6 +41,7 @@ pub const CHAT_ENDPOINTS: &[&str] = &[
     "blue.catbird.chat.cancelLeave",
     "blue.catbird.chat.closeConversation",
     "blue.catbird.chat.createConversation",
+    "blue.catbird.chat.createInviteLink",
     "blue.catbird.chat.enrollDevice",
     "blue.catbird.chat.getConversationState",
     "blue.catbird.chat.getConversations",
@@ -50,10 +53,14 @@ pub const CHAT_ENDPOINTS: &[&str] = &[
     "blue.catbird.chat.getOwnDevices",
     "blue.catbird.chat.getPendingWelcomes",
     "blue.catbird.chat.getSubscriptionTicket",
+    "blue.catbird.chat.listInviteLinks",
+    "blue.catbird.chat.listJoinRequests",
+    "blue.catbird.chat.listOwnJoinRequests",
     "blue.catbird.chat.prepareDirectRequest",
     "blue.catbird.chat.publishDirectRequest",
     "blue.catbird.chat.publishDirectRequestKeys",
     "blue.catbird.chat.publishTyping",
+    "blue.catbird.chat.redeemInviteLink",
     "blue.catbird.chat.registerPushGateway",
     "blue.catbird.chat.rejectWelcome",
     "blue.catbird.chat.relaySpaceCredential",
@@ -62,9 +69,12 @@ pub const CHAT_ENDPOINTS: &[&str] = &[
     "blue.catbird.chat.requestLeafRecovery",
     "blue.catbird.chat.requestLeave",
     "blue.catbird.chat.requestReset",
+    "blue.catbird.chat.resolveJoinRequest",
     "blue.catbird.chat.revokeDevice",
+    "blue.catbird.chat.revokeInviteLink",
     "blue.catbird.chat.sendMessage",
     "blue.catbird.chat.submitTransition",
+    "blue.catbird.chat.withdrawJoinRequest",
 ];
 
 /// Exact proxy body limit per procedure. The direct-request procedures mirror
@@ -1345,6 +1355,35 @@ mod tests {
     }
 
     #[test]
+    fn invite_link_and_join_request_procedures_are_allowlisted_and_sorted() {
+        assert_eq!(CHAT_ENDPOINTS.len(), 44);
+        assert!(
+            CHAT_ENDPOINTS.windows(2).all(|pair| pair[0] < pair[1]),
+            "CHAT_ENDPOINTS must be strictly sorted and deduplicated"
+        );
+        for nsid in [
+            "blue.catbird.chat.createInviteLink",
+            "blue.catbird.chat.listInviteLinks",
+            "blue.catbird.chat.listJoinRequests",
+            "blue.catbird.chat.listOwnJoinRequests",
+            "blue.catbird.chat.redeemInviteLink",
+            "blue.catbird.chat.resolveJoinRequest",
+            "blue.catbird.chat.revokeInviteLink",
+            "blue.catbird.chat.withdrawJoinRequest",
+        ] {
+            assert!(CHAT_ENDPOINTS.contains(&nsid), "{nsid} must be allowlisted");
+            assert!(
+                MlsAuthService::is_clean_chat_lexicon(nsid),
+                "{nsid} must be routed as clean chat"
+            );
+        }
+        assert!(
+            !CHAT_ENDPOINTS.contains(&"blue.catbird.chat.getInviteLinkPreview"),
+            "public unauthenticated getInviteLinkPreview must not be in CHAT_ENDPOINTS"
+        );
+    }
+
+    #[test]
     fn test_is_mls_lexicon_recognition() {
         // Legacy v1 MLS endpoints must NOT be routed as active MLS endpoints
         assert!(!MlsAuthService::is_mls_lexicon(
@@ -1363,7 +1402,7 @@ mod tests {
             "blue.catbird.mlsChat.getConvos"
         ));
 
-        // All 33 clean-chat procedures
+        // All 44 authenticated clean-chat procedures
         for endpoint in CHAT_ENDPOINTS {
             assert!(
                 MlsAuthService::is_mls_lexicon(endpoint),
