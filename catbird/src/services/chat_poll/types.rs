@@ -16,6 +16,10 @@ pub struct ChatPollRow {
     pub last_retry_after_secs: Option<i32>,
     pub last_notified_message_id: Option<String>,
     pub primed_at: Option<OffsetDateTime>,
+    #[sqlx(default)]
+    pub last_chat_activity_at: Option<OffsetDateTime>,
+    #[sqlx(default)]
+    pub last_app_activity_at: Option<OffsetDateTime>,
 }
 
 /// Deserialized response from chat.bsky.convo.getLog
@@ -133,13 +137,152 @@ impl ChatPushEvent {
 
 pub const TIER_HOT: i16 = 1;
 pub const TIER_WARM: i16 = 2;
-pub const TIER_COLD: i16 = 3;
+pub const TIER_IDLE: i16 = 3;
+pub const TIER_COLD: i16 = 4;
+
+/// Stay in TIER_HOT (5s) for 10 minutes after the last sent or received DM.
+pub const HOT_ACTIVITY_WINDOW_SECS: i64 = 10 * 60;
+/// Stay in TIER_WARM (15s) for 4 hours after the last chat or app activity.
+pub const WARM_ACTIVITY_WINDOW_SECS: i64 = 4 * 3600;
+/// Stay in TIER_IDLE (60s) for 24 hours after the last chat or app activity before decaying to TIER_COLD (300s).
+pub const IDLE_ACTIVITY_WINDOW_SECS: i64 = 24 * 3600;
 
 pub fn tier_interval_secs(tier: i16) -> i64 {
     match tier {
-        TIER_HOT => 30,
-        TIER_WARM => 60,
+        TIER_HOT => 5,
+        TIER_WARM => 15,
+        TIER_IDLE => 60,
         TIER_COLD => 300,
-        _ => 60,
+        _ => 15,
+    }
+}
+
+/// Compute the next adaptive poll tier from recent chat and app activity timestamps.
+///
+/// - `had_chat_activity_now` or `last_chat_activity_at` within 10 min → `TIER_HOT` (5s)
+/// - `max(last_chat_activity_at, last_app_activity_at)` within 4h → `TIER_WARM` (15s)
+/// - within 24h → `TIER_IDLE` (60s)
+/// - older than 24h → `TIER_COLD` (300s)
+/// - neither timestamp present (unseeded legacy row) → `TIER_IDLE` (60s)
+pub fn compute_poll_tier(
+    now: OffsetDateTime,
+    last_chat_activity_at: Option<OffsetDateTime>,
+    last_app_activity_at: Option<OffsetDateTime>,
+    had_chat_activity_now: bool,
+) -> i16 {
+    if had_chat_activity_now {
+        return TIER_HOT;
+    }
+
+    if let Some(chat_at) = last_chat_activity_at {
+        let age_secs = (now - chat_at).whole_seconds();
+        if age_secs <= HOT_ACTIVITY_WINDOW_SECS {
+            return TIER_HOT;
+        }
+    }
+
+    let latest_activity = match (last_chat_activity_at, last_app_activity_at) {
+        (Some(a), Some(b)) => Some(std::cmp::max(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    match latest_activity {
+        Some(ts) => {
+            let age_secs = (now - ts).whole_seconds();
+            if age_secs <= WARM_ACTIVITY_WINDOW_SECS {
+                TIER_WARM
+            } else if age_secs <= IDLE_ACTIVITY_WINDOW_SECS {
+                TIER_IDLE
+            } else {
+                TIER_COLD
+            }
+        }
+        None => TIER_IDLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::Duration;
+
+    #[test]
+    fn adaptive_tier_intervals_match_four_tier_schedule() {
+        assert_eq!(tier_interval_secs(TIER_HOT), 5);
+        assert_eq!(tier_interval_secs(TIER_WARM), 15);
+        assert_eq!(tier_interval_secs(TIER_IDLE), 60);
+        assert_eq!(tier_interval_secs(TIER_COLD), 300);
+        assert_eq!(tier_interval_secs(99), 15);
+    }
+
+    #[test]
+    fn compute_poll_tier_keeps_hot_within_window_and_decays_smoothly() {
+        let now = OffsetDateTime::now_utc();
+
+        // Any chat activity on this poll promotes immediately to HOT regardless of prior timestamps.
+        assert_eq!(
+            compute_poll_tier(
+                now,
+                Some(now - Duration::days(3)),
+                Some(now - Duration::days(3)),
+                true,
+            ),
+            TIER_HOT
+        );
+
+        // No message on this poll, but recent chat activity (5 min ago) stays HOT — no 1-poll cliff.
+        assert_eq!(
+            compute_poll_tier(
+                now,
+                Some(now - Duration::minutes(5)),
+                Some(now - Duration::hours(10)),
+                false,
+            ),
+            TIER_HOT
+        );
+
+        // Chat activity past 10 min window drops to WARM (15s) while within 4h window.
+        assert_eq!(
+            compute_poll_tier(
+                now,
+                Some(now - Duration::minutes(11)),
+                Some(now - Duration::hours(2)),
+                false,
+            ),
+            TIER_WARM
+        );
+
+        // Pure app activity (no chat yet) within 4h stays WARM.
+        assert_eq!(
+            compute_poll_tier(now, None, Some(now - Duration::hours(3)), false),
+            TIER_WARM
+        );
+
+        // Quiet between 4h and 24h decays to IDLE (60s).
+        assert_eq!(
+            compute_poll_tier(
+                now,
+                Some(now - Duration::hours(6)),
+                Some(now - Duration::hours(5)),
+                false,
+            ),
+            TIER_IDLE
+        );
+
+        // Quiet past 24h decays to COLD/Dormant (300s).
+        assert_eq!(
+            compute_poll_tier(
+                now,
+                Some(now - Duration::hours(30)),
+                Some(now - Duration::hours(25)),
+                false,
+            ),
+            TIER_COLD
+        );
+
+        // Legacy row with neither timestamp populated defaults safely to IDLE (60s).
+        assert_eq!(compute_poll_tier(now, None, None, false), TIER_IDLE);
     }
 }

@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use sqlx::{Pool, Postgres};
 
-use super::types::{tier_interval_secs, ChatPollRow, TIER_HOT, TIER_WARM};
+use super::types::{compute_poll_tier, tier_interval_secs, ChatPollRow, TIER_HOT, TIER_WARM};
 
 /// Maximum number of muted conversations an account can have.
 pub const MAX_CHAT_MUTES_PER_ACCOUNT: usize = 1000;
@@ -48,7 +50,7 @@ impl ChatPollScheduler {
                 FOR UPDATE SKIP LOCKED
             )
             UPDATE chat_poll_state s
-            SET next_poll_at = NOW() + INTERVAL '60 seconds'
+            SET next_poll_at = NOW() + INTERVAL '30 seconds'
             FROM claimed
             WHERE s.account_did = claimed.account_did
             RETURNING
@@ -62,7 +64,9 @@ impl ChatPollScheduler {
                 s.last_429_at,
                 s.last_retry_after_secs,
                 s.last_notified_message_id,
-                s.primed_at
+                s.primed_at,
+                s.last_chat_activity_at,
+                s.last_app_activity_at
             "#,
         )
         .bind(batch_size)
@@ -70,6 +74,30 @@ impl ChatPollScheduler {
         .await?;
 
         Ok(rows)
+    }
+
+    /// Compute how long the poll loop should sleep before the next account becomes due.
+    ///
+    /// Clamped to `[100ms, max_wait]` so 5-second hot accounts wake up promptly without
+    /// busy-looping when all accounts are idle or the table is empty.
+    pub async fn next_due_delay(&self, max_wait: Duration) -> Result<Duration> {
+        let secs: Option<f64> = sqlx::query_scalar(
+            r#"
+            SELECT EXTRACT(EPOCH FROM (MIN(next_poll_at) - NOW()))::double precision
+            FROM chat_poll_state
+            WHERE catch_up_required_at IS NULL
+            "#,
+        )
+        .fetch_one(&self.db_pool)
+        .await?;
+
+        let min_wait = Duration::from_millis(100);
+        let delay = match secs {
+            Some(s) if s <= 0.0 => min_wait,
+            Some(s) if s.is_finite() => Duration::from_secs_f64(s).clamp(min_wait, max_wait),
+            _ => max_wait,
+        };
+        Ok(delay)
     }
 
     /// Hold stale or previously initialized but unattested cursors for explicit
@@ -100,25 +128,27 @@ impl ChatPollScheduler {
     // MARK: - Post-Poll Updates
 
     /// Update state after a successful poll.
-    ///
-    /// Tier transitions:
-    /// - `had_incoming_message` → promote to TIER_HOT
-    /// - no incoming → demote one step (HOT→WARM, WARM stays WARM, COLD stays COLD)
     pub async fn update_after_poll(
         &self,
         did: &str,
         cursor: &str,
-        had_incoming_message: bool,
-        current_tier: i16,
+        had_chat_activity: bool,
+        _current_tier: i16,
     ) -> Result<()> {
-        let new_tier = if had_incoming_message {
-            TIER_HOT
-        } else {
-            match current_tier {
-                TIER_HOT => TIER_WARM,
-                _ => current_tier, // WARM stays WARM, COLD stays COLD
-            }
-        };
+        let activity: Option<(Option<time::OffsetDateTime>, Option<time::OffsetDateTime>)> =
+            sqlx::query_as(
+                "SELECT last_chat_activity_at, last_app_activity_at FROM chat_poll_state WHERE account_did = $1",
+            )
+            .bind(did)
+            .fetch_optional(&self.db_pool)
+            .await?;
+        let (last_chat, last_app) = activity.unwrap_or((None, None));
+        let new_tier = compute_poll_tier(
+            time::OffsetDateTime::now_utc(),
+            last_chat,
+            last_app,
+            had_chat_activity,
+        );
         let interval_secs = tier_interval_secs(new_tier);
 
         sqlx::query(
@@ -128,7 +158,8 @@ impl ChatPollScheduler {
                 poll_tier = $3,
                 next_poll_at = NOW() + make_interval(secs => $4),
                 last_poll_at = NOW(),
-                last_successful_poll_at = NOW()
+                last_successful_poll_at = NOW(),
+                last_chat_activity_at = CASE WHEN $5 THEN NOW() ELSE last_chat_activity_at END
             WHERE account_did = $1
             "#,
         )
@@ -136,6 +167,7 @@ impl ChatPollScheduler {
         .bind(cursor)
         .bind(new_tier)
         .bind(interval_secs)
+        .bind(had_chat_activity)
         .execute(&self.db_pool)
         .await?;
 
@@ -211,10 +243,10 @@ impl ChatPollScheduler {
 
     // MARK: - PDS Back-off
 
-    /// Reschedule all accounts on the given PDS host after a 429 response.
+    /// Reschedule all accounts on the given PDS host after a PDS-scoped 429 response.
     ///
-    /// `retry_after_secs` is taken from the `Retry-After` header when present;
-    /// a minimum of 60 seconds is enforced.
+    /// `retry_after_secs` is taken from `Retry-After` / `RateLimit-Reset` when present;
+    /// clamped to `[MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS]`.
     pub async fn backoff_pds_host(&self, host: &str, retry_after_secs: i64) -> Result<u64> {
         let effective_secs = if retry_after_secs <= 0 {
             super::rate_budget::MIN_RETRY_AFTER_SECS
@@ -240,6 +272,115 @@ impl ChatPollScheduler {
         .execute(&self.db_pool)
         .await?;
 
+        Ok(result.rows_affected())
+    }
+
+    /// Back off a single account after an upstream per-DID 429 (e.g. `api.bsky.chat`
+    /// returned 429 while the PDS still had `RateLimit-Remaining > 0`), without stalling
+    /// other accounts sharing the same PDS host.
+    pub async fn backoff_account_fenced(
+        &self,
+        did: &str,
+        retry_after_secs: i64,
+        auth_generation: i64,
+    ) -> Result<()> {
+        let effective_secs = if retry_after_secs <= 0 {
+            super::rate_budget::MIN_RETRY_AFTER_SECS
+        } else {
+            (retry_after_secs as u64).clamp(
+                super::rate_budget::MIN_RETRY_AFTER_SECS,
+                super::rate_budget::MAX_RETRY_AFTER_SECS,
+            )
+        };
+        let mut tx = self.db_pool.begin().await?;
+        crate::services::push::lock::acquire_account_lock(&mut tx, did).await?;
+        sqlx::query(
+            r#"
+            UPDATE chat_poll_state
+            SET next_poll_at = NOW() + make_interval(secs => $2),
+                last_429_at = NOW(),
+                last_retry_after_secs = $3
+            WHERE account_did = $1
+              AND EXISTS (
+                  SELECT 1 FROM push_accounts
+                  WHERE account_did = $1 AND auth_generation = $4 AND auth_revoked_at IS NULL
+              )
+            "#,
+        )
+        .bind(did)
+        .bind(effective_secs as i64)
+        .bind(effective_secs as i32)
+        .bind(auth_generation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // MARK: - Activity Signals
+
+    /// Promote a primed, unheld account to `TIER_HOT` (5s) after a proxied chat send so
+    /// replies arrive quickly even if the user immediately backgrounds or locks the app.
+    /// Never overrides an active 429 backoff window.
+    pub async fn record_chat_activity(&self, did: &str) -> Result<u64> {
+        let hot_interval = tier_interval_secs(TIER_HOT);
+        let result = sqlx::query(
+            r#"
+            UPDATE chat_poll_state
+            SET last_chat_activity_at = NOW(),
+                last_app_activity_at = NOW(),
+                poll_tier = $2,
+                next_poll_at = CASE
+                    WHEN last_429_at IS NOT NULL
+                     AND last_retry_after_secs IS NOT NULL
+                     AND last_429_at + make_interval(secs => last_retry_after_secs) > NOW()
+                    THEN next_poll_at
+                    ELSE LEAST(next_poll_at, NOW() + make_interval(secs => $3))
+                END,
+                updated_at = NOW()
+            WHERE account_did = $1
+              AND primed_at IS NOT NULL
+              AND catch_up_required_at IS NULL
+            "#,
+        )
+        .bind(did)
+        .bind(TIER_HOT)
+        .bind(hot_interval)
+        .execute(&self.db_pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Refresh `last_app_activity_at` from general proxied XRPC traffic and wake idle/cold
+    /// accounts back up to `TIER_WARM` (15s). Never overrides an active 429 backoff window
+    /// or demotes an already-hot account.
+    pub async fn record_app_activity(&self, did: &str) -> Result<u64> {
+        let warm_interval = tier_interval_secs(TIER_WARM);
+        let result = sqlx::query(
+            r#"
+            UPDATE chat_poll_state
+            SET last_app_activity_at = NOW(),
+                poll_tier = LEAST(poll_tier, $2),
+                next_poll_at = CASE
+                    WHEN last_429_at IS NOT NULL
+                     AND last_retry_after_secs IS NOT NULL
+                     AND last_429_at + make_interval(secs => last_retry_after_secs) > NOW()
+                    THEN next_poll_at
+                    WHEN poll_tier > $2
+                    THEN LEAST(next_poll_at, NOW() + make_interval(secs => $3))
+                    ELSE next_poll_at
+                END,
+                updated_at = NOW()
+            WHERE account_did = $1
+              AND primed_at IS NOT NULL
+              AND catch_up_required_at IS NULL
+            "#,
+        )
+        .bind(did)
+        .bind(TIER_WARM)
+        .bind(warm_interval)
+        .execute(&self.db_pool)
+        .await?;
         Ok(result.rows_affected())
     }
 
@@ -283,15 +424,22 @@ impl ChatPollScheduler {
             r#"
             UPDATE chat_poll_state
             SET foreground_lease_until = NOW() + make_interval(secs => $2),
-                poll_tier = $3,
-                next_poll_at = LEAST(next_poll_at, NOW() + make_interval(secs => $4))
+                last_app_activity_at = NOW(),
+                poll_tier = LEAST(poll_tier, $3),
+                next_poll_at = CASE
+                    WHEN last_429_at IS NOT NULL
+                     AND last_retry_after_secs IS NOT NULL
+                     AND last_429_at + make_interval(secs => last_retry_after_secs) > NOW()
+                    THEN next_poll_at
+                    ELSE LEAST(next_poll_at, NOW() + make_interval(secs => $4))
+                END
             WHERE account_did = $1
             "#,
         )
         .bind(did)
         .bind(secs)
-        .bind(TIER_HOT)
-        .bind(tier_interval_secs(TIER_HOT))
+        .bind(TIER_WARM)
+        .bind(tier_interval_secs(TIER_WARM))
         .execute(&mut *tx)
         .await?;
 

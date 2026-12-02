@@ -21,6 +21,7 @@ enum PrimeStepResult {
     LocalBudgetExhausted,
     PdsRateLimited {
         retry_after: u64,
+        scope: RateLimitScope,
     },
     Non200 {
         status: u16,
@@ -32,9 +33,15 @@ enum PrimeStepResult {
         page_done: bool,
     },
 }
-use super::rate_budget::PdsRateBudget;
+use super::rate_budget::{
+    classify_429_scope, now_epoch_secs, resolve_retry_after_secs, PdsRateBudget, RateLimitHeaders,
+    RateLimitScope,
+};
 use super::scheduler::ChatPollScheduler;
-use super::types::{ChatPollRow, ChatPushEvent, GetLogResponse, LogEntry};
+use super::types::{
+    compute_poll_tier, tier_interval_secs, ChatPollRow, ChatPushEvent, GetLogResponse, LogEntry,
+    TIER_COLD,
+};
 
 /// Outcome of a single getLog page fetch operation.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,9 +52,10 @@ pub enum FetchLogOutcome {
         body: Vec<u8>,
         next_nonce: Option<String>,
     },
-    /// Upstream PDS returned HTTP 429 with parsed retry-after duration in seconds.
+    /// Upstream PDS or chat service returned HTTP 429 with resolved retry-after and scope.
     PdsRateLimited {
         retry_after: u64,
+        scope: RateLimitScope,
         next_nonce: Option<String>,
     },
     /// Local/Nest rate budget permit could not be acquired for this PDS host.
@@ -177,9 +185,9 @@ pub(crate) async fn poll_account_with_session(
                     FetchLogOutcome::LocalBudgetExhausted => {
                         Ok(PrimeStepResult::LocalBudgetExhausted)
                     }
-                    FetchLogOutcome::PdsRateLimited { retry_after, .. } => {
-                        Ok(PrimeStepResult::PdsRateLimited { retry_after })
-                    }
+                    FetchLogOutcome::PdsRateLimited {
+                        retry_after, scope, ..
+                    } => Ok(PrimeStepResult::PdsRateLimited { retry_after, scope }),
                     FetchLogOutcome::Success {
                         status,
                         body,
@@ -268,18 +276,39 @@ pub(crate) async fn poll_account_with_session(
                         .await?;
                     return Ok(());
                 }
-                PrimeStepResult::PdsRateLimited { retry_after } => {
-                    tracing::warn!(
-                        did = %row.account_did,
-                        pds = %row.pds_host,
-                        retry_after = retry_after,
-                        "Prime pass got 429 from PDS"
-                    );
-
-                    rate_budget.backoff_host(&row.pds_host, Duration::from_secs(retry_after));
-                    scheduler
-                        .backoff_pds_host(&row.pds_host, retry_after as i64)
-                        .await?;
+                PrimeStepResult::PdsRateLimited { retry_after, scope } => {
+                    match scope {
+                        RateLimitScope::PdsHost => {
+                            crate::metrics::record_chat_poll_request("pds_429");
+                            tracing::warn!(
+                                did = %row.account_did,
+                                pds = %row.pds_host,
+                                retry_after = retry_after,
+                                "Prime pass got PDS-scoped 429; backing off PDS host"
+                            );
+                            rate_budget
+                                .backoff_host(&row.pds_host, Duration::from_secs(retry_after));
+                            scheduler
+                                .backoff_pds_host(&row.pds_host, retry_after as i64)
+                                .await?;
+                        }
+                        RateLimitScope::AccountOnly => {
+                            crate::metrics::record_chat_poll_request("account_429");
+                            tracing::warn!(
+                                did = %row.account_did,
+                                pds = %row.pds_host,
+                                retry_after = retry_after,
+                                "Prime pass got account-scoped 429 (PDS quota remaining); backing off account only"
+                            );
+                            scheduler
+                                .backoff_account_fenced(
+                                    &row.account_did,
+                                    retry_after as i64,
+                                    auth_generation,
+                                )
+                                .await?;
+                        }
+                    }
                     return Ok(());
                 }
                 PrimeStepResult::Non200 { status, body } => {
@@ -337,6 +366,7 @@ pub(crate) async fn poll_account_with_session(
         }
     }
 
+    let poll_started = std::time::Instant::now();
     let outcome = fetch_log_page(
         state,
         session,
@@ -347,30 +377,55 @@ pub(crate) async fn poll_account_with_session(
         &row.pds_host,
     )
     .await?;
+    crate::metrics::record_chat_poll_duration(poll_started.elapsed().as_secs_f64());
 
     let (status, body) = match outcome {
         FetchLogOutcome::LocalBudgetExhausted => {
+            crate::metrics::record_chat_poll_request("local_budget");
             tracing::debug!(
                 did = %row.account_did,
                 pds = %row.pds_host,
                 "Chat poll skipped: local PDS rate budget exhausted"
             );
             scheduler
-                .reschedule_fenced(&row.account_did, 10, auth_generation)
+                .reschedule_fenced(&row.account_did, 5, auth_generation)
                 .await?;
             return Ok(());
         }
-        FetchLogOutcome::PdsRateLimited { retry_after, .. } => {
-            tracing::warn!(
-                did = %row.account_did,
-                pds = %row.pds_host,
-                retry_after = retry_after,
-                "Chat poll got 429 from PDS"
-            );
-            rate_budget.backoff_host(&row.pds_host, Duration::from_secs(retry_after));
-            scheduler
-                .backoff_pds_host(&row.pds_host, retry_after as i64)
-                .await?;
+        FetchLogOutcome::PdsRateLimited {
+            retry_after, scope, ..
+        } => {
+            match scope {
+                RateLimitScope::PdsHost => {
+                    crate::metrics::record_chat_poll_request("pds_429");
+                    tracing::warn!(
+                        did = %row.account_did,
+                        pds = %row.pds_host,
+                        retry_after = retry_after,
+                        "Chat poll got PDS-scoped 429; backing off PDS host"
+                    );
+                    rate_budget.backoff_host(&row.pds_host, Duration::from_secs(retry_after));
+                    scheduler
+                        .backoff_pds_host(&row.pds_host, retry_after as i64)
+                        .await?;
+                }
+                RateLimitScope::AccountOnly => {
+                    crate::metrics::record_chat_poll_request("account_429");
+                    tracing::warn!(
+                        did = %row.account_did,
+                        pds = %row.pds_host,
+                        retry_after = retry_after,
+                        "Chat poll got account-scoped 429 (PDS quota remaining); backing off account only"
+                    );
+                    scheduler
+                        .backoff_account_fenced(
+                            &row.account_did,
+                            retry_after as i64,
+                            auth_generation,
+                        )
+                        .await?;
+                }
+            }
             return Ok(());
         }
         FetchLogOutcome::Success { status, body, .. } => (status, body),
@@ -378,6 +433,7 @@ pub(crate) async fn poll_account_with_session(
 
     // Handle auth errors
     if status == 401 {
+        crate::metrics::record_chat_poll_request("auth_401");
         tracing::warn!(
             did = %row.account_did,
             "Chat poll got 401; will retry on next cycle"
@@ -389,6 +445,7 @@ pub(crate) async fn poll_account_with_session(
     }
 
     if status != 200 {
+        crate::metrics::record_chat_poll_request("error");
         tracing::warn!(
             did = %row.account_did,
             status = status,
@@ -397,15 +454,18 @@ pub(crate) async fn poll_account_with_session(
             "Chat poll unexpected status"
         );
         scheduler
-            .reschedule_fenced(&row.account_did, 60, auth_generation)
+            .reschedule_fenced(&row.account_did, 30, auth_generation)
             .await?;
         return Ok(());
     }
 
     // Parse the response
     let log_response: GetLogResponse = serde_json::from_slice(&body)?;
+    let multiplier = rate_budget.interval_multiplier(&row.pds_host);
 
-    persist_log_page(db_pool, row, &log_response, auth_generation).await?;
+    persist_log_page_with_multiplier(db_pool, row, &log_response, auth_generation, multiplier)
+        .await?;
+    crate::metrics::record_chat_poll_request("ok");
 
     Ok(())
 }
@@ -665,6 +725,10 @@ async fn fetch_log_page(
     .await?;
 
     client.record_nonce_from_headers(origin.as_deref(), &headers);
+    let initial_rl_headers = RateLimitHeaders::from_headers(&headers);
+    if rate_budget.record_rate_limit_headers(pds_host, &initial_rl_headers) {
+        crate::metrics::record_chat_poll_pds_pressure();
+    }
 
     if status == 401 {
         let is_use_dpop_nonce = serde_json::from_slice::<Value>(&body)
@@ -709,14 +773,21 @@ async fn fetch_log_page(
                 )
                 .await?;
                 client.record_nonce_from_headers(origin.as_deref(), &headers);
+                let retry_rl_headers = RateLimitHeaders::from_headers(&headers);
+                if rate_budget.record_rate_limit_headers(pds_host, &retry_rl_headers) {
+                    crate::metrics::record_chat_poll_pds_pressure();
+                }
 
                 if status == 429 {
-                    let retry_after =
-                        crate::services::chat_poll::rate_budget::parse_and_clamp_retry_after(
-                            headers.get("retry-after").and_then(|v| v.to_str().ok()),
-                        );
+                    let retry_after = resolve_retry_after_secs(
+                        headers.get("retry-after").and_then(|v| v.to_str().ok()),
+                        &retry_rl_headers,
+                        now_epoch_secs(),
+                    );
+                    let scope = classify_429_scope(&retry_rl_headers);
                     return Ok(FetchLogOutcome::PdsRateLimited {
                         retry_after,
+                        scope,
                         next_nonce: Some(fresh_nonce),
                     });
                 }
@@ -734,11 +805,15 @@ async fn fetch_log_page(
     }
 
     if status == 429 {
-        let retry_after = crate::services::chat_poll::rate_budget::parse_and_clamp_retry_after(
+        let retry_after = resolve_retry_after_secs(
             headers.get("retry-after").and_then(|v| v.to_str().ok()),
+            &initial_rl_headers,
+            now_epoch_secs(),
         );
+        let scope = classify_429_scope(&initial_rl_headers);
         return Ok(FetchLogOutcome::PdsRateLimited {
             retry_after,
+            scope,
             next_nonce: nonce_hint.map(str::to_string),
         });
     }
@@ -975,16 +1050,40 @@ async fn persist_log_page(
     page: &GetLogResponse,
     auth_generation: i64,
 ) -> Result<()> {
+    persist_log_page_with_multiplier(db_pool, row, page, auth_generation, 1).await
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedPollState {
+    chat_cursor: Option<String>,
+    catch_up_required_at: Option<time::OffsetDateTime>,
+    last_chat_activity_at: Option<time::OffsetDateTime>,
+    last_app_activity_at: Option<time::OffsetDateTime>,
+}
+
+async fn persist_log_page_with_multiplier(
+    db_pool: &Pool<Postgres>,
+    row: &ChatPollRow,
+    page: &GetLogResponse,
+    auth_generation: i64,
+    interval_multiplier: u32,
+) -> Result<()> {
     validate_log_page(page)?;
     let mut tx = db_pool.begin().await?;
     crate::services::push::lock::acquire_account_lock(&mut tx, &row.account_did).await?;
-    let current: Option<(Option<String>, Option<time::OffsetDateTime>)> = sqlx::query_as(
-        "SELECT chat_cursor, catch_up_required_at FROM chat_poll_state WHERE account_did = $1 FOR UPDATE",
+    let current: Option<LockedPollState> = sqlx::query_as(
+        "SELECT chat_cursor, catch_up_required_at, last_chat_activity_at, last_app_activity_at FROM chat_poll_state WHERE account_did = $1 FOR UPDATE",
     )
     .bind(&row.account_did)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((cursor, hold)) = current else {
+    let Some(LockedPollState {
+        chat_cursor: cursor,
+        catch_up_required_at: hold,
+        last_chat_activity_at: stored_chat_activity_at,
+        last_app_activity_at: stored_app_activity_at,
+    }) = current
+    else {
         return Ok(());
     };
     if cursor != row.chat_cursor || hold.is_some() {
@@ -1006,7 +1105,7 @@ async fn persist_log_page(
     .collect();
     let reads = batch_read_maxima(&page.logs);
     let mut dirty = reads.clone();
-    let mut had_incoming_message = false;
+    let mut had_chat_activity = false;
     let mut events: Vec<_> = page
         .logs
         .iter()
@@ -1051,7 +1150,9 @@ async fn persist_log_page(
         .bind(&event.convo_id)
         .fetch_one(&mut *tx)
         .await?;
-        had_incoming_message |= !own;
+        // Any new message in either direction (including messages sent from another client)
+        // means an active conversation is underway, while pushes only fire for !own && !muted.
+        had_chat_activity = true;
         if !own && !muted {
             let sent_at = chrono::DateTime::parse_from_rfc3339(&event.message.sent_at)?;
             // A fresh successful poll time alone cannot prove that every source
@@ -1103,17 +1204,20 @@ async fn persist_log_page(
         .execute(&mut *tx)
         .await?;
     }
-    let new_tier = if had_incoming_message {
-        super::types::TIER_HOT
-    } else if row.poll_tier == super::types::TIER_HOT {
-        super::types::TIER_WARM
-    } else {
-        row.poll_tier
-    };
+    let new_tier = compute_poll_tier(
+        time::OffsetDateTime::now_utc(),
+        stored_chat_activity_at,
+        stored_app_activity_at,
+        had_chat_activity,
+    );
+    let effective_interval = (tier_interval_secs(new_tier) * i64::from(interval_multiplier.max(1)))
+        .min(tier_interval_secs(TIER_COLD));
     sqlx::query(
         r#"UPDATE chat_poll_state SET chat_cursor = $2, poll_tier = $3,
             next_poll_at = NOW() + make_interval(secs => $4), last_poll_at = NOW(),
-            last_successful_poll_at = NOW() WHERE account_did = $1"#,
+            last_successful_poll_at = NOW(),
+            last_chat_activity_at = CASE WHEN $5 THEN NOW() ELSE last_chat_activity_at END
+            WHERE account_did = $1"#,
     )
     .bind(&row.account_did)
     .bind(if page.cursor.is_empty() {
@@ -1122,7 +1226,8 @@ async fn persist_log_page(
         Some(page.cursor.as_str())
     })
     .bind(new_tier)
-    .bind(super::types::tier_interval_secs(new_tier))
+    .bind(effective_interval)
+    .bind(had_chat_activity)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -1892,6 +1997,8 @@ mod tests {
             last_retry_after_secs: None,
             last_notified_message_id: None,
             primed_at: None,
+            last_chat_activity_at: None,
+            last_app_activity_at: None,
         };
 
         let session = crate::models::CatbirdSession {
@@ -2328,6 +2435,8 @@ mod tests {
             last_retry_after_secs: None,
             last_notified_message_id: None,
             primed_at: None,
+            last_chat_activity_at: None,
+            last_app_activity_at: None,
         };
 
         let session = crate::models::CatbirdSession {
@@ -2384,6 +2493,171 @@ mod tests {
 
         // Clean up
         let _ = scheduler.unenroll_account(&test_did).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires running Redis (REDIS_URL)"]
+    async fn test_fetch_log_page_parses_rate_limit_pressure_and_429_scopes() {
+        use chrono::Utc;
+        use uuid::Uuid;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let pds = MockServer::start().await;
+        let reset_future = (now_epoch_secs() + 45).to_string();
+
+        // 1. 200 OK with low RateLimit-Remaining (500/3000 = 16.7%) -> 2x pressure multiplier
+        Mock::given(method("GET"))
+            .and(path("/xrpc/chat.bsky.convo.getLog"))
+            .and(query_param("cursor", "c_pressure"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ratelimit-limit", "3000")
+                    .insert_header("ratelimit-remaining", "500")
+                    .insert_header("ratelimit-reset", reset_future.as_str())
+                    .set_body_json(serde_json::json!({ "cursor": "c2", "logs": [] })),
+            )
+            .mount(&pds)
+            .await;
+
+        // 2. 429 with RateLimit-Remaining > 0 -> AccountOnly (upstream api.bsky.chat throttle)
+        Mock::given(method("GET"))
+            .and(path("/xrpc/chat.bsky.convo.getLog"))
+            .and(query_param("cursor", "c_acct_429"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("ratelimit-limit", "3000")
+                    .insert_header("ratelimit-remaining", "2800")
+                    .insert_header("retry-after", "20")
+                    .set_body_json(serde_json::json!({ "error": "RateLimitExceeded" })),
+            )
+            .mount(&pds)
+            .await;
+
+        // 3. 429 with RateLimit-Remaining == 0 and no Retry-After -> PdsHost using RateLimit-Reset
+        Mock::given(method("GET"))
+            .and(path("/xrpc/chat.bsky.convo.getLog"))
+            .and(query_param("cursor", "c_pds_429"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("ratelimit-limit", "3000")
+                    .insert_header("ratelimit-remaining", "0")
+                    .insert_header("ratelimit-reset", reset_future.as_str())
+                    .set_body_json(serde_json::json!({ "error": "RateLimitExceeded" })),
+            )
+            .mount(&pds)
+            .await;
+
+        let config = crate::config::AppConfig::test_default();
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_client = redis::Client::open(redis_url.as_str()).unwrap();
+        let redis = redis::aio::ConnectionManager::new(redis_client)
+            .await
+            .expect("REDIS_URL connection must succeed");
+
+        let state = Arc::new(crate::config::AppState {
+            config: Arc::new(config),
+            http_client: reqwest::Client::new(),
+            raw_http_client: crate::services::build_hardened_raw_http_client().unwrap(),
+            redis,
+            push_db: None,
+            key_store: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
+            catmos_oauth_scopes: vec![],
+            catmos_oauth_upgrade_scopes: vec![],
+            trusted_proxies: vec![],
+            auth_store: None,
+            push: None,
+            dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
+            session_encryption_key: None,
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
+            session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+        });
+
+        let session = crate::models::CatbirdSession {
+            id: Uuid::new_v4(),
+            did: "did:plc:rl_scope_test".to_string(),
+            handle: "user.test".to_string(),
+            pds_url: pds.uri(),
+            access_token: "mock_token".to_string(),
+            refresh_token: "mock_refresh".to_string(),
+            scopes: vec!["atproto".to_string()],
+            access_token_expires_at: Utc::now() + chrono::Duration::hours(1),
+            created_at: Utc::now(),
+            last_used_at: Utc::now(),
+            granted_scopes: vec!["atproto".to_string()],
+        };
+        let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
+        let crypto_key = jose_jwk::crypto::Key::from(secret_key);
+        let dpop_data = crate::middleware::SessionDpopData {
+            dpop_key: jose_jwk::Key::from(&crypto_key),
+            dpop_host_nonce: String::new(),
+        };
+
+        let host = "rl-scope.pds.invalid";
+        let budget = PdsRateBudget::new(80.0);
+
+        let res1 = fetch_log_page(
+            &state,
+            &session,
+            &dpop_data,
+            Some("c_pressure"),
+            None,
+            &budget,
+            host,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res1, FetchLogOutcome::Success { status: 200, .. }));
+        assert_eq!(budget.interval_multiplier(host), 2);
+
+        let res2 = fetch_log_page(
+            &state,
+            &session,
+            &dpop_data,
+            Some("c_acct_429"),
+            None,
+            &budget,
+            host,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res2,
+            FetchLogOutcome::PdsRateLimited {
+                retry_after: 20,
+                scope: RateLimitScope::AccountOnly,
+                next_nonce: None,
+            }
+        );
+
+        let res3 = fetch_log_page(
+            &state,
+            &session,
+            &dpop_data,
+            Some("c_pds_429"),
+            None,
+            &budget,
+            host,
+        )
+        .await
+        .unwrap();
+        match res3 {
+            FetchLogOutcome::PdsRateLimited {
+                retry_after, scope, ..
+            } => {
+                assert_eq!(scope, RateLimitScope::PdsHost);
+                assert!(
+                    (35..=46).contains(&retry_after),
+                    "expected retry_after derived from RateLimit-Reset (~45s), got {retry_after}s"
+                );
+            }
+            other => panic!("expected PdsHost PdsRateLimited, got {other:?}"),
+        }
     }
 }
 

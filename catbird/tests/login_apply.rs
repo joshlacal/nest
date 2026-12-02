@@ -69,6 +69,7 @@ impl Fixture {
             include_str!("../migrations/20260706000000_chat_watermarks.up.sql"),
             include_str!("../migrations/20260706000001_chat_poll_primed.up.sql"),
             include_str!("../migrations/20261002000100_chat_poll_catchup_hold.up.sql"),
+            include_str!("../migrations/20261202000000_chat_poll_adaptive_activity.up.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
