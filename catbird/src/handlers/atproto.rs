@@ -2736,12 +2736,29 @@ fn describe_json_shape(value: &Value, depth: usize) -> String {
 /// it, muting someone moments after their notification arrived would leave the
 /// "not muted" verdict just cached by that notification's own decision serving
 /// for the rest of the TTL, and their next notification would be delivered.
+/// Whether `apply_moderation_mutation` needs to inspect `request_body` as JSON.
+/// Non-matching lexicons (including binary `com.atproto.repo.uploadBlob`) short-circuit
+/// before parsing so raw image/ciphertext bytes never trigger false JSON decode warnings.
+fn needs_moderation_mutation_body(lexicon: &str) -> bool {
+    MODERATION_MUTATION_NSIDS.contains(&lexicon)
+        || matches!(
+            lexicon,
+            "com.atproto.repo.createRecord"
+                | "com.atproto.repo.deleteRecord"
+                | "com.atproto.repo.applyWrites"
+        )
+}
+
 async fn apply_moderation_mutation(
     state: &Arc<AppState>,
     session: &CatbirdSession,
     lexicon: &str,
     request_body: &[u8],
 ) -> anyhow::Result<()> {
+    if !needs_moderation_mutation_body(lexicon) {
+        return Ok(());
+    }
+
     let Some(push) = state.push.as_ref() else {
         return Ok(());
     };
@@ -4050,5 +4067,38 @@ mod create_only_repo_mutation_tests {
             "com.atproto.repo.applyWrites",
             br#"{"repo":"did:plc:alice","writes":[{"$type":"com.atproto.repo.applyWrites#delete","collection":"blue.catbird.labyrinth.mailboxKeys","rkey":"000000000001"}]}"#,
         ));
+    }
+}
+
+#[cfg(test)]
+mod moderation_mutation_filter_tests {
+    use super::{needs_moderation_mutation_body, MODERATION_MUTATION_NSIDS};
+
+    #[test]
+    fn skips_moderation_mutation_json_parsing_for_binary_and_non_moderation_lexicons() {
+        for skipped in [
+            "com.atproto.repo.uploadBlob",
+            "com.atproto.space.applyWrites",
+            "com.atproto.space.getBlob",
+            "com.atproto.repo.putRecord",
+            "app.bsky.feed.getTimeline",
+            "blue.catbird.chat.sendMessage",
+        ] {
+            assert!(
+                !needs_moderation_mutation_body(skipped),
+                "lexicon {skipped} must skip JSON moderation mutation parsing"
+            );
+        }
+
+        for checked in MODERATION_MUTATION_NSIDS.iter().copied().chain([
+            "com.atproto.repo.createRecord",
+            "com.atproto.repo.deleteRecord",
+            "com.atproto.repo.applyWrites",
+        ]) {
+            assert!(
+                needs_moderation_mutation_body(checked),
+                "lexicon {checked} must inspect JSON body for moderation push invalidation"
+            );
+        }
     }
 }

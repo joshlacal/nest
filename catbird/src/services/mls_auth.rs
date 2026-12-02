@@ -69,7 +69,9 @@ pub const CHAT_ENDPOINTS: &[&str] = &[
 
 /// Exact proxy body limit per procedure. The direct-request procedures mirror
 /// the delivery service's route limits (a 16 MiB signed publication bundle, a
-/// 64 KiB signed prepare/cancel); every other procedure keeps 10 MiB.
+/// 64 KiB signed prepare/cancel); `com.atproto.repo.uploadBlob` matches the
+/// 11 MiB route body limit so 10 MiB attachments plus AEAD overhead succeed;
+/// every other procedure keeps 10 MiB.
 pub fn proxy_body_limit(lexicon: &str) -> usize {
     match lexicon {
         "blue.catbird.chat.publishDirectRequest" | "blue.catbird.chat.publishDirectRequestKeys" => {
@@ -77,6 +79,7 @@ pub fn proxy_body_limit(lexicon: &str) -> usize {
         }
         "blue.catbird.chat.prepareDirectRequest"
         | "blue.catbird.chat.cancelDirectRequestPreparation" => 64 * 1024,
+        "com.atproto.repo.uploadBlob" => 11 * 1024 * 1024,
         _ => 10 * 1024 * 1024,
     }
 }
@@ -1330,6 +1333,14 @@ mod tests {
         assert_eq!(
             proxy_body_limit("blue.catbird.chat.sendMessage"),
             10 * 1024 * 1024
+        );
+        assert_eq!(
+            proxy_body_limit("com.atproto.repo.uploadBlob"),
+            11 * 1024 * 1024
+        );
+        assert!(
+            proxy_body_limit("com.atproto.repo.uploadBlob") >= 10 * 1024 * 1024 + 16,
+            "uploadBlob limit must fit 10 MiB plaintext plus AES-256-GCM tag overhead"
         );
     }
 
