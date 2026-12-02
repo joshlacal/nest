@@ -10,7 +10,9 @@ use uuid::Uuid;
 pub const MAX_ADDITIONAL_SCOPES: usize = 16;
 
 /// Maximum length of an individual scope string.
-/// 512 accommodates parameterized `space:` scopes (the Labyrinth mailbox scope is ~440 chars).
+/// Non-allowlisted scopes remain capped at 512 bytes; longer allowlisted parameterized `space:`
+/// scopes (such as `LABYRINTH_MAILBOX_SPACE_SCOPE`, ~582 chars) pass through via explicit
+/// `ALLOWLISTED_UPGRADE_SCOPES` membership.
 pub const MAX_SCOPE_LEN: usize = 512;
 
 /// Circle Space scope, in normalized form (params sorted, defaults omitted).
@@ -38,7 +40,7 @@ pub const MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE: &str =
 
 /// Labyrinth personal mailbox Space scope: record read/create/update/delete on the exact
 /// mailbox collections plus Space create/delete management (self authority).
-pub const LABYRINTH_MAILBOX_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
+pub const LABYRINTH_MAILBOX_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
 
 /// Labyrinth conversation Space scope: record read/create/update/delete on the exact
 /// conversation collections across any Space authority (`authority=*`).
@@ -221,6 +223,8 @@ mod tests {
     #[test]
     fn upgrade_start_request_accepts_exact_labyrinth_space_scopes_only() {
         let nonce = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF".to_string();
+        assert!(LABYRINTH_MAILBOX_SPACE_SCOPE
+            .contains("collection=blue.catbird.labyrinth.inviteLinkSecret"));
         let req = UpgradeStartRequest {
             additional_scopes: vec![
                 LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
@@ -233,6 +237,7 @@ mod tests {
 
         for retired in [
             "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
+            "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
             "space:blue.catbird.labyrinth.conversation?authority=*",
         ] {
             let req = UpgradeStartRequest {
@@ -339,11 +344,12 @@ mod tests {
         };
         assert!(!over_512.is_structurally_valid());
 
-        let arbitrary_531 = UpgradeStartRequest {
+        assert!(LABYRINTH_MAILBOX_SPACE_SCOPE.len() > MAX_SCOPE_LEN);
+        let arbitrary_mailbox_len = UpgradeStartRequest {
             additional_scopes: vec!["s".repeat(LABYRINTH_MAILBOX_SPACE_SCOPE.len())],
             browser_nonce: nonce.clone(),
         };
-        assert!(!arbitrary_531.is_structurally_valid());
+        assert!(!arbitrary_mailbox_len.is_structurally_valid());
 
         let allowlisted_mailbox = UpgradeStartRequest {
             additional_scopes: vec![

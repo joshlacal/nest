@@ -1868,6 +1868,24 @@ mod tests {
         assert!(max
             .iter()
             .any(|m| m == crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE));
+        assert!(max
+            .iter()
+            .any(|m| m == crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE));
+        assert!(crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE
+            .contains("collection=blue.catbird.labyrinth.inviteLinkSecret"));
+        assert_eq!(
+            crate::services::gateway_scope::Scope::parse(
+                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE
+            )
+            .expect("mailbox scope must parse")
+            .to_string_normalized(),
+            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE
+        );
+        // Live-safe default: initial sign-in stays legacy, and granular sign-in stays Space-free.
+        assert_eq!(default_initial_scopes(), legacy_initial_scopes());
+        assert!(!GRANULAR_INITIAL_SCOPES
+            .iter()
+            .any(|s| s.starts_with("space:")));
     }
 
     #[test]

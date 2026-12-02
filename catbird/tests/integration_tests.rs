@@ -92,10 +92,10 @@ mod tests {
         assert_eq!(proof_claims.ath, calculate_ath(token));
         assert_eq!(proof_claims.iat, now);
 
-        // 3. Verify the complete 36-procedure `blue.catbird.chat.authFull` registry,
+        // 3. Verify the complete 44-procedure `blue.catbird.chat.authFull` registry,
         //    including Wave-1b device approval, push gateway registration, Space relays,
-        //    and the delivery service's encrypted direct-request procedures.
-        assert_eq!(CHAT_ENDPOINTS.len(), 36);
+        //    encrypted direct-request procedures, and invite-link/join-request procedures.
+        assert_eq!(CHAT_ENDPOINTS.len(), 44);
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.acknowledgeEntries"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.approveDevice"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.registerPushGateway"));
@@ -103,7 +103,22 @@ mod tests {
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.relaySpaceRead"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.publishDirectRequest"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.getEntries"));
-        for retired in [
+        for invite_nsid in [
+            "blue.catbird.chat.createInviteLink",
+            "blue.catbird.chat.listInviteLinks",
+            "blue.catbird.chat.listJoinRequests",
+            "blue.catbird.chat.listOwnJoinRequests",
+            "blue.catbird.chat.redeemInviteLink",
+            "blue.catbird.chat.resolveJoinRequest",
+            "blue.catbird.chat.revokeInviteLink",
+            "blue.catbird.chat.withdrawJoinRequest",
+        ] {
+            assert!(
+                CHAT_ENDPOINTS.contains(&invite_nsid),
+                "authenticated invite-link chat NSID missing from CHAT_ENDPOINTS: {invite_nsid}"
+            );
+        }
+        for retired_or_non_auth_full in [
             "blue.catbird.chat.deleteBlob",
             "blue.catbird.chat.getBlob",
             "blue.catbird.chat.getBlobUsage",
@@ -111,10 +126,11 @@ mod tests {
             "blue.catbird.chat.uploadBlob",
             "blue.catbird.chat.updatePushToken",
             "blue.catbird.chat.subscribeEvents",
+            "blue.catbird.chat.getInviteLinkPreview",
         ] {
             assert!(
-                !CHAT_ENDPOINTS.contains(&retired),
-                "retired or WS-only chat NSID must not be in CHAT_ENDPOINTS: {retired}"
+                !CHAT_ENDPOINTS.contains(&retired_or_non_auth_full),
+                "retired, WS-only, or public unauthenticated chat NSID must not be in CHAT_ENDPOINTS: {retired_or_non_auth_full}"
             );
         }
     }

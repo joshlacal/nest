@@ -189,7 +189,7 @@ pub fn build_post_view(
     Ok(PostView {
         uri: aturi,
         cid: cid_val,
-        author: author_profile,
+        author: Box::new(author_profile),
         record: record_data,
         indexed_at: indexed_datetime(indexed_at)?,
         like_count: Some(like_count),
@@ -200,7 +200,7 @@ pub fn build_post_view(
         embed,
         labels: None,
         threadgate: None,
-        viewer,
+        viewer: viewer.map(Box::new),
         debug: None,
         extra_data: None,
     })
@@ -263,12 +263,12 @@ pub fn build_encrypted_post_view(
     Ok(EncryptedPostView {
         uri: aturi,
         cid: cid_val,
-        author: author_profile,
+        author: Box::new(author_profile),
         record,
         indexed_at: indexed_datetime(indexed_at)?,
         like_count: Some(like_count),
         reply_count: Some(reply_count),
-        viewer: viewer_state(viewer_like_uri),
+        viewer: viewer_state(viewer_like_uri).map(Box::new),
         extra_data: None,
     })
 }
@@ -502,7 +502,7 @@ pub async fn get_feed(
                 &state.config.circle_media_base_url,
             )?;
             FeedItemPost::FeedViewPost(Box::new(FeedViewPost {
-                post: post_view,
+                post: Box::new(post_view),
                 reply: None,
                 reason: None,
                 feed_context: None,

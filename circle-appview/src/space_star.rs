@@ -164,7 +164,7 @@ mod tests {
                 ("rev".to_owned(), Value::String(self.rev.clone())),
                 ("data".to_owned(), Value::Bytes(self.data.clone())),
             ]);
-            petrel_core::dagcbor::encode(&Value::Object(map))
+            petrel_core::dagcbor::encode(&Value::Object(map.into()))
         }
     }
 

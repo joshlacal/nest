@@ -360,13 +360,27 @@ mod tests {
         )
         .is_ok());
 
-        // Wire pin: petrel-spaces refuses any parameter beyond keyid, tag and alg
-        // (the previous verifier accepted `created`). Swan echoes only keyid and tag.
+        // Wire pin: petrel-spaces permits RFC 9421 non-negative integer `created` on
+        // response `Signature-Input` and refuses any parameter beyond keyid, tag, alg, and created.
         let params = format!(
             "(\"atproto-space-commit\";sf);tag=\"atproto-space-commit\";created=1700000000;keyid=\"{}\";alg=\"hmac-sha256\"",
             request.key_share
         );
         let headers = signed_headers(&request, &covered, "mac", Some(&params));
+        assert!(verify_commit(
+            &commit,
+            commit.space.as_str(),
+            commit.repo.as_str(),
+            &request,
+            &headers
+        )
+        .is_ok());
+
+        let unknown_params = format!(
+            "(\"atproto-space-commit\";sf);tag=\"atproto-space-commit\";nonce=\"unexpected\";keyid=\"{}\";alg=\"hmac-sha256\"",
+            request.key_share
+        );
+        let headers = signed_headers(&request, &covered, "mac", Some(&unknown_params));
         assert!(verify_commit(
             &commit,
             commit.space.as_str(),

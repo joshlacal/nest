@@ -1900,7 +1900,7 @@ impl ScenarioRunner {
             facets: None,
             labels: None,
             langs: None,
-            reply: Some(ReplyRef {
+            reply: Some(Box::new(ReplyRef {
                 parent: StrongRef {
                     cid: Cid::parse(post_cid.as_str()).unwrap(),
                     uri: AtUri::parse(post_uri.clone()).unwrap(),
@@ -1912,7 +1912,7 @@ impl ScenarioRunner {
                     extra_data: None,
                 },
                 extra_data: None,
-            }),
+            })),
             tags: None,
             text: reply_text.clone(),
             extra_data: None,
@@ -2394,7 +2394,7 @@ impl ScenarioRunner {
             facets: None,
             labels: None,
             langs: None,
-            reply: Some(ReplyRef {
+            reply: Some(Box::new(ReplyRef {
                 parent: StrongRef {
                     cid: Cid::parse(post_cid.as_str()).unwrap(),
                     uri: AtUri::parse(post_uri.clone()).unwrap(),
@@ -2406,7 +2406,7 @@ impl ScenarioRunner {
                     extra_data: None,
                 },
                 extra_data: None,
-            }),
+            })),
             tags: None,
             text: "unauthorized dave intrusion reply".into(),
             extra_data: None,
@@ -2774,7 +2774,7 @@ impl ScenarioRunner {
             facets: None,
             labels: None,
             langs: None,
-            reply: Some(ReplyRef {
+            reply: Some(Box::new(ReplyRef {
                 parent: StrongRef {
                     cid: Cid::parse(post_cid.as_str()).unwrap(),
                     uri: AtUri::parse(post_uri.clone()).unwrap(),
@@ -2786,7 +2786,7 @@ impl ScenarioRunner {
                     extra_data: None,
                 },
                 extra_data: None,
-            }),
+            })),
             tags: None,
             text: "unauthorized bob post-revocation reply".into(),
             extra_data: None,
