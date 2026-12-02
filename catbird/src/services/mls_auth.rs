@@ -1,17 +1,15 @@
-//! MLS and Clean-Chat Service Authentication
+//! Clean-Chat Service Authentication
 //!
-//! Handles service auth tokens for Gateway → Delivery Service communication.
-//! Supports both:
-//! - Clean-chat (`blue.catbird.chat.*`, every delivery-service procedure): PDS-issued user service auth tokens (Bearer)
-//!   and direct Delivery Service routing.
-//! - Legacy MLS (`blue.catbird.mlsChat.*`): Gateway-issued ES256 service tokens (Bearer)
-//!   and direct Delivery Service routing.
+//! Handles PDS-issued user service auth tokens (Bearer) and direct Delivery Service
+//! routing for clean-chat (`blue.catbird.chat.*`) procedures. Legacy gateway-delegated
+//! `sub` JWT minting has been retired so the gateway never issues cross-subject tokens.
 use super::atproto_client::MAX_RESPONSE_SIZE;
 use crate::config::AppState;
 use crate::error::{AppError, AppResult};
 use crate::models::CatbirdSession;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+#[cfg(test)]
 use chrono::Utc;
 use futures_util::StreamExt;
 use p256::ecdsa::{
@@ -21,7 +19,6 @@ use p256::ecdsa::{
 use p256::pkcs8::DecodePrivateKey;
 use p256::EncodedPoint;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -442,76 +439,8 @@ impl MlsAuthService {
         }
     }
 
-    /// Generate legacy v1 service auth token for MLS requests (Bearer auth)
-    pub fn generate_service_token(
-        &self,
-        session: &CatbirdSession,
-        lexicon: &str,
-    ) -> AppResult<String> {
-        let gateway_did = self
-            .state
-            .config
-            .mls
-            .gateway_did
-            .as_ref()
-            .ok_or_else(|| AppError::Config("MLS gateway_did not configured".into()))?;
-
-        let now = Utc::now().timestamp();
-
-        let claims = json!({
-            "iss": gateway_did,
-            "sub": session.did,
-            "aud": self.state.config.mls.service_did,
-            "exp": now + 120,
-            "iat": now,
-            "lxm": lexicon,
-            "jti": Uuid::new_v4().hyphenated().to_string(),
-        });
-
-        let key_store = self
-            .state
-            .key_store
-            .as_ref()
-            .ok_or_else(|| AppError::Config("KeyStore not configured".into()))?;
-        let active_key = key_store.active_key();
-        let signing_key = SigningKey::from(&active_key.secret_key);
-
-        self.sign_jwt_with_kid(&claims, &signing_key, &active_key.kid)
-    }
-
-    /// Sign a JWT with ES256 and include kid in header
-    fn sign_jwt_with_kid(
-        &self,
-        claims: &serde_json::Value,
-        signing_key: &SigningKey,
-        kid: &str,
-    ) -> AppResult<String> {
-        let header = json!({
-            "alg": "ES256",
-            "typ": "JWT",
-            "kid": kid
-        });
-
-        let encoded_header = URL_SAFE_NO_PAD.encode(
-            serde_json::to_string(&header)
-                .map_err(|e| AppError::Internal(e.to_string()))?
-                .as_bytes(),
-        );
-        let encoded_payload = URL_SAFE_NO_PAD.encode(
-            serde_json::to_string(claims)
-                .map_err(|e| AppError::Internal(e.to_string()))?
-                .as_bytes(),
-        );
-
-        let signing_input = format!("{}.{}", encoded_header, encoded_payload);
-
-        let signature: Signature = signing_key.sign(signing_input.as_bytes());
-        let encoded_signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
-
-        Ok(format!("{}.{}", signing_input, encoded_signature))
-    }
-
-    /// Make an authenticated request to the MLS/Chat delivery service
+    /// Make an authenticated request to the clean-chat delivery service.
+    /// Rejects non-clean-chat lexicons rather than minting legacy gateway-delegated JWTs.
     pub async fn proxy_request(
         &self,
         session: &CatbirdSession,
@@ -534,69 +463,10 @@ impl MlsAuthService {
             )
             .await
         } else {
-            self.proxy_v1_request(session, method, lexicon, query_string, body, content_type)
-                .await
+            Err(AppError::BadRequest(format!(
+                "Unsupported MLS lexicon for direct delivery-service routing: {lexicon}"
+            )))
         }
-    }
-
-    /// Make a legacy v1 authenticated request to the MLS service (Authorization: Bearer)
-    async fn proxy_v1_request(
-        &self,
-        session: &CatbirdSession,
-        method: reqwest::Method,
-        lexicon: &str,
-        query_string: Option<&str>,
-        body: Option<bytes::Bytes>,
-        content_type: Option<&str>,
-    ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
-        let service_url = self
-            .service_url()
-            .ok_or_else(|| AppError::Config("MLS service_url not configured".into()))?;
-
-        let url = if let Some(qs) = query_string {
-            format!(
-                "{}/xrpc/{}?{}",
-                service_url.trim_end_matches('/'),
-                lexicon,
-                qs
-            )
-        } else {
-            format!("{}/xrpc/{}", service_url.trim_end_matches('/'), lexicon)
-        };
-
-        let token = self.generate_service_token(session, lexicon)?;
-
-        let mut request = self
-            .state
-            .http_client
-            .request(method, &url)
-            .header("Authorization", format!("Bearer {}", token));
-
-        if let Some(ct) = content_type {
-            request = request.header("Content-Type", ct);
-        }
-
-        if let Some(b) = body {
-            request = request.body(b);
-        }
-
-        let response = request
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("MLS request failed: {}", e)))?;
-
-        let (status, headers, body) = self
-            .read_bounded_mls_response(session, response, "MLS")
-            .await?;
-
-        tracing::debug!(
-            lexicon = %lexicon,
-            status = %status,
-            body_len = %body.len(),
-            "MLS direct proxy response"
-        );
-
-        Ok((status, headers, body))
     }
 
     async fn read_bounded_mls_response(
@@ -1416,6 +1286,19 @@ mod tests {
                 !MlsAuthService::is_v1_mls_lexicon(endpoint),
                 "Endpoint {endpoint} must NOT be recognized by is_v1_mls_lexicon"
             );
+        }
+
+        // Delivery-service S2S / federation admin endpoints must never be routed via gateway
+        for ds_endpoint in [
+            "blue.catbird.mlsDS.getFederationPeers",
+            "blue.catbird.mlsDS.upsertFederationPeer",
+            "blue.catbird.mlsDS.deleteFederationPeer",
+            "blue.catbird.mlsDS.getFederationMode",
+            "blue.catbird.mlsDS.setFederationMode",
+        ] {
+            assert!(!MlsAuthService::is_mls_lexicon(ds_endpoint));
+            assert!(!MlsAuthService::is_clean_chat_lexicon(ds_endpoint));
+            assert!(!MlsAuthService::is_v1_mls_lexicon(ds_endpoint));
         }
 
         // Non-MLS endpoints
