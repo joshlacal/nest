@@ -1883,7 +1883,7 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
                         handle: Handle::parse("alice.mock").unwrap(),
                         display_name: Some(String::from("Alice Mock")),
                         avatar: Some(Uri::parse("https://cdn.bsky.app/avatar.jpg").unwrap()),
-                        associated: Some(ProfileAssociated {
+                        associated: Some(Box::new(ProfileAssociated {
                             chat: None,
                             feedgens: None,
                             labeler: None,
@@ -1892,7 +1892,7 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
                             activity_subscription: None,
                             germ: None,
                             extra_data: None,
-                        }),
+                        })),
                         banner: None,
                         created_at: circle_appview::datetime::from_utc(Utc::now()),
                         debug: None,

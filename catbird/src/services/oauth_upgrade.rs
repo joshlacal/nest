@@ -363,6 +363,7 @@ fn known_space_lexicon_collections(space_nsid: &str) -> Option<&'static [&'stati
             "blue.catbird.labyrinth.device",
             "blue.catbird.labyrinth.epoch",
             "blue.catbird.labyrinth.epochMember",
+            "blue.catbird.labyrinth.inviteLinkSecret",
             "blue.catbird.labyrinth.otcSession",
             "blue.catbird.labyrinth.ownerBatch",
             "blue.catbird.labyrinth.readState",

@@ -646,6 +646,34 @@ mod tests {
 
     /// Pins the Circle AppView endpoints the gateway will mint tokens for and proxy. Every
     /// authenticated `blue.catbird.circle.*` route the AppView serves must be here.
+    #[tokio::test]
+    async fn validates_authenticated_invite_link_lexicons_and_rejects_public_preview() {
+        let provider = ServiceAuthProvider::new(test_state().await);
+        for nsid in [
+            "blue.catbird.chat.createInviteLink",
+            "blue.catbird.chat.listInviteLinks",
+            "blue.catbird.chat.listJoinRequests",
+            "blue.catbird.chat.listOwnJoinRequests",
+            "blue.catbird.chat.redeemInviteLink",
+            "blue.catbird.chat.resolveJoinRequest",
+            "blue.catbird.chat.revokeInviteLink",
+            "blue.catbird.chat.withdrawJoinRequest",
+        ] {
+            provider
+                .validate_audience_and_lexicon(MLS_APPVIEW_SERVICE_REF, nsid)
+                .unwrap_or_else(|e| panic!("{nsid} must be allowed for MLS service auth: {e:?}"));
+        }
+        assert!(
+            provider
+                .validate_audience_and_lexicon(
+                    MLS_APPVIEW_SERVICE_REF,
+                    "blue.catbird.chat.getInviteLinkPreview"
+                )
+                .is_err(),
+            "public unauthenticated getInviteLinkPreview must not mint PDS service auth"
+        );
+    }
+
     #[test]
     fn circle_endpoint_list_is_pinned() {
         assert_eq!(

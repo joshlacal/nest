@@ -205,7 +205,7 @@ pub async fn list_notifications(
 
         notifications.push(Notification {
             id: notif_id.to_string(),
-            actor: actor_profile,
+            actor: Box::new(actor_profile),
             circle: circle_summary,
             reason,
             subject: subject_at_uri,

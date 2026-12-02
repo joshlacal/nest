@@ -3293,7 +3293,22 @@ dependencies = [
 
 [[package]]
 name = "petrel"
-version = "0.0.0"
+version = "0.1.0"
+dependencies = [
+ "petrel-atproto",
+]
+
+[[package]]
+name = "petrel-api"
+version = "0.1.0"
+dependencies = [
+ "petrel-core",
+ "serde",
+]
+
+[[package]]
+name = "petrel-atproto"
+version = "0.1.0"
 dependencies = [
  "async-lock",
  "base64 0.22.1",
@@ -3324,14 +3339,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "petrel-api"
-version = "0.0.0"
-dependencies = [
- "petrel-core",
- "serde",
-]
-
-[[package]]
 name = "petrel-catbird"
 version = "0.0.0"
 dependencies = [
@@ -3342,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "petrel-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -3355,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "petrel-crypto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-lock",
  "base64 0.22.1",
@@ -3366,6 +3373,7 @@ dependencies = [
  "k256 0.14.0",
  "p256 0.14.0",
  "petrel-core",
+ "primeorder 0.14.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3377,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "petrel-oauth-scopes"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3555,6 +3563,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve 0.14.3",
+ "once_cell",
  "primefield",
  "serdect 0.4.3",
  "wnaf",
