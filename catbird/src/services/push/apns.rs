@@ -58,6 +58,25 @@ impl PayloadLike for NotificationPayload<'_> {
     }
 }
 
+/// The bird's call for this kind of push: a sound file bundled with the app
+/// (Catbird `Core/Settings/PushNotificationSound.swift`; keep the two lists the
+/// same). iOS plays its default sound when the installed build does not have
+/// the named file, so builds older than the sounds are unaffected.
+fn sound_for(notification: &ApnsNotification) -> &'static str {
+    if notification.custom_data.get("type").map(String::as_str) == Some("chat_message") {
+        return "bird-notify-message.wav";
+    }
+    match notification.custom_data.get("reason").map(String::as_str) {
+        Some("like" | "via_like") => "bird-notify-like.wav",
+        Some("repost" | "via_repost") => "bird-notify-repost.wav",
+        Some("follow") => "bird-notify-follow.wav",
+        Some("reply" | "mention" | "quote") => "bird-notify-reply.wav",
+        // Someone the reader subscribed to posted or replied.
+        Some("activity_post" | "activity_reply") => "bird-notify-post.wav",
+        _ => "default",
+    }
+}
+
 fn build_payload<'a>(
     topic: &'a str,
     registration: &'a RegistrationRow,
@@ -71,7 +90,7 @@ fn build_payload<'a>(
     let mut builder = DefaultNotificationBuilder::new()
         .set_title(&notification.title)
         .set_body(&notification.body)
-        .set_sound("default");
+        .set_sound(sound_for(notification));
 
     if notification.mutable_content {
         builder = builder.set_mutable_content();
@@ -355,7 +374,7 @@ mod tests {
             json["aps"],
             serde_json::json!({
                 "alert": { "title": "New Message", "body": "You have a new message" },
-                "sound": "default",
+                "sound": "bird-notify-message.wav",
                 "category": "CHAT_MESSAGE",
                 "mutable-content": 1,
                 "thread-id": "chat:account-hash:conversation-1"
@@ -421,9 +440,50 @@ mod tests {
         assert!(payload.options.apns_collapse_id.is_none());
         let json = serde_json::to_value(payload).unwrap();
         assert_eq!(json["aps"]["alert"]["body"], "Someone liked your post");
+        assert_eq!(json["aps"]["sound"], "bird-notify-like.wav");
         assert!(json["aps"].get("category").is_none());
         assert!(json["aps"].get("thread-id").is_none());
         assert_ne!(json["aps"]["mutable-content"], 1);
+    }
+
+    #[test]
+    fn each_kind_of_push_names_its_own_bird_call() {
+        let sound = |key: &str, value: &str| {
+            let registration = registration();
+            let notification = ApnsNotification {
+                title: "Title".to_string(),
+                body: "Body".to_string(),
+                user_did: registration.did.clone(),
+                custom_data: HashMap::from([(key.to_string(), value.to_string())]),
+                mutable_content: false,
+                thread_id: None,
+            };
+            let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
+            serde_json::to_value(payload).unwrap()["aps"]["sound"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // The names are files in the app bundle; Catbird's PushNotificationSoundTests
+        // holds the same list.
+        for (reason, expected) in [
+            ("like", "bird-notify-like.wav"),
+            ("via_like", "bird-notify-like.wav"),
+            ("repost", "bird-notify-repost.wav"),
+            ("via_repost", "bird-notify-repost.wav"),
+            ("follow", "bird-notify-follow.wav"),
+            ("reply", "bird-notify-reply.wav"),
+            ("mention", "bird-notify-reply.wav"),
+            ("quote", "bird-notify-reply.wav"),
+            ("activity_post", "bird-notify-post.wav"),
+            ("activity_reply", "bird-notify-post.wav"),
+        ] {
+            assert_eq!(sound("reason", reason), expected, "{reason}");
+        }
+        assert_eq!(sound("type", "chat_message"), "bird-notify-message.wav");
+        // A kind this table does not know keeps the system sound.
+        assert_eq!(sound("reason", "starterpack-joined"), "default");
     }
 
     #[test]
