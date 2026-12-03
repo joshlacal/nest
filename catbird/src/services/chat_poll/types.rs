@@ -137,10 +137,11 @@ pub fn chat_push_preview(text: Option<&str>) -> String {
 
 /// Push event passed from poller to the durable queue.
 ///
-/// `message_text` is the alert preview. It lives in the queue row only until
-/// the push is handed to Apple (the row is deleted), the row is held, or
-/// `CHAT_TEXT_RETENTION_SECS` pass, whichever comes first; see
-/// `push::queue`. It must never be logged: `Debug` leaves it out.
+/// `message_text` is the alert preview, in memory only. The queue never
+/// writes it to the database in the clear: `push::queue` stores it sealed
+/// (`push::chat_text_seal`) and erases even that when the push is handed to
+/// Apple, the row is held, or `CHAT_TEXT_RETENTION_SECS` pass. It must never
+/// be logged: `Debug` leaves it out.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatPushEvent {

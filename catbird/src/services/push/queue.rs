@@ -5,7 +5,7 @@ use sqlx::{PgConnection, Pool, Postgres, Row};
 use super::types::{QueueRow, RegistrationRow};
 use crate::services::chat_poll::types::ChatPushEvent;
 
-/// How long a queued chat push may keep its message text while it waits or
+/// How long a queued chat push may keep its sealed preview while it waits or
 /// retries. A push normally leaves within seconds and its row is deleted.
 pub const CHAT_TEXT_RETENTION_SECS: i64 = 300;
 
@@ -19,12 +19,19 @@ pub async fn enqueue_chat_tx(
     anyhow::ensure!(event.auth_generation > 0, "invalid push auth generation");
     let event_timestamp = chrono::DateTime::parse_from_rfc3339(&event.sent_at)?.timestamp();
     let dedupe_key = event.dedupe_key();
-    // The preview rides in the row until the push is sent (row deleted), the
-    // row is held, or `CHAT_TEXT_RETENTION_SECS` pass. Never more than the
-    // alert shows.
+    // Message text is never written to the database in the clear. The row
+    // carries the preview sealed with a key this process holds only in memory
+    // (`chat_text_seal`), until the push is sent (row deleted), the row is
+    // held, or `CHAT_TEXT_RETENTION_SECS` pass.
     let mut persisted = event.clone();
-    persisted.message_text =
-        crate::services::chat_poll::types::chat_push_preview(Some(&event.message_text));
+    persisted.message_text.clear();
+    let mut record = serde_json::to_value(persisted)?;
+    let preview = crate::services::chat_poll::types::chat_push_preview(Some(&event.message_text));
+    if let Some(sealed) =
+        super::chat_text_seal::seal(&preview, &event.recipient_did, &event.message_id)
+    {
+        record[super::chat_text_seal::SEALED_TEXT_KEY] = Value::String(sealed);
+    }
     let inserted = sqlx::query(
         "INSERT INTO push_event_receipts(dedupe_key, recipient_did, auth_generation) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
     )
@@ -46,7 +53,7 @@ pub async fn enqueue_chat_tx(
     .bind(&event.recipient_did)
     .bind(&event.sender_did)
     .bind(&event.message_id)
-    .bind(serde_json::to_value(persisted)?)
+    .bind(record)
     .bind(event_timestamp)
     .bind(&dedupe_key)
     .bind(delay_secs.max(0) as f64)
@@ -122,16 +129,16 @@ impl PushQueue {
         Ok(rows)
     }
 
-    /// Erase the message text from chat rows that have waited longer than
+    /// Erase the sealed preview from chat rows that have waited longer than
     /// `CHAT_TEXT_RETENTION_SECS`. A push that is still retrying after that is
     /// delivered without a preview. Returns the number of rows changed.
     pub async fn scrub_stale_chat_text(&self) -> Result<u64> {
         let result = sqlx::query(
             r#"
             UPDATE push_event_queue
-            SET event_record_json = event_record_json - 'messageText'
+            SET event_record_json = event_record_json - 'sealedText'
             WHERE notification_type = 'chat_message'
-              AND COALESCE(event_record_json->>'messageText', '') <> ''
+              AND jsonb_exists(event_record_json, 'sealedText')
               AND created_at < NOW() - make_interval(secs => $1)
             "#,
         )
@@ -351,7 +358,7 @@ impl PushQueue {
         let changed = sqlx::query(r#"
             WITH held AS (
                 UPDATE push_event_queue SET delivery_hold_reason=$4, last_error=$4,
-                    event_record_json = event_record_json - 'messageText',
+                    event_record_json = event_record_json - 'sealedText',
                     leased_until=NULL, lease_token=NULL, lease_version=lease_version+1, updated_at=NOW()
                 WHERE id=$1 AND lease_token=$2 AND lease_version=$3 AND leased_until >= NOW()
                 RETURNING dedupe_key,recipient_did,auth_generation

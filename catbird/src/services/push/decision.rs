@@ -266,12 +266,19 @@ fn build_chat_notification(row: &QueueRow, actor_label: Option<&str>) -> ApnsNot
     };
     let convo_id = field("convoId");
     let message_id = field("messageId");
-    // The preview. It is absent once the queue has erased it (a held or
-    // long-retried row), and the alert then says only that a message arrived.
+    // The preview, sealed in the row by this process. It does not open after a
+    // restart, and it is gone once the queue has erased it (a held or
+    // long-retried row); the alert then says only that a message arrived.
+    let preview = super::chat_text_seal::open(
+        field(super::chat_text_seal::SEALED_TEXT_KEY),
+        &row.recipient_did,
+        message_id,
+    )
+    .unwrap_or_default();
     let words = alert_words(
         "chat_message",
         actor_label.unwrap_or("New message"),
-        field("messageText"),
+        &preview,
         None,
     );
 
@@ -423,7 +430,8 @@ mod tests {
         row.event_record_json = json!({
             "convoId": "conversation-1",
             "messageId": "message-1",
-            "messageText": "see you at six",
+            "sealedText": super::super::chat_text_seal::seal("see you at six", "did:plc:recipient", "message-1"),
+            "messageText": "a key the chat alert never reads",
             "text": "a key the chat alert never reads",
             "recipientDid": "did:plc:untrusted-event-recipient",
             "senderDid": "did:plc:untrusted-event-sender"
@@ -453,6 +461,17 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_sealed_for_another_row_is_not_shown() {
+        let mut row = queue_row("chat_message");
+        row.event_record_json = json!({
+            "convoId": "c", "messageId": "m",
+            "sealedText": super::super::chat_text_seal::seal("not yours", "did:plc:someone-else", "m")
+        });
+        let notification = build_chat_notification(&row, Some("Alice"));
+        assert_eq!(notification.body, "Sent you a message");
+    }
+
+    #[test]
     fn chat_notification_without_text_says_only_that_a_message_arrived() {
         // An image-only message, or a row whose text the queue has erased.
         let mut row = queue_row("chat_message");
@@ -475,7 +494,8 @@ mod tests {
     fn chat_preview_is_cut_to_what_the_alert_shows() {
         let mut row = queue_row("chat_message");
         row.event_record_json = json!({
-            "convoId": "c", "messageId": "m", "messageText": "é".repeat(500)
+            "convoId": "c", "messageId": "m",
+            "sealedText": super::super::chat_text_seal::seal(&"é".repeat(500), &row.recipient_did, "m")
         });
         let notification = build_chat_notification(&row, Some("Alice"));
         assert_eq!(notification.body.chars().count(), ALERT_TEXT_MAX_CHARS);
@@ -557,8 +577,7 @@ mod tests {
     #[test]
     fn debug_output_never_carries_text() {
         let mut row = queue_row("chat_message");
-        row.event_record_json =
-            json!({ "convoId": "c", "messageId": "m", "messageText": "sekrit words" });
+        row.event_record_json = json!({ "convoId": "c", "messageId": "m", "sealedText": super::super::chat_text_seal::seal("sekrit words", &row.recipient_did, "m") });
         let notification = build_chat_notification(&row, Some("Alice"));
         assert!(!format!("{row:?}").contains("sekrit"));
         assert!(!format!("{notification:?}").contains("sekrit"));

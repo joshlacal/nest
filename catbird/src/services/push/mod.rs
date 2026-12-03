@@ -1,4 +1,5 @@
 pub mod apns;
+pub mod chat_text_seal;
 pub mod decision;
 pub mod delivery_service_declaration;
 #[cfg(test)]

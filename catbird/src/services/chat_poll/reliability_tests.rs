@@ -149,10 +149,12 @@ async fn poller_duplicate_reordered_pages_keep_distinct_events_once() {
             .fetch_all(&db.pool)
             .await
             .unwrap();
-    // The preview waits in the row until the push is sent; push::queue erases it.
+    // Message text never reaches the database in the clear; the preview is sealed.
+    assert!(records.iter().all(|r| r["messageText"] == ""));
     assert!(records
         .iter()
-        .all(|r| r["messageText"] == "fixture preview text"));
+        .all(|r| !r.to_string().contains("fixture preview")));
+    assert!(records.iter().all(|r| r["sealedText"].is_string()));
     assert!(records.iter().all(|r| r["logRev"].as_str().is_some()));
     db.finish().await;
 }
@@ -1087,7 +1089,7 @@ async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
         let pool = db.pool.clone();
         async move {
             sqlx::query_scalar::<_, Option<String>>(
-                "SELECT event_record_json->>'messageText' FROM push_event_queue \
+                "SELECT event_record_json->>'sealedText' FROM push_event_queue \
                  WHERE event_record_json->>'messageId' = $1",
             )
             .bind(message_id)
@@ -1096,8 +1098,13 @@ async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
             .unwrap()
         }
     };
+    let opened = |sealed: Option<String>, message_id: &str| {
+        sealed.and_then(|s| {
+            crate::services::push::chat_text_seal::open(&s, "did:plc:localpollfixture", message_id)
+        })
+    };
     assert_eq!(
-        text_of("held").await.as_deref(),
+        opened(text_of("held").await, "held").as_deref(),
         Some("fixture preview text")
     );
 
@@ -1117,7 +1124,7 @@ async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
     assert_eq!(queue.scrub_stale_chat_text().await.unwrap(), 0);
     assert_eq!(text_of("stale").await, None);
     assert_eq!(
-        text_of("fresh").await.as_deref(),
+        opened(text_of("fresh").await, "fresh").as_deref(),
         Some("fixture preview text")
     );
 
@@ -1137,7 +1144,8 @@ async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
         .await
         .unwrap());
     let record = queue.push_snapshot(held.id).await.unwrap().unwrap();
-    assert!(record.get("messageText").is_none());
+    assert!(record.get("sealedText").is_none());
+    assert!(!record.to_string().contains("fixture preview"));
     assert_eq!(record["messageId"], "held");
     assert_eq!(record["convoId"], "convo");
     let reason: Option<String> =
@@ -1148,7 +1156,7 @@ async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
             .unwrap();
     assert_eq!(reason.as_deref(), Some("stale_chat_alert_requires_review"));
     assert_eq!(
-        text_of("fresh").await.as_deref(),
+        opened(text_of("fresh").await, "fresh").as_deref(),
         Some("fixture preview text")
     );
     db.finish().await;
