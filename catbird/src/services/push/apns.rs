@@ -17,7 +17,18 @@ use crate::config::ApnsConfig;
 
 use super::types::RegistrationRow;
 
-#[derive(Debug, Clone)]
+// The title, body and custom data can hold post or message text, so `Debug`
+// leaves them out.
+impl std::fmt::Debug for ApnsNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApnsNotification")
+            .field("user_did", &self.user_did)
+            .field("mutable_content", &self.mutable_content)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct ApnsNotification {
     pub title: String,
     pub body: String,
@@ -29,7 +40,7 @@ pub struct ApnsNotification {
 
 // a2 0.10's APS model has no thread-id field. Extend it at the standard aps
 // location so grouping still works when the notification extension cannot run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 struct NotificationAps<'a> {
     #[serde(flatten)]
     content: APS<'a>,
@@ -37,7 +48,7 @@ struct NotificationAps<'a> {
     thread_id: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 struct NotificationPayload<'a> {
     #[serde(skip)]
     options: NotificationOptions<'a>,
@@ -46,6 +57,14 @@ struct NotificationPayload<'a> {
     aps: NotificationAps<'a>,
     #[serde(flatten)]
     data: BTreeMap<&'a str, Value>,
+}
+
+// a2 requires `Debug`. The payload holds the alert text, so print none of it.
+impl std::fmt::Debug for NotificationPayload<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationPayload")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PayloadLike for NotificationPayload<'_> {

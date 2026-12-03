@@ -5,6 +5,10 @@ use sqlx::{PgConnection, Pool, Postgres, Row};
 use super::types::{QueueRow, RegistrationRow};
 use crate::services::chat_poll::types::ChatPushEvent;
 
+/// How long a queued chat push may keep its message text while it waits or
+/// retries. A push normally leaves within seconds and its row is deleted.
+pub const CHAT_TEXT_RETENTION_SECS: i64 = 300;
+
 /// Caller must keep this connection in the same transaction as cursor/watermark
 /// advancement. The identity and queue insert commit together or neither does.
 pub async fn enqueue_chat_tx(
@@ -15,8 +19,12 @@ pub async fn enqueue_chat_tx(
     anyhow::ensure!(event.auth_generation > 0, "invalid push auth generation");
     let event_timestamp = chrono::DateTime::parse_from_rfc3339(&event.sent_at)?.timestamp();
     let dedupe_key = event.dedupe_key();
+    // The preview rides in the row until the push is sent (row deleted), the
+    // row is held, or `CHAT_TEXT_RETENTION_SECS` pass. Never more than the
+    // alert shows.
     let mut persisted = event.clone();
-    persisted.message_text.clear();
+    persisted.message_text =
+        crate::services::chat_poll::types::chat_push_preview(Some(&event.message_text));
     let inserted = sqlx::query(
         "INSERT INTO push_event_receipts(dedupe_key, recipient_did, auth_generation) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
     )
@@ -112,6 +120,26 @@ impl PushQueue {
         .await?;
 
         Ok(rows)
+    }
+
+    /// Erase the message text from chat rows that have waited longer than
+    /// `CHAT_TEXT_RETENTION_SECS`. A push that is still retrying after that is
+    /// delivered without a preview. Returns the number of rows changed.
+    pub async fn scrub_stale_chat_text(&self) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            UPDATE push_event_queue
+            SET event_record_json = event_record_json - 'messageText'
+            WHERE notification_type = 'chat_message'
+              AND COALESCE(event_record_json->>'messageText', '') <> ''
+              AND created_at < NOW() - make_interval(secs => $1)
+            "#,
+        )
+        .bind(CHAT_TEXT_RETENTION_SECS as f64)
+        .execute(&self.db_pool)
+        .await?;
+
+        Ok(result.rows_affected())
     }
 
     /// Delete all queued events for accounts whose auth has been revoked.
@@ -312,6 +340,7 @@ impl PushQueue {
     }
 
     /// Held rows are durable operator-visible work, never automatically retried.
+    /// A held chat row keeps its routing and loses its message text.
     pub async fn hold_fenced(
         &self,
         id: i64,
@@ -322,6 +351,7 @@ impl PushQueue {
         let changed = sqlx::query(r#"
             WITH held AS (
                 UPDATE push_event_queue SET delivery_hold_reason=$4, last_error=$4,
+                    event_record_json = event_record_json - 'messageText',
                     leased_until=NULL, lease_token=NULL, lease_version=lease_version+1, updated_at=NOW()
                 WHERE id=$1 AND lease_token=$2 AND lease_version=$3 AND leased_until >= NOW()
                 RETURNING dedupe_key,recipient_did,auth_generation

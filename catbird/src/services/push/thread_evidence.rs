@@ -36,6 +36,9 @@ pub struct ThreadEvidence {
     relevant_uri: String,
     root_uri: String,
     muted: bool,
+    /// The text of the post that was liked or reposted, for the alert. Held in
+    /// memory for this one delivery; never stored and never logged.
+    subject_text: Option<String>,
     observed_at: Instant,
 }
 
@@ -54,6 +57,11 @@ impl ThreadEvidence {
     }
     pub fn root_uri(&self) -> &str {
         &self.root_uri
+    }
+    /// The liked or reposted post's text, when this push is about one and the
+    /// post has text.
+    pub fn subject_text(&self) -> Option<&str> {
+        self.subject_text.as_deref()
     }
     pub fn relevant_uri(&self) -> &str {
         &self.relevant_uri
@@ -188,6 +196,16 @@ fn validate_post_uri(uri: &str) -> Result<()> {
 struct PostProof {
     root_uri: String,
     muted: bool,
+    text: String,
+}
+
+/// Whether the post this push is about is the thing acted on (a like or a
+/// repost), so its text belongs in the alert as a quotation.
+fn alert_quotes_subject(notification_type: &str) -> bool {
+    matches!(
+        notification_type,
+        "like" | "via_like" | "repost" | "via_repost"
+    )
 }
 
 fn parse_post_proof(body: &[u8], requested: &str) -> Result<PostProof> {
@@ -236,9 +254,16 @@ fn parse_post_proof(body: &[u8], requested: &str) -> Result<PostProof> {
             .ok_or_else(|| anyhow!("thread_evidence_reply_root"))?,
     };
     validate_post_uri(root)?;
+    let text = record
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     Ok(PostProof {
         root_uri: root.to_owned(),
         muted,
+        text,
     })
 }
 
@@ -333,6 +358,8 @@ async fn resolve_inner(state: &Arc<AppState>, row: &QueueRow) -> Result<ThreadEv
         relevant_uri,
         root_uri: proof.root_uri,
         muted: proof.muted,
+        subject_text: (alert_quotes_subject(&row.notification_type) && !proof.text.is_empty())
+            .then_some(proof.text),
         observed_at,
     })
 }
@@ -384,6 +411,20 @@ mod tests {
     }
     fn parse(value: Value) -> Result<PostProof> {
         parse_post_proof(value.to_string().as_bytes(), SUBJECT)
+    }
+
+    #[test]
+    fn the_post_text_is_read_and_only_likes_and_reposts_quote_it() {
+        assert_eq!(parse(post(json!(false), false)).unwrap().text, "synthetic");
+        let mut untexted = post(json!(false), false);
+        untexted["posts"][0]["record"]["text"] = json!("   ");
+        assert_eq!(parse(untexted).unwrap().text, "");
+        for kind in ["like", "via_like", "repost", "via_repost"] {
+            assert!(alert_quotes_subject(kind));
+        }
+        for kind in ["reply", "mention", "quote", "activity_post", "follow"] {
+            assert!(!alert_quotes_subject(kind));
+        }
     }
 
     #[test]
@@ -481,6 +522,7 @@ mod tests {
             relevant_uri: SUBJECT.into(),
             root_uri: ROOT.into(),
             muted: false,
+            subject_text: None,
             observed_at: Instant::now(),
         };
         assert!(proof.matches(&event, 7, 3));

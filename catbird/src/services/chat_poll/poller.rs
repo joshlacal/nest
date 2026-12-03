@@ -1176,7 +1176,7 @@ async fn persist_log_page_with_multiplier(
                 sender_did: event.message.sender.did.clone(),
                 convo_id: event.convo_id.clone(),
                 message_id: event.message.id.clone(),
-                message_text: String::new(),
+                message_text: super::types::chat_push_preview(event.message.text.as_deref()),
                 sent_at: event.message.sent_at.clone(),
                 auth_generation,
                 log_rev: Some(event.rev.clone()),

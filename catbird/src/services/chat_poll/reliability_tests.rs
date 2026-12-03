@@ -74,7 +74,7 @@ fn message(convo: &str, rev: &str, id: &str) -> LogMessageEvent {
             sender: LogSender {
                 did: "did:plc:senderfixture".into(),
             },
-            text: Some("fixture only, must not persist".into()),
+            text: Some("fixture preview text".into()),
             sent_at: chrono::Utc::now().to_rfc3339(),
         },
     }
@@ -149,7 +149,10 @@ async fn poller_duplicate_reordered_pages_keep_distinct_events_once() {
             .fetch_all(&db.pool)
             .await
             .unwrap();
-    assert!(records.iter().all(|r| r["messageText"] == ""));
+    // The preview waits in the row until the push is sent; push::queue erases it.
+    assert!(records
+        .iter()
+        .all(|r| r["messageText"] == "fixture preview text"));
     assert!(records.iter().all(|r| r["logRev"].as_str().is_some()));
     db.finish().await;
 }

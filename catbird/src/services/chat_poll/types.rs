@@ -80,7 +80,7 @@ pub struct LogMessageEvent {
     pub message: LogMessage,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogMessage {
     pub id: String,
@@ -88,6 +88,18 @@ pub struct LogMessage {
     #[serde(default)]
     pub text: Option<String>,
     pub sent_at: String,
+}
+
+// Message text must never reach a log line, so `Debug` leaves it out.
+impl std::fmt::Debug for LogMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogMessage")
+            .field("id", &self.id)
+            .field("sender", &self.sender)
+            .field("text", &self.text.as_ref().map(|_| "<redacted>"))
+            .field("sent_at", &self.sent_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,20 +121,55 @@ pub struct ConvoView {
     pub muted: bool,
 }
 
-/// Push event passed from poller to the durable queue
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// The most message text a push alert shows, in characters. Nothing longer is
+/// ever queued.
+pub const CHAT_PUSH_TEXT_MAX_CHARS: usize = 160;
+
+/// The part of a message a push alert shows: trimmed, and cut to
+/// `CHAT_PUSH_TEXT_MAX_CHARS`. Empty for a message with no text.
+pub fn chat_push_preview(text: Option<&str>) -> String {
+    text.unwrap_or_default()
+        .trim()
+        .chars()
+        .take(CHAT_PUSH_TEXT_MAX_CHARS)
+        .collect()
+}
+
+/// Push event passed from poller to the durable queue.
+///
+/// `message_text` is the alert preview. It lives in the queue row only until
+/// the push is handed to Apple (the row is deleted), the row is held, or
+/// `CHAT_TEXT_RETENTION_SECS` pass, whichever comes first; see
+/// `push::queue`. It must never be logged: `Debug` leaves it out.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatPushEvent {
     pub recipient_did: String,
     pub sender_did: String,
     pub convo_id: String,
     pub message_id: String,
+    #[serde(default)]
     pub message_text: String,
     pub sent_at: String,
     pub auth_generation: i64,
     /// Source log revision for durable read suppression; legacy events omit it.
     #[serde(default)]
     pub log_rev: Option<String>,
+}
+
+impl std::fmt::Debug for ChatPushEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatPushEvent")
+            .field("recipient_did", &self.recipient_did)
+            .field("sender_did", &self.sender_did)
+            .field("convo_id", &self.convo_id)
+            .field("message_id", &self.message_id)
+            .field("message_text", &"<redacted>")
+            .field("sent_at", &self.sent_at)
+            .field("auth_generation", &self.auth_generation)
+            .field("log_rev", &self.log_rev)
+            .finish()
+    }
 }
 
 impl ChatPushEvent {
