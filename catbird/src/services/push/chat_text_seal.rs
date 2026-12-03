@@ -42,10 +42,43 @@ fn associated_data(recipient_did: &str, message_id: &str) -> Vec<u8> {
     data
 }
 
+/// What a chat alert shows: the message text and, when the message shares a
+/// post with a picture, that picture's address. Both are message content, so
+/// both live only inside the sealed form.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatPreview {
+    #[serde(rename = "t", default)]
+    pub text: String,
+    #[serde(rename = "i", default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
 /// Seal a preview for the queue row of `recipient_did` / `message_id`.
-/// Returns `None` for empty text or if encryption fails; the push then simply
-/// carries no preview.
-pub fn seal(text: &str, recipient_did: &str, message_id: &str) -> Option<String> {
+/// `None` when there is nothing to show.
+pub fn seal_preview(
+    preview: &ChatPreview,
+    recipient_did: &str,
+    message_id: &str,
+) -> Option<String> {
+    if preview.text.is_empty() && preview.image.is_none() {
+        return None;
+    }
+    seal(
+        &serde_json::to_string(preview).ok()?,
+        recipient_did,
+        message_id,
+    )
+}
+
+/// Open a preview sealed by `seal_preview` in this process for the same row.
+pub fn open_preview(sealed: &str, recipient_did: &str, message_id: &str) -> Option<ChatPreview> {
+    serde_json::from_str(&open(sealed, recipient_did, message_id)?).ok()
+}
+
+/// Seal a string for the queue row of `recipient_did` / `message_id`.
+/// Returns `None` for an empty string or if encryption fails; the push then
+/// simply carries no preview.
+fn seal(text: &str, recipient_did: &str, message_id: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
@@ -54,7 +87,7 @@ pub fn seal(text: &str, recipient_did: &str, message_id: &str) -> Option<String>
     let aad = associated_data(recipient_did, message_id);
     let ciphertext = CIPHER
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: text.as_bytes(),
                 aad: &aad,
@@ -66,10 +99,10 @@ pub fn seal(text: &str, recipient_did: &str, message_id: &str) -> Option<String>
     Some(base64::engine::general_purpose::STANDARD.encode(sealed))
 }
 
-/// Open a preview sealed by this process for the same row. `None` when it was
+/// Open a string sealed by this process for the same row. `None` when it was
 /// sealed before a restart, by another process, for another row, or is
 /// malformed.
-pub fn open(sealed: &str, recipient_did: &str, message_id: &str) -> Option<String> {
+fn open(sealed: &str, recipient_did: &str, message_id: &str) -> Option<String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(sealed)
         .ok()?;
@@ -77,10 +110,11 @@ pub fn open(sealed: &str, recipient_did: &str, message_id: &str) -> Option<Strin
         return None;
     }
     let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
     let aad = associated_data(recipient_did, message_id);
     let plain = CIPHER
         .decrypt(
-            Nonce::from_slice(nonce),
+            &Nonce::from(nonce),
             Payload {
                 msg: ciphertext,
                 aad: &aad,
@@ -112,6 +146,27 @@ mod tests {
         assert_eq!(open("", "did:plc:a", "m1"), None);
         assert_eq!(open("not base64!", "did:plc:a", "m1"), None);
         assert_eq!(open("AAAA", "did:plc:a", "m1"), None);
+    }
+
+    #[test]
+    fn a_preview_round_trips_with_and_without_a_picture() {
+        let with_picture = ChatPreview {
+            text: "look".into(),
+            image: Some("https://cdn.bsky.app/img/x".into()),
+        };
+        let sealed = seal_preview(&with_picture, "did:plc:a", "m1").unwrap();
+        assert!(!sealed.contains("cdn.bsky.app"));
+        assert_eq!(open_preview(&sealed, "did:plc:a", "m1"), Some(with_picture));
+        assert_eq!(open_preview(&sealed, "did:plc:a", "m2"), None);
+        let picture_only = ChatPreview {
+            text: String::new(),
+            image: Some("https://cdn.bsky.app/img/x".into()),
+        };
+        assert!(seal_preview(&picture_only, "did:plc:a", "m1").is_some());
+        assert_eq!(
+            seal_preview(&ChatPreview::default(), "did:plc:a", "m1"),
+            None
+        );
     }
 
     #[test]
