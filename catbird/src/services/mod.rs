@@ -25,6 +25,7 @@ pub mod redis_crypto;
 pub mod revocation;
 pub mod service_auth;
 pub mod session_refresh;
+pub mod spaces_probe;
 mod ssrf;
 
 pub use atproto_client::{

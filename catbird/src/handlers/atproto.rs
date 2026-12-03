@@ -79,6 +79,35 @@ fn direct_browser_nonce_compatibility_preserves_binding_when_present() {
     assert!(validate_direct_browser_nonce(None, Some("nonce"), true).is_ok());
 }
 
+/// The wider sign-in request for an account whose server implements Spaces: the sign-in
+/// scopes plus the configured Spaces ones, raw spellings kept byte-exact. `None` for Catmos
+/// (which keeps its own configured set), when the feature is off, and for every server the
+/// probe does not positively identify. See [`crate::services::spaces_probe`].
+async fn spaces_sign_in_request(
+    state: &AppState,
+    is_catmos: bool,
+    oauth_client: &crate::services::petrel_oauth::GatewayOAuth,
+    identifier: &str,
+    raw_requested_scopes: &[String],
+) -> Result<Option<(Vec<String>, Vec<crate::services::gateway_scope::Scope>)>, AppError> {
+    let extra = &state.config.oauth.spaces_sign_in_scopes;
+    if is_catmos || extra.is_empty() {
+        return Ok(None);
+    }
+    let supported = oauth_client.account_supports_spaces(identifier).await;
+    tracing::info!(
+        spaces_supported = supported,
+        "Sign-in scope selection by server Spaces support"
+    );
+    if !supported {
+        return Ok(None);
+    }
+    let raw = crate::config::derive_max_scopes(raw_requested_scopes, extra);
+    let parsed = crate::config::OAuthConfig::parse_and_validate_scopes(&raw)
+        .map_err(|e| AppError::Internal(format!("Invalid Spaces sign-in OAuth scopes: {e}")))?;
+    Ok(Some((raw, parsed)))
+}
+
 fn direct_callback_redirect(session_id: &str, is_catmos: bool, legacy_handoff: bool) -> String {
     if legacy_handoff && !is_catmos {
         // Fixed native callback only; never use a caller-supplied redirect for bearer handoff.
@@ -325,7 +354,53 @@ pub async fn login(
     //
     // If granular sign-in scopes are rejected by an older authorization server
     // with `invalid_scope`, retry PAR once with legacy scopes.
-    let (auth_url, final_requested_scopes, used_legacy_fallback) =
+    //
+    // A server that implements Spaces is first asked for the encrypted-chat scopes in the
+    // same request, since chat cannot enrol a device there without them. If that wider
+    // request is refused with `invalid_scope` (for example while the published client
+    // metadata does not list them yet), sign-in continues with the unchanged request below.
+    let spaces_attempt = match spaces_sign_in_request(
+        &state,
+        is_catmos,
+        oauth_client,
+        identifier,
+        &raw_requested_scopes,
+    )
+    .await?
+    {
+        Some((spaces_raw, spaces_parsed)) => {
+            match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
+                oauth_client,
+                identifier,
+                &spaces_parsed,
+                &spaces_raw,
+                &session_nonce,
+                None,
+            )
+            .await
+            {
+                Ok(url) => Some((url, spaces_raw)),
+                Err(crate::services::petrel_oauth::OAuthStartError::InvalidScope(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Authorization server rejected the Spaces sign-in scopes with invalid_scope; retrying without them"
+                    );
+                    session_nonce = uuid::Uuid::new_v4().to_string();
+                    None
+                }
+                Err(crate::services::petrel_oauth::OAuthStartError::Other(err)) => {
+                    tracing::error!(error = %err, "Authorization initiation failed");
+                    return Err(AppError::OAuth("Authorization initiation failed".into()));
+                }
+            }
+        }
+        None => None,
+    };
+    let (auth_url, final_requested_scopes, used_legacy_fallback) = if let Some((url, raw)) =
+        spaces_attempt
+    {
+        (url, raw, false)
+    } else {
         match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
             oauth_client,
             identifier,
@@ -378,7 +453,8 @@ pub async fn login(
                 tracing::error!(error = %err, "Authorization initiation failed");
                 return Err(AppError::OAuth("Authorization initiation failed".into()));
             }
-        };
+        }
+    };
 
     // Persist versioned AES-GCM-encrypted flow record under v2 prefix keyed by HMAC/state fingerprint
     let flow_record = OAuthFlowRecord {

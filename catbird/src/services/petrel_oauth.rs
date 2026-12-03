@@ -182,6 +182,9 @@ impl HttpTransport for GatewayTransport {
     }
 }
 
+/// Longest account resolution may take before the Spaces probe is skipped.
+const SPACES_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub struct GatewayOAuth {
     pub store: RedisAuthStore,
     pub redirect: Url,
@@ -263,6 +266,30 @@ impl GatewayOAuth {
             storage,
             self.config.clone(),
         )
+    }
+
+    /// Whether the server hosting `identifier`'s repository implements
+    /// `com.atproto.space.*`. Never fails: a failed resolution or probe is a "no".
+    ///
+    /// For a handle or DID this resolves the account first (the repository host, not
+    /// the authorization server: a bsky.social account signs in through the entryway).
+    /// A server URL is probed as given.
+    pub async fn account_supports_spaces(&self, identifier: &str) -> bool {
+        let pds = async {
+            if identifier.starts_with("https://") {
+                return Url::parse(identifier).ok();
+            }
+            let id = AtIdentifier::parse(identifier).ok()?;
+            self.resolver
+                .resolve_identity(&id, false)
+                .await
+                .ok()
+                .map(|identity| identity.pds)
+        };
+        let Ok(Some(pds)) = tokio::time::timeout(SPACES_RESOLVE_TIMEOUT, pds).await else {
+            return false;
+        };
+        super::spaces_probe::pds_supports_spaces(&self.transport, pds.as_str()).await
     }
 
     pub async fn start(
