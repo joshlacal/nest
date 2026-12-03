@@ -768,6 +768,7 @@ pub fn default_optional_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
     ]
@@ -784,6 +785,7 @@ pub fn default_catmos_upgrade_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
     ]
 }
@@ -1729,6 +1731,8 @@ mod tests {
             crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
             crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
             crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
+            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS
+                .to_string(),
             expected_conv_normalized,
             crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
         ];
@@ -1822,6 +1826,8 @@ mod tests {
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS
+                    .to_string(),
                 crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
             ]

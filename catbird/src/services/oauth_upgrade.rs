@@ -45,6 +45,7 @@ pub const ALLOWED_UPGRADE_SCOPES: &[&str] = &[
     crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE,
     crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
     crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE,
+    crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
     crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE,
     crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
 ];
@@ -3233,6 +3234,65 @@ mod granular_permission_set_upgrade_tests {
         let parsed_granted = parse_all(&planned);
         verify_upgrade_scope_coverage(&parsed_req, &parsed_granted, DID)
             .expect("verbatim include grants must pass coverage");
+    }
+
+    /// Both mailbox spellings are registered while clients built before the invite-link
+    /// change are still in use. Each must plan and verify from every session state, and
+    /// neither may be swapped for the other: clients compare granted scopes by exact string.
+    #[test]
+    fn both_mailbox_scope_forms_upgrade_from_every_session_state() {
+        const NEW: &str = crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE;
+        const OLD: &str =
+            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS;
+        let max_scopes = crate::config::default_max_scopes();
+        let base = crate::config::default_initial_scopes();
+
+        let held_states: [&[&str]; 4] = [&[], &[OLD], &[NEW], &[OLD, NEW]];
+        for held in held_states {
+            for wanted in [OLD, NEW] {
+                let mut current = base.clone();
+                current.extend(held.iter().map(|s| s.to_string()));
+                let planned = plan_upgrade_requested_scopes(
+                    &current,
+                    Some(&current),
+                    &max_scopes,
+                    &[wanted.to_string()],
+                    DID,
+                )
+                .unwrap_or_else(|e| panic!("plan held={held:?} wanted={wanted}: {e:?}"));
+
+                // The wanted spelling and every held spelling are requested byte-exact, once.
+                for expected in held.iter().copied().chain([wanted]) {
+                    assert_eq!(
+                        planned.iter().filter(|s| s.as_str() == expected).count(),
+                        1,
+                        "held={held:?} wanted={wanted} planned={planned:?}"
+                    );
+                }
+                // Nothing the caller neither holds nor asked for is added.
+                for other in [OLD, NEW] {
+                    if other != wanted && !held.contains(&other) {
+                        assert!(
+                            !planned.iter().any(|s| s == other),
+                            "held={held:?} wanted={wanted} must not request {other}"
+                        );
+                    }
+                }
+
+                let parsed_req: Vec<Scope> =
+                    planned.iter().map(|s| Scope::parse(s).unwrap()).collect();
+                verify_upgrade_scope_coverage(&parsed_req, &parse_all(&planned), DID)
+                    .unwrap_or_else(|e| panic!("verify held={held:?} wanted={wanted}: {e:?}"));
+            }
+        }
+
+        // A grant of the previous form never satisfies a request for the invite-link form.
+        let mut requested = base.clone();
+        requested.push(NEW.to_string());
+        let mut granted = base.clone();
+        granted.push(OLD.to_string());
+        let parsed_req: Vec<Scope> = requested.iter().map(|s| Scope::parse(s).unwrap()).collect();
+        assert!(verify_upgrade_scope_coverage(&parsed_req, &parse_all(&granted), DID).is_err());
     }
 
     #[test]

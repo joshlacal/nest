@@ -61,7 +61,7 @@ const REQUIRED_CLEAN_SLATE_SCOPES: &[&str] = &[
     "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
 ];
 
-const RETIRED_PRE_INVITE_MAILBOX_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
+const PRE_INVITE_MAILBOX_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
 
 const RETIRED_LABYRINTH_SPACE_SCOPES: &[&str] = &[
     "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
@@ -167,8 +167,19 @@ async fn well_known_oauth_client_metadata_and_allowlist_contain_all_labyrinth_an
         );
     }
 
+    // Clients built before the invite-link change still upgrade with the previous mailbox
+    // scope, so it stays declared and requestable next to the current one.
+    assert_eq!(
+        PRE_INVITE_MAILBOX_SCOPE,
+        catbird::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS
+    );
+    assert!(
+        tokens.contains(&PRE_INVITE_MAILBOX_SCOPE),
+        "oauth-client-metadata scope missing the pre-invite-link mailbox scope; got: {scope_str}"
+    );
+    assert!(ALLOWLISTED_UPGRADE_SCOPES.contains(&PRE_INVITE_MAILBOX_SCOPE));
+
     for retired in RETIRED_LABYRINTH_SPACE_SCOPES.iter().chain([
-        &RETIRED_PRE_INVITE_MAILBOX_SCOPE,
         &"repo:blue.catbird.chat.device",
         &"repo:blue.catbird.chat.deviceRevocation",
     ]) {
@@ -307,8 +318,10 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
             "PAR wire scope must contain exact raw token '{expected}'; got: {wire_scope}"
         );
     }
+    // The pre-invite-link mailbox form is still registered for older clients, but it must
+    // not ride along when a client asks for the current form only.
     for retired in RETIRED_LABYRINTH_SPACE_SCOPES.iter().chain([
-        &RETIRED_PRE_INVITE_MAILBOX_SCOPE,
+        &PRE_INVITE_MAILBOX_SCOPE,
         &"repo:blue.catbird.chat.device",
         &"repo:blue.catbird.chat.deviceRevocation",
     ]) {
