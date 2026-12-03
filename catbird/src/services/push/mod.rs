@@ -1,4 +1,5 @@
 pub mod apns;
+pub mod chat_text_seal;
 pub mod decision;
 pub mod delivery_service_declaration;
 #[cfg(test)]
@@ -1108,6 +1109,11 @@ impl PushServices {
         loop {
             if last_purge.elapsed() >= purge_interval {
                 last_purge = tokio::time::Instant::now();
+                // Counts only: the text itself is never logged.
+                if let Err(err) = self.queue.scrub_stale_chat_text().await {
+                    tracing::warn!(error = %err, "Failed to erase stale chat push text");
+                }
+
                 match self.queue.purge_revoked_accounts().await {
                     Ok(0) => {}
                     Ok(n) => {

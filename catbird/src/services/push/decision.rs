@@ -156,13 +156,12 @@ impl PushDecisionEngine {
             }
         }
 
-        let actor_label = if row.notification_type == "chat_message" {
-            None
-        } else {
-            moderation.display_label.clone()
-        };
+        let actor_label = moderation.display_label.clone();
 
-        let notification = build_notification(row, prefs, actor_label.as_deref());
+        let subject_text = thread_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.subject_text());
+        let notification = build_notification(row, prefs, actor_label.as_deref(), subject_text);
         let deliveries = registrations
             .into_iter()
             .map(|registration| (registration, notification.clone()))
@@ -175,30 +174,129 @@ impl PushDecisionEngine {
     }
 }
 
-fn build_chat_notification(row: &QueueRow) -> ApnsNotification {
-    let convo_id = row
-        .event_record_json
-        .get("convoId")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let message_id = row
-        .event_record_json
-        .get("messageId")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
+/// The words on the lock screen.
+///
+/// Whenever the body carries a post or a message, the title says who did what
+/// ("Robin replied", "Robin liked your post") so the body is never mistaken
+/// for something else. Words the actor wrote are shown bare. A post the actor
+/// only liked or reposted is shown inside quotation marks: it is not their
+/// words, and both a reader and the system's notification summary need to see
+/// that. With no text to show, the title is the person and the body names what
+/// happened.
+struct AlertWords {
+    title: String,
+    body: String,
+}
 
-    // Message text is stripped before persistence. Keep the APNs alert generic;
-    // client communication presentation must not reintroduce a message preview.
+fn alert_words(
+    notification_type: &str,
+    actor: &str,
+    text: &str,
+    subject_text: Option<&str>,
+) -> AlertWords {
+    let text = truncate(text.trim(), ALERT_TEXT_MAX_CHARS);
+    let subject = truncate(
+        subject_text.unwrap_or_default().trim(),
+        ALERT_TEXT_MAX_CHARS,
+    );
+    let plain = |body: &str| AlertWords {
+        title: actor.to_string(),
+        body: body.to_string(),
+    };
+    // A push that quotes someone says what they did in the title, so the body
+    // is free for their words.
+    let quoting = |did: &str, without_text: &str| {
+        if text.is_empty() {
+            plain(without_text)
+        } else {
+            AlertWords {
+                title: format!("{actor} {did}"),
+                body: text.clone(),
+            }
+        }
+    };
+    // A like or a repost: the body is the post it was about, in quotation marks.
+    let acting_on = |did: &str, without_text: &str| {
+        if subject.is_empty() {
+            plain(without_text)
+        } else {
+            AlertWords {
+                title: format!("{actor} {did}"),
+                body: format!("\u{201C}{subject}\u{201D}"),
+            }
+        }
+    };
+    match notification_type {
+        "like" => acting_on("liked your post", "Liked your post"),
+        "via_like" => acting_on("liked your repost", "Liked your repost"),
+        "repost" => acting_on("reposted your post", "Reposted your post"),
+        "via_repost" => acting_on("reposted your repost", "Reposted your repost"),
+        "follow" => plain("Followed you"),
+        "reply" => quoting("replied", "Replied to you"),
+        "mention" => quoting("mentioned you", "Mentioned you"),
+        "quote" => quoting("quoted you", "Quoted your post"),
+        "activity_post" => quoting("posted", "Posted"),
+        "activity_reply" => quoting("replied", "Replied"),
+        "chat_message" => {
+            if text.is_empty() {
+                plain("Sent you a message")
+            } else {
+                AlertWords {
+                    title: actor.to_string(),
+                    body: text,
+                }
+            }
+        }
+        _ => AlertWords {
+            title: "Catbird".to_string(),
+            body: "New notification".to_string(),
+        },
+    }
+}
+
+/// The most post or message text an alert shows, in characters.
+const ALERT_TEXT_MAX_CHARS: usize = 160;
+
+fn build_chat_notification(row: &QueueRow, actor_label: Option<&str>) -> ApnsNotification {
+    let field = |key: &str| {
+        row.event_record_json
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
+    let convo_id = field("convoId");
+    let message_id = field("messageId");
+    // The preview, sealed in the row by this process. It does not open after a
+    // restart, and it is gone once the queue has erased it (a held or
+    // long-retried row); the alert then says only that a message arrived.
+    let preview = super::chat_text_seal::open(
+        field(super::chat_text_seal::SEALED_TEXT_KEY),
+        &row.recipient_did,
+        message_id,
+    )
+    .unwrap_or_default();
+    let words = alert_words(
+        "chat_message",
+        actor_label.unwrap_or("New message"),
+        &preview,
+        None,
+    );
+
     let mut custom_data = HashMap::new();
     custom_data.insert("type".to_string(), "chat_message".to_string());
     custom_data.insert("recipientDid".to_string(), row.recipient_did.clone());
     custom_data.insert("convoId".to_string(), convo_id.to_string());
     custom_data.insert("messageId".to_string(), message_id.to_string());
     custom_data.insert("senderDid".to_string(), row.actor_did.clone());
+    // The app's notification extension rewrites the alert from this key; without
+    // it the extension falls back to its own generic line.
+    if words.body != "Sent you a message" {
+        custom_data.insert("messageText".to_string(), words.body.clone());
+    }
 
     ApnsNotification {
-        title: "New Message".to_string(),
-        body: "You have a new message".to_string(),
+        title: words.title,
+        body: words.body,
         user_did: row.recipient_did.clone(),
         custom_data,
         mutable_content: true,
@@ -214,51 +312,21 @@ fn build_notification(
     row: &QueueRow,
     _prefs: &PushPreferencesDocument,
     actor_label: Option<&str>,
+    subject_text: Option<&str>,
 ) -> ApnsNotification {
     if row.notification_type == "chat_message" {
-        return build_chat_notification(row);
+        return build_chat_notification(row, actor_label);
     }
     let actor_label = actor_label
         .map(str::to_string)
         .unwrap_or_else(|| fallback_actor_label(&row.actor_did));
 
-    let title = match row.notification_type.as_str() {
-        "mention" => "New mention",
-        "reply" => "New reply",
-        "like" => "New like",
-        "follow" => "New follower",
-        "repost" => "New repost",
-        "quote" => "New quote",
-        "via_like" => "New like via repost",
-        "via_repost" => "New repost via repost",
-        "activity_post" => "New post",
-        "activity_reply" => "New reply",
-        _ => "New notification",
-    }
-    .to_string();
-
-    let body = match row.notification_type.as_str() {
-        "follow" => format!("{} followed you", actor_label),
-        "like" => format!("{} liked your post", actor_label),
-        "repost" => format!("{} reposted your post", actor_label),
-        "via_like" => format!("{} liked a reposted post", actor_label),
-        "via_repost" => format!("{} reposted a reposted post", actor_label),
-        _ => {
-            let text = row
-                .event_record_json
-                .get("text")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-
-            if text.is_empty() {
-                format!("From {}", actor_label)
-            } else {
-                format!("{}: {}", actor_label, truncate(&text, 160))
-            }
-        }
-    };
+    let text = row
+        .event_record_json
+        .get("text")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let words = alert_words(&row.notification_type, &actor_label, text, subject_text);
 
     let mut custom_data = HashMap::new();
     custom_data.insert("reason".to_string(), row.notification_type.clone());
@@ -278,8 +346,8 @@ fn build_notification(
     }
 
     ApnsNotification {
-        title,
-        body,
+        title: words.title,
+        body: words.body,
         user_did: row.recipient_did.clone(),
         custom_data,
         mutable_content: false,
@@ -336,9 +404,11 @@ mod tests {
             &row,
             &PushPreferencesDocument::default(),
             Some("Alice Example"),
+            None,
         );
 
-        assert_eq!(notification.body, "Alice Example liked your post");
+        assert_eq!(notification.title, "Alice Example");
+        assert_eq!(notification.body, "Liked your post");
         assert!(!notification.body.contains("did:plc"));
     }
 
@@ -346,27 +416,34 @@ mod tests {
     fn social_notification_body_avoids_raw_did_when_label_missing() {
         let row = queue_row("repost");
 
-        let notification = build_notification(&row, &PushPreferencesDocument::default(), None);
+        let notification =
+            build_notification(&row, &PushPreferencesDocument::default(), None, None);
 
-        assert_eq!(notification.body, "Someone reposted your post");
+        assert_eq!(notification.title, "Someone");
+        assert_eq!(notification.body, "Reposted your post");
         assert!(!notification.body.contains("did:plc"));
     }
 
     #[test]
-    fn chat_notification_is_generic_and_keeps_account_and_message_routing() {
+    fn chat_notification_shows_the_message_and_keeps_account_and_message_routing() {
         let mut row = queue_row("chat_message");
         row.event_record_json = json!({
             "convoId": "conversation-1",
             "messageId": "message-1",
-            "messageText": "private text must not reach APNs",
-            "text": "alternate private text must not reach APNs",
+            "sealedText": super::super::chat_text_seal::seal("see you at six", "did:plc:recipient", "message-1"),
+            "messageText": "a key the chat alert never reads",
+            "text": "a key the chat alert never reads",
             "recipientDid": "did:plc:untrusted-event-recipient",
             "senderDid": "did:plc:untrusted-event-sender"
         });
-        let notification =
-            build_notification(&row, &PushPreferencesDocument::default(), Some("Alice"));
-        assert_eq!(notification.title, "New Message");
-        assert_eq!(notification.body, "You have a new message");
+        let notification = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            Some("Alice"),
+            None,
+        );
+        assert_eq!(notification.title, "Alice");
+        assert_eq!(notification.body, "see you at six");
         assert_eq!(notification.user_did, row.recipient_did);
         assert_eq!(
             notification.custom_data,
@@ -376,6 +453,7 @@ mod tests {
                 ("senderDid".to_string(), row.actor_did.clone()),
                 ("convoId".to_string(), "conversation-1".to_string()),
                 ("messageId".to_string(), "message-1".to_string()),
+                ("messageText".to_string(), "see you at six".to_string()),
             ])
         );
         assert!(notification.mutable_content);
@@ -383,16 +461,148 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_sealed_for_another_row_is_not_shown() {
+        let mut row = queue_row("chat_message");
+        row.event_record_json = json!({
+            "convoId": "c", "messageId": "m",
+            "sealedText": super::super::chat_text_seal::seal("not yours", "did:plc:someone-else", "m")
+        });
+        let notification = build_chat_notification(&row, Some("Alice"));
+        assert_eq!(notification.body, "Sent you a message");
+    }
+
+    #[test]
+    fn chat_notification_without_text_says_only_that_a_message_arrived() {
+        // An image-only message, or a row whose text the queue has erased.
+        let mut row = queue_row("chat_message");
+        row.event_record_json = json!({ "convoId": "conversation-1", "messageId": "message-1" });
+        let notification = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            Some("Alice"),
+            None,
+        );
+        assert_eq!(notification.title, "Alice");
+        assert_eq!(notification.body, "Sent you a message");
+        assert!(!notification.custom_data.contains_key("messageText"));
+
+        let unnamed = build_notification(&row, &PushPreferencesDocument::default(), None, None);
+        assert_eq!(unnamed.title, "New message");
+    }
+
+    #[test]
+    fn chat_preview_is_cut_to_what_the_alert_shows() {
+        let mut row = queue_row("chat_message");
+        row.event_record_json = json!({
+            "convoId": "c", "messageId": "m",
+            "sealedText": super::super::chat_text_seal::seal(&"é".repeat(500), &row.recipient_did, "m")
+        });
+        let notification = build_chat_notification(&row, Some("Alice"));
+        assert_eq!(notification.body.chars().count(), ALERT_TEXT_MAX_CHARS);
+        assert_eq!(notification.custom_data["messageText"], notification.body);
+    }
+
+    #[test]
+    fn every_kind_of_push_reads_who_then_what() {
+        let words = |kind: &str, text: &str| {
+            let w = alert_words(kind, "Robin", text, None);
+            (w.title, w.body)
+        };
+        let pair = |title: &str, body: &str| (title.to_string(), body.to_string());
+        assert_eq!(words("like", "ignored"), pair("Robin", "Liked your post"));
+        assert_eq!(words("via_like", ""), pair("Robin", "Liked your repost"));
+        assert_eq!(words("repost", ""), pair("Robin", "Reposted your post"));
+        assert_eq!(
+            words("via_repost", ""),
+            pair("Robin", "Reposted your repost")
+        );
+        assert_eq!(words("follow", ""), pair("Robin", "Followed you"));
+        assert_eq!(
+            words("reply", " hi there "),
+            pair("Robin replied", "hi there")
+        );
+        assert_eq!(words("reply", ""), pair("Robin", "Replied to you"));
+        assert_eq!(words("mention", "hey"), pair("Robin mentioned you", "hey"));
+        assert_eq!(words("mention", ""), pair("Robin", "Mentioned you"));
+        assert_eq!(words("quote", "look"), pair("Robin quoted you", "look"));
+        assert_eq!(words("quote", ""), pair("Robin", "Quoted your post"));
+        assert_eq!(words("activity_post", "news"), pair("Robin posted", "news"));
+        assert_eq!(words("activity_post", ""), pair("Robin", "Posted"));
+        assert_eq!(words("activity_reply", "yes"), pair("Robin replied", "yes"));
+        assert_eq!(words("chat_message", "hello"), pair("Robin", "hello"));
+        assert_eq!(
+            words("chat_message", ""),
+            pair("Robin", "Sent you a message")
+        );
+        assert_eq!(
+            words("something_new", "x"),
+            pair("Catbird", "New notification")
+        );
+    }
+
+    #[test]
+    fn a_like_or_repost_quotes_the_post_it_was_about() {
+        let words = |kind: &str, subject: Option<&str>| {
+            let w = alert_words(kind, "Robin", "", subject);
+            (w.title, w.body)
+        };
+        let pair = |title: &str, body: &str| (title.to_string(), body.to_string());
+        assert_eq!(
+            words("like", Some(" spring is here ")),
+            pair("Robin liked your post", "\u{201C}spring is here\u{201D}")
+        );
+        assert_eq!(
+            words("via_like", Some("a")),
+            pair("Robin liked your repost", "\u{201C}a\u{201D}")
+        );
+        assert_eq!(
+            words("repost", Some("a")),
+            pair("Robin reposted your post", "\u{201C}a\u{201D}")
+        );
+        assert_eq!(
+            words("via_repost", Some("a")),
+            pair("Robin reposted your repost", "\u{201C}a\u{201D}")
+        );
+        // A post with no text (a photo), or no read of it: name what happened.
+        assert_eq!(words("like", Some("  ")), pair("Robin", "Liked your post"));
+        assert_eq!(words("like", None), pair("Robin", "Liked your post"));
+        // Only likes and reposts quote. A reply shows the reply.
+        let reply = alert_words("reply", "Robin", "agreed", Some("my post"));
+        assert_eq!((reply.title, reply.body), pair("Robin replied", "agreed"));
+        // The quotation is cut to the alert length, marks outside the cut.
+        let long = alert_words("like", "Robin", "", Some(&"x".repeat(400)));
+        assert_eq!(long.body.chars().count(), ALERT_TEXT_MAX_CHARS + 2);
+    }
+
+    #[test]
+    fn debug_output_never_carries_text() {
+        let mut row = queue_row("chat_message");
+        row.event_record_json = json!({ "convoId": "c", "messageId": "m", "sealedText": super::super::chat_text_seal::seal("sekrit words", &row.recipient_did, "m") });
+        let notification = build_chat_notification(&row, Some("Alice"));
+        assert!(!format!("{row:?}").contains("sekrit"));
+        assert!(!format!("{notification:?}").contains("sekrit"));
+    }
+
+    #[test]
     fn chat_thread_is_stable_for_messages_and_scoped_to_account_and_conversation() {
         let mut row = queue_row("chat_message");
         row.event_record_json = json!({ "convoId": "conversation-1", "messageId": "message-1" });
-        let first = build_chat_notification(&row);
+        let first = build_chat_notification(&row, None);
         row.event_record_json["messageId"] = json!("message-2");
-        assert_eq!(first.thread_id, build_chat_notification(&row).thread_id);
+        assert_eq!(
+            first.thread_id,
+            build_chat_notification(&row, None).thread_id
+        );
         row.recipient_did = "did:plc:other-account".to_string();
-        assert_ne!(first.thread_id, build_chat_notification(&row).thread_id);
+        assert_ne!(
+            first.thread_id,
+            build_chat_notification(&row, None).thread_id
+        );
         row.recipient_did = first.user_did.clone();
         row.event_record_json["convoId"] = json!("conversation-2");
-        assert_ne!(first.thread_id, build_chat_notification(&row).thread_id);
+        assert_ne!(
+            first.thread_id,
+            build_chat_notification(&row, None).thread_id
+        );
     }
 }

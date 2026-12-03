@@ -450,7 +450,24 @@ pub struct RegistrationRow {
     pub apns_environment: Option<String>,
 }
 
-#[derive(Debug, Clone, FromRow)]
+// `event_record_json` can hold post or message text, so `Debug` leaves it out.
+impl std::fmt::Debug for QueueRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueueRow")
+            .field("id", &self.id)
+            .field("recipient_did", &self.recipient_did)
+            .field("actor_did", &self.actor_did)
+            .field("notification_type", &self.notification_type)
+            .field("event_cid", &self.event_cid)
+            .field("event_path", &self.event_path)
+            .field("event_record_json", &"<redacted>")
+            .field("event_timestamp", &self.event_timestamp)
+            .field("attempts", &self.attempts)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, FromRow)]
 pub struct QueueRow {
     pub id: i64,
     pub recipient_did: String,

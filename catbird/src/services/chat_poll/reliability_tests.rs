@@ -74,7 +74,7 @@ fn message(convo: &str, rev: &str, id: &str) -> LogMessageEvent {
             sender: LogSender {
                 did: "did:plc:senderfixture".into(),
             },
-            text: Some("fixture only, must not persist".into()),
+            text: Some("fixture preview text".into()),
             sent_at: chrono::Utc::now().to_rfc3339(),
         },
     }
@@ -149,7 +149,12 @@ async fn poller_duplicate_reordered_pages_keep_distinct_events_once() {
             .fetch_all(&db.pool)
             .await
             .unwrap();
+    // Message text never reaches the database in the clear; the preview is sealed.
     assert!(records.iter().all(|r| r["messageText"] == ""));
+    assert!(records
+        .iter()
+        .all(|r| !r.to_string().contains("fixture preview")));
+    assert!(records.iter().all(|r| r["sealedText"].is_string()));
     assert!(records.iter().all(|r| r["logRev"].as_str().is_some()));
     db.finish().await;
 }
@@ -1063,5 +1068,96 @@ async fn poller_account_scoped_429_does_not_stall_peer_on_same_pds() {
     let claimed_dids: Vec<&str> = claimed.iter().map(|r| r.account_did.as_str()).collect();
     assert_eq!(claimed_dids, vec!["did:plc:bob429"]);
 
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated disposable LITE-001 PostgreSQL"]
+async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
+    use crate::services::push::queue::{PushQueue, CHAT_TEXT_RETENTION_SECS};
+
+    let db = TestDb::new().await;
+    let row = db.account().await;
+    let logs = page(vec![
+        LogEntry::CreateMessage(message("convo", "3la", "held")),
+        LogEntry::CreateMessage(message("convo", "3lb", "stale")),
+        LogEntry::CreateMessage(message("convo", "3lc", "fresh")),
+    ]);
+    persist_log_page(&db.pool, &row, &logs, 1).await.unwrap();
+    let queue = PushQueue::new(db.pool.clone());
+    let text_of = |message_id: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT event_record_json->>'sealedText' FROM push_event_queue \
+                 WHERE event_record_json->>'messageId' = $1",
+            )
+            .bind(message_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let opened = |sealed: Option<String>, message_id: &str| {
+        sealed.and_then(|s| {
+            crate::services::push::chat_text_seal::open(&s, "did:plc:localpollfixture", message_id)
+        })
+    };
+    assert_eq!(
+        opened(text_of("held").await, "held").as_deref(),
+        Some("fixture preview text")
+    );
+
+    // Nothing is old enough yet.
+    assert_eq!(queue.scrub_stale_chat_text().await.unwrap(), 0);
+
+    // One row has waited past the window: only that row loses its text.
+    sqlx::query(
+        "UPDATE push_event_queue SET created_at = NOW() - make_interval(secs => $1) \
+         WHERE event_record_json->>'messageId' = 'stale'",
+    )
+    .bind((CHAT_TEXT_RETENTION_SECS + 5) as f64)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(queue.scrub_stale_chat_text().await.unwrap(), 1);
+    assert_eq!(queue.scrub_stale_chat_text().await.unwrap(), 0);
+    assert_eq!(text_of("stale").await, None);
+    assert_eq!(
+        opened(text_of("fresh").await, "fresh").as_deref(),
+        Some("fixture preview text")
+    );
+
+    // A held row keeps its routing and loses its text.
+    let claimed = queue.claim_ready(10).await.unwrap();
+    let held = claimed
+        .iter()
+        .find(|r| r.event_record_json["messageId"] == "held")
+        .expect("the row is claimable");
+    assert!(queue
+        .hold_fenced(
+            held.id,
+            held.lease_token.unwrap(),
+            held.lease_version,
+            "stale_chat_alert_requires_review",
+        )
+        .await
+        .unwrap());
+    let record = queue.push_snapshot(held.id).await.unwrap().unwrap();
+    assert!(record.get("sealedText").is_none());
+    assert!(!record.to_string().contains("fixture preview"));
+    assert_eq!(record["messageId"], "held");
+    assert_eq!(record["convoId"], "convo");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT delivery_hold_reason FROM push_event_queue WHERE id = $1")
+            .bind(held.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("stale_chat_alert_requires_review"));
+    assert_eq!(
+        opened(text_of("fresh").await, "fresh").as_deref(),
+        Some("fixture preview text")
+    );
     db.finish().await;
 }
