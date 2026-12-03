@@ -2613,3 +2613,169 @@ async fn test_granular_upgrade_preserves_include_sets_across_expanded_server_gra
 
 #[path = "support/petrel_storage_cases.rs"]
 mod petrel_storage_cases;
+
+// --- Sign-in on servers that implement Spaces -------------------------------------------
+
+const SPACES_PROBE_PATH: &str = "/xrpc/com.atproto.space.getSpace";
+
+/// Mount how the mock repository host answers the unauthenticated Spaces probe.
+async fn mount_spaces_probe(mock: &MockServer, status: u16, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(SPACES_PROBE_PATH))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(mock)
+        .await;
+}
+
+async fn login_par_scopes(mock: &MockServer, server: &TestServer) -> Vec<BTreeSet<String>> {
+    let encoded_did = urlencoding::encode(FIXED_TEST_DID);
+    let login_resp = server
+        .get(&format!(
+            "/auth/login?identifier={encoded_did}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
+        ))
+        .await;
+    let requests = mock.received_requests().await.expect("received requests");
+    assert_eq!(
+        login_resp.status_code(),
+        StatusCode::FOUND,
+        "Expected 302 on /auth/login, got {}: {} | mock requests: {}",
+        login_resp.status_code(),
+        login_resp.text(),
+        format_mock_requests_diagnostics(&requests)
+    );
+    requests
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/par")
+        .map(|r| {
+            let params: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(&r.body).into_owned().collect();
+            params["scope"]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+        })
+        .collect()
+}
+
+fn legacy_core_scopes() -> BTreeSet<String> {
+    scope_names(&["atproto", "transition:generic", "transition:chat.bsky"])
+        .into_iter()
+        .collect()
+}
+
+#[tokio::test]
+async fn test_login_on_spaces_server_adds_encrypted_chat_scopes_byte_exact() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    let (state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+
+    let pars = login_par_scopes(&mock, &server).await;
+    assert_eq!(pars.len(), 1, "one PAR for a Spaces server");
+    let mut expected = legacy_core_scopes();
+    expected.extend(state.config.oauth.spaces_sign_in_scopes.iter().cloned());
+    assert_eq!(
+        pars[0], expected,
+        "PAR must carry the sign-in scopes plus the Spaces scopes, each as written"
+    );
+    assert!(pars[0]
+        .iter()
+        .any(|s| s == catbird::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE));
+}
+
+#[tokio::test]
+async fn test_login_on_servers_without_spaces_sends_unchanged_request() {
+    for (status, body) in [
+        (
+            401,
+            json!({"error": "AuthMissing", "message": "Authentication Required"}),
+        ),
+        (501, json!({"error": "MethodNotImplemented"})),
+        (400, json!({"error": "MethodNotImplemented"})),
+        (500, json!({"error": "InvalidRequest"})),
+    ] {
+        let mock = MockServer::start().await;
+        setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+        mount_spaces_probe(&mock, status, body.clone()).await;
+        let (_state, server, _upgrade_service, _redis) =
+            setup_test_server_with_provider(Some(&mock)).await;
+
+        let pars = login_par_scopes(&mock, &server).await;
+        assert_eq!(
+            pars,
+            vec![legacy_core_scopes()],
+            "probe answer {status} {body} must leave the sign-in request unchanged"
+        );
+        let probes = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == SPACES_PROBE_PATH)
+            .count();
+        assert_eq!(probes, 1, "exactly one probe per sign-in");
+    }
+}
+
+#[tokio::test]
+async fn test_login_spaces_scopes_rejected_with_invalid_scope_retries_without_them() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    // Refuse any PAR that carries a Spaces scope; this mock is matched before the
+    // provider's accepting PAR mock because it was mounted later with a narrower rule.
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .and(|req: &WiremockRequest| {
+            url::form_urlencoded::parse(&req.body)
+                .any(|(k, v)| k == "scope" && v.contains("space:"))
+        })
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("DPoP-Nonce", "mock-par-nonce-1")
+                .set_body_json(json!({
+                    "error": "invalid_scope",
+                    "error_description": "scope not declared in client metadata"
+                })),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let (_state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+
+    let pars = login_par_scopes(&mock, &server).await;
+    assert_eq!(pars.len(), 2, "Spaces attempt, then one plain retry");
+    assert!(pars[0].iter().any(|s| s.starts_with("space:")));
+    assert_eq!(
+        pars[1],
+        legacy_core_scopes(),
+        "the retry is the unchanged sign-in request"
+    );
+}
+
+#[tokio::test]
+async fn test_login_spaces_sign_in_turned_off_never_probes() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    let (state, _server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let mut cfg = (*state.config).clone();
+    cfg.oauth.spaces_sign_in_scopes = Vec::new();
+    let mut cloned_state = (*state).clone();
+    cloned_state.config = Arc::new(cfg);
+    let updated_state = Arc::new(cloned_state);
+    let app = create_router(updated_state.clone()).with_state(updated_state.clone());
+    let server = TestServer::new(app).expect("create TestServer");
+
+    let pars = login_par_scopes(&mock, &server).await;
+    assert_eq!(pars, vec![legacy_core_scopes()]);
+    assert!(!mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.url.path() == SPACES_PROBE_PATH));
+}
