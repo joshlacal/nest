@@ -635,6 +635,7 @@ mod tests {
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE,
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
                 crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE,
+                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
                 crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE,
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
             ]

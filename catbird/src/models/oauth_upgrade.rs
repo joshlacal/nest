@@ -42,6 +42,13 @@ pub const MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE: &str =
 /// mailbox collections plus Space create/delete management (self authority).
 pub const LABYRINTH_MAILBOX_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
 
+/// The mailbox scope as it was before `inviteLinkSecret` was added (the form every client
+/// built before 2026-12-02 sends to `/auth/upgrade`). It stays requestable so those clients can
+/// still upgrade a session for encrypted history backup; a session that holds only this form
+/// cannot store invite-link secrets, and newer clients ask for `LABYRINTH_MAILBOX_SPACE_SCOPE`.
+/// Remove it once no supported client release sends it.
+pub const LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
+
 /// Labyrinth conversation Space scope: record read/create/update/delete on the exact
 /// conversation collections across any Space authority (`authority=*`).
 pub const LABYRINTH_CONVERSATION_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek";
@@ -73,6 +80,7 @@ pub const ALLOWLISTED_UPGRADE_SCOPES: &[&str] = &[
     MLS_CHAT_DEVICE_REPO_SCOPE,
     MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
     LABYRINTH_MAILBOX_SPACE_SCOPE,
+    LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
     LABYRINTH_CONVERSATION_SPACE_SCOPE,
     WEB_TILE_MASL_REPO_SCOPE,
 ];
@@ -235,9 +243,24 @@ mod tests {
         assert!(req.is_structurally_valid());
         assert!(req.has_only_allowlisted_scopes());
 
+        // Clients built before the invite-link scope change still send the previous form.
+        assert_eq!(
+            LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
+            LABYRINTH_MAILBOX_SPACE_SCOPE
+                .replace("&collection=blue.catbird.labyrinth.inviteLinkSecret", "")
+        );
+        let req = UpgradeStartRequest {
+            additional_scopes: vec![
+                LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS.to_string(),
+                LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+            ],
+            browser_nonce: nonce.clone(),
+        };
+        assert!(req.is_structurally_valid());
+        assert!(req.has_only_allowlisted_scopes());
+
         for retired in [
             "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
-            "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
             "space:blue.catbird.labyrinth.conversation?authority=*",
         ] {
             let req = UpgradeStartRequest {
