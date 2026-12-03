@@ -90,3 +90,9 @@ Nest holds **zero Circle role**. Nest is solely a confidential OAuth gateway and
 *   Nest **does not** bridge push notifications for Circles (Circle push is content-free and delivered directly by the AppView).
 
 Nest's only relevance to Circles is that its generic `/*lexicon` proxy forwards a client-supplied `atproto-proxy` header upstream, which is how clients route reads to the standalone Circle AppView (`did:web:circles.catbird.blue#atproto_circles`).
+
+## 4. Catbird 1.0 MLS, Push & Post-Quantum Transport Updates (December 2026)
+
+- **Direct `chat-dpop` MLS Auth:** Legacy v1 Nest-minted MLS chat tokens are retired (`#47`). Clients authenticate to their home `mls-ds` using standard AT Protocol service auth / `chat-dpop` and per-device Ed25519 request signatures across the 44 `authFull` endpoints (including encrypted group invite links and join requests, `#46`).
+- **Blind Push Wakes (`SealedWake` v2):** Nest seals 2,560-byte padded `SealedWake` v2 payloads before handing them to APNs/FCM, so the push providers cannot see MLS conversation metadata (Nest itself builds the sealed header from the conversation ID, generation, sequence and epoch, and never sees message plaintext), alongside adaptive `5s/15s/60s/300s` Bluesky DM polling (`#45`).
+- **Hybrid Post-Quantum Outbound TLS:** Outbound `reqwest`/`rustls` connections lead TLS 1.3 handshakes with the `X25519MLKEM768` hybrid post-quantum key share (`#48`).
