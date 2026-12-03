@@ -19,6 +19,16 @@ tokio = { version = "1", features = ["full"] }
 
 # HTTP Client
 reqwest = { version = "0.13", features = ["rustls", "json", "cookies", "multipart", "stream", "brotli", "gzip", "deflate"] }
+# Lead the gateway's reqwest TLS 1.3 handshakes (PDS, PLC, AppView, FCM and the
+# Petrel clients) with the X25519MLKEM768 hybrid key share. Not covered: APNs
+# (a2 is on rustls 0.22, which has no ML-KEM) and the Postgres connection (sqlx
+# uses ring). reqwest's rustls backend uses aws-lc-rs's default key-exchange groups,
+# and rustls only puts the hybrid group first (and sends its key share) when
+# `prefer-post-quantum` is on; without it the group is advertised last and a
+# server that also supports X25519 settles on the classical exchange. This
+# entry exists for Cargo feature unification with reqwest's rustls 0.23. It is
+# renamed because the dev-dependency `rustls` is a2's 0.22.
+rustls-pq = { package = "rustls", version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 flate2 = "1.0"
 brotli = "8.0"
 # AT Protocol
