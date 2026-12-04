@@ -259,6 +259,14 @@ pub fn decode_dpop_key(
     })
 }
 
+/// The `error` code of an OAuth error response body, or an empty string.
+fn oauth_error_code(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 pub fn redact_oauth_error_body(body: &str) -> String {
     #[derive(Deserialize)]
     struct OAuthErrorPayload {
@@ -920,7 +928,9 @@ impl OAuthService {
             }
         };
 
-        let new_dpop_key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        // The refresh token is bound to this session's DPoP key (RFC 9449 section 5):
+        // the refresh must be proved with it, and the new tokens stay bound to it.
+        let dpop_key = session.dpop_key.clone();
         let iss_url = url::Url::parse(&session.auth_server_iss).map_err(|e| {
             AppError::InvalidRequest(format!("Invalid auth server issuer URL: {e}"))
         })?;
@@ -941,7 +951,7 @@ impl OAuthService {
         let client_assertion = self.create_client_assertion(&session.auth_server_iss)?;
         let response = post_form_with_dpop(
             &token_client,
-            &new_dpop_key,
+            &dpop_key,
             &session.token_endpoint,
             &[
                 ("grant_type", "refresh_token"),
@@ -975,6 +985,13 @@ impl OAuthService {
                 redacted_error = %redacted_desc,
                 "Token refresh failed upstream"
             );
+            if matches!(status.as_u16(), 400 | 401) && oauth_error_code(&body) == "invalid_grant" {
+                // The authorization server no longer honors this grant, so no retry
+                // can succeed. Drop the dead session and ask the caller to authorize
+                // again; a new authorization stores a new session.
+                self.remove_session(user_did).await?;
+                return Err(AppError::Unauthorized(AuthReason::Expired));
+            }
             return Err(AppError::Internal(format!(
                 "Token refresh returned {status}: {redacted_desc}"
             )));
@@ -998,7 +1015,6 @@ impl OAuthService {
             .map(|exp| Utc::now() + chrono::Duration::seconds(exp));
 
         let new_token = token_data.access_token.clone();
-        let final_dpop_key = new_dpop_key.clone();
 
         let updated_session = UserOAuthSession {
             user_did: session.user_did,
@@ -1008,12 +1024,12 @@ impl OAuthService {
             auth_server_iss: session.auth_server_iss,
             expires_at,
             scope: token_data.scope.unwrap_or(session.scope),
-            dpop_key: new_dpop_key,
+            dpop_key: dpop_key.clone(),
         };
 
         self.store_session(updated_session).await?;
 
-        Ok((new_token, final_dpop_key))
+        Ok((new_token, dpop_key))
     }
 
     /// Retrieve stored session for a user from Postgres.
@@ -1554,8 +1570,13 @@ async fn post_form_with_dpop(
         (true, None) => Err(AppError::Internal(
             "Server demanded a DPoP nonce but sent no DPoP-Nonce header".into(),
         )),
-        // A genuine 400. Rebuild an equivalent error for the caller to report.
-        (false, _) => Err(AppError::Internal(format!("400 Bad Request: {body}"))),
+        // A genuine 400. Its body was consumed above, so hand the caller an
+        // equivalent response to inspect and report like any other failure.
+        (false, _) => axum::http::Response::builder()
+            .status(reqwest::StatusCode::BAD_REQUEST)
+            .body(body_bytes.to_vec())
+            .map(reqwest::Response::from)
+            .map_err(|e| AppError::Internal(format!("DPoP response rebuild failed: {e}"))),
     }
 }
 
@@ -2505,6 +2526,152 @@ mod tests {
             Some("rotated-next-refresh-token")
         );
         assert!(updated.expires_at.unwrap() > Utc::now());
+    }
+
+    async fn expired_session(
+        service: &OAuthService,
+        mock_server: &MockServer,
+        user_did: &str,
+    ) -> p256::ecdsa::SigningKey {
+        let dpop_key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        service
+            .store_session(UserOAuthSession {
+                user_did: user_did.to_string(),
+                access_token: "old-expired-access-token".to_string(),
+                refresh_token: Some("refresh-token-bound-to-the-session-key".to_string()),
+                token_endpoint: format!("{}/oauth/token", mock_server.uri()),
+                auth_server_iss: mock_server.uri(),
+                expires_at: Some(Utc::now() - Duration::minutes(5)),
+                scope: CIRCLE_SCOPE.to_string(),
+                dpop_key: dpop_key.clone(),
+            })
+            .await
+            .unwrap();
+        dpop_key
+    }
+
+    fn refresh_test_service(pool: PgPool) -> OAuthService {
+        setup_test_encryption_key();
+        OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        )
+    }
+
+    /// A refresh token is bound to the DPoP key of the session that obtained it.
+    /// An authorization server rejects a refresh proved with any other key
+    /// (bsky.social: `invalid_grant`, "DPoP proof does not match the expected
+    /// JKT") and revokes the grant. The refresh must be proved with the stored
+    /// key, and that key must stay the session's key afterwards.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn refresh_is_proved_with_the_sessions_own_dpop_key_and_keeps_it(pool: PgPool) {
+        let mock_server = MockServer::start().await;
+        let service = refresh_test_service(pool);
+        let user_did = "did:plc:refresh-keeps-dpop-key";
+        let session_key = expired_session(&service, &mock_server, user_did).await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "newly-refreshed-access-token",
+                "refresh_token": "rotated-next-refresh-token",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let (token, returned_key) = service
+            .get_valid_token(user_did, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(token, "newly-refreshed-access-token");
+        assert_eq!(returned_key.to_bytes(), session_key.to_bytes());
+        let stored = service.get_session(user_did).await.unwrap().unwrap();
+        assert_eq!(stored.dpop_key.to_bytes(), session_key.to_bytes());
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let proof = requests[0].headers.get("DPoP").unwrap().to_str().unwrap();
+        let header: serde_json::Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(proof.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let point = EncodedPoint::from(session_key.verifying_key());
+        assert_eq!(
+            header["jwk"]["x"],
+            URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+            "the refresh proof must carry the session key, not a new one"
+        );
+        assert_eq!(
+            header["jwk"]["y"],
+            URL_SAFE_NO_PAD.encode(point.y().unwrap())
+        );
+    }
+
+    /// Once the authorization server says the grant is gone, no retry can succeed.
+    /// The caller must be told to authorize again (401 `AuthRequired`), not handed
+    /// an internal error, and the dead session must not be offered again.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn refresh_rejected_as_invalid_grant_asks_for_authorization_again(pool: PgPool) {
+        let mock_server = MockServer::start().await;
+        let service = refresh_test_service(pool);
+        let user_did = "did:plc:refresh-invalid-grant";
+        expired_session(&service, &mock_server, user_did).await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "Invalid refresh token"
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let http = reqwest::Client::new();
+        let error = service.get_valid_token(user_did, &http).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Unauthorized(AuthReason::Expired)),
+            "{error:?}"
+        );
+        assert!(service.get_session(user_did).await.unwrap().is_none());
+        // The second call finds no session and never reaches the token endpoint.
+        let error = service.get_valid_token(user_did, &http).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AppError::Unauthorized(AuthReason::MissingOAuthSession)
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// Any other refresh failure (server error, rate limit) may be temporary: the
+    /// session is kept so a later call can try again.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn refresh_failure_other_than_invalid_grant_keeps_the_session(pool: PgPool) {
+        let mock_server = MockServer::start().await;
+        let service = refresh_test_service(pool);
+        let user_did = "did:plc:refresh-temporary-failure";
+        expired_session(&service, &mock_server, user_did).await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("upstream unavailable"))
+            .mount(&mock_server)
+            .await;
+
+        let error = service
+            .get_valid_token(user_did, &reqwest::Client::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Internal(_)), "{error:?}");
+        assert!(service.get_session(user_did).await.unwrap().is_some());
     }
 
     #[sqlx::test(migrations = "./migrations")]
