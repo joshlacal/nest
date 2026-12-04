@@ -495,6 +495,8 @@ impl OAuthService {
         let signing_input = format!("{header_b64}.{claims_b64}");
 
         let sig: p256::ecdsa::Signature = self.signing_key.sign(signing_input.as_bytes());
+        // Space authorities require canonical low-S ES256 client attestations.
+        let sig = sig.normalize_s().unwrap_or(sig);
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
 
         Ok(format!("{signing_input}.{sig_b64}"))

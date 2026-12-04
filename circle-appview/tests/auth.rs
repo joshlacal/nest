@@ -1858,6 +1858,25 @@ async fn space_authority_verifies_live_client_attestation_against_published_jwks
     );
 }
 #[sqlx::test(migrations = "./migrations")]
+async fn issued_space_client_attestations_use_canonical_es256_signatures(pool: PgPool) {
+    let setup = setup_test(pool).await;
+    for _ in 0..64 {
+        let token = setup
+            .state
+            .oauth_service
+            .sign_client_attestation("did:web:space-authority.example.com#atproto_pds")
+            .unwrap();
+        let (_, encoded_signature) = token.rsplit_once('.').unwrap();
+        let raw = URL_SAFE_NO_PAD.decode(encoded_signature).unwrap();
+        let signature = Signature::from_slice(&raw).unwrap();
+        assert!(
+            signature.normalize_s().is_none(),
+            "noncanonical attestation"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn key_rotation_with_curve_change_and_controllable_upstream(pool: PgPool) {
     let setup = setup_test(pool).await;
 
