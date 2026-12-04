@@ -21,6 +21,8 @@ const MAX_REPLAY_EVENTS: usize = 100_000;
 const MAX_CONNECTION_SECS: u64 = 300;
 const CURSOR_FLUSH_EVENTS: usize = 256;
 const HEALTH_SECS: i64 = 60;
+/// How far ahead of this server's clock an event timestamp may be and still be believed.
+const MAX_CLOCK_AHEAD_SECS: i64 = 30;
 const CONSUMER_LOCK: i64 = 0x434952434c454944;
 /// Bounds one current-PDS confirmation (DID resolution plus getRepoStatus) so a
 /// slow host cannot hold the sequential consumer.
@@ -164,10 +166,6 @@ fn decode_frame(bytes: &[u8]) -> anyhow::Result<Option<Event>> {
     let time = body
         .time
         .ok_or_else(|| anyhow::anyhow!("Missing event time"))?;
-    anyhow::ensure!(
-        time <= Utc::now() + chrono::Duration::seconds(30),
-        "Relay event from the future"
-    );
     if kind == "#account" {
         anyhow::ensure!(body.active.is_some(), "Missing account active field");
     }
@@ -193,6 +191,25 @@ fn decode_frame(bytes: &[u8]) -> anyhow::Result<Option<Event>> {
             && body.active == Some(false)
             && body.status.as_deref() == Some("deleted"),
     }))
+}
+
+/// The time to record for an event whose own timestamp is `time`.
+///
+/// An event's `time` is written by the PDS that emitted it and the relay passes it
+/// through unchecked, so one host with a wrong clock can stamp an event far ahead.
+/// The consumer uses the time only to judge how far behind the stream it is. A
+/// timestamp more than 30 seconds ahead says nothing about that, so such an event
+/// takes the time of the event before it on this connection, or counts as stale when
+/// it is the first one. The event itself is still processed and checkpointed.
+fn settle_event_time(
+    time: DateTime<Utc>,
+    previous: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    if time <= now + chrono::Duration::seconds(MAX_CLOCK_AHEAD_SECS) {
+        return time;
+    }
+    previous.unwrap_or(now - chrono::Duration::seconds(HEALTH_SECS + 1))
 }
 
 #[derive(Debug, Deserialize)]
@@ -653,6 +670,7 @@ async fn consume_connection(state: &AppState, relay: &url::Url) -> anyhow::Resul
         .execute(&state.db)
         .await?;
     let mut last_seq = saved.map(|(seq, _)| seq);
+    let mut last_time: Option<DateTime<Utc>> = None;
     let needs_reconcile = saved.is_none_or(|(_, at)| at.is_none());
     let mut reconciled = !needs_reconcile;
     let mut pending = None;
@@ -683,8 +701,10 @@ async fn consume_connection(state: &AppState, relay: &url::Url) -> anyhow::Resul
                 let message = message.ok_or_else(|| anyhow::anyhow!("Relay disconnected"))??;
                 match message {
                     Message::Binary(bytes) => {
-                        let Some(event) = decode_frame(&bytes)? else { continue; };
+                        let Some(mut event) = decode_frame(&bytes)? else { continue; };
                         if last_seq.is_some_and(|seq| event.seq <= seq) { continue; }
+                        event.time = settle_event_time(event.time, last_time, Utc::now());
+                        last_time = Some(event.time);
                         let fresh = event.time >= Utc::now() - chrono::Duration::seconds(HEALTH_SECS);
                         if caught_up && !fresh {
                             sqlx::query("UPDATE circle_identity_cursor SET caught_up=false WHERE relay_url=$1")
@@ -869,6 +889,70 @@ mod tests {
             json!({"seq":11,"did":AUTHOR,"time":Utc::now()})
         ))
         .is_err());
+    }
+
+    /// One PDS stamped an identity event an hour ahead (2026-12-04, relay seq
+    /// 36158632907). Rejecting it stopped the consumer at that event for the whole
+    /// hour and switched Circles off for everyone.
+    #[test]
+    fn future_dated_relay_event_decodes_and_borrows_the_previous_event_time() {
+        let now = Utc::now();
+        let ahead = now + chrono::Duration::hours(1);
+        let event = decode_frame(&frame(
+            "#identity",
+            json!({"seq":11,"did":AUTHOR,"time":ahead}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.seq, 11);
+        assert!(event.identity);
+
+        let previous = now - chrono::Duration::seconds(2);
+        assert_eq!(settle_event_time(event.time, Some(previous), now), previous);
+        // With nothing before it on the connection it must not count as fresh.
+        assert!(
+            settle_event_time(event.time, None, now) < now - chrono::Duration::seconds(HEALTH_SECS)
+        );
+        // Ordinary clock skew and past times are left alone.
+        let skewed = now + chrono::Duration::seconds(MAX_CLOCK_AHEAD_SECS - 1);
+        assert_eq!(settle_event_time(skewed, Some(previous), now), skewed);
+        let old = now - chrono::Duration::minutes(5);
+        assert_eq!(settle_event_time(old, Some(previous), now), old);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn future_dated_event_advances_the_cursor_and_keeps_readiness(pool: PgPool) {
+        seed(&pool).await;
+        let now = Utc::now();
+        let before = Event {
+            seq: 10,
+            time: now,
+            did: None,
+            identity: false,
+            account: false,
+            deletion_hint: false,
+        };
+        checkpoint(&pool, RELAY, &before).await.unwrap();
+        assert!(is_healthy(&pool, RELAY).await.unwrap());
+
+        let mut event = decode_frame(&frame(
+            "#identity",
+            json!({"seq":11,"did":AUTHOR,"time":now + chrono::Duration::hours(1)}),
+        ))
+        .unwrap()
+        .unwrap();
+        event.time = settle_event_time(event.time, Some(before.time), Utc::now());
+        checkpoint(&pool, RELAY, &event).await.unwrap();
+        assert_eq!(cursor(&pool).await, 11);
+        assert!(is_healthy(&pool, RELAY).await.unwrap());
+
+        // During a replay of old events it must not make the stream look current.
+        let stale = now - chrono::Duration::minutes(10);
+        event.seq = 12;
+        event.time = settle_event_time(now + chrono::Duration::hours(1), Some(stale), Utc::now());
+        checkpoint(&pool, RELAY, &event).await.unwrap();
+        assert_eq!(cursor(&pool).await, 12);
+        assert!(!is_healthy(&pool, RELAY).await.unwrap());
     }
 
     fn state(pool: PgPool) -> AppState {
