@@ -14,8 +14,9 @@
 #
 # Then it applies the retention policy and prunes. See README.md.
 #
-# Usage: catbird-backup.sh [backup|prune|check|verify]
-#   backup  dump, upload and apply retention (default; what the timer runs)
+# Usage: catbird-backup.sh [backup|files|prune|check|verify]
+#   backup  dump, upload extra dirs, and apply retention (default; what the timer runs)
+#   files   upload BACKUP_EXTRA_DIRS only (no Postgres dump or prune)
 #   prune   apply retention only
 #   check   restic integrity check of a sample of the repository data
 #   verify  restore the newest dump of every database into a scratch database,
@@ -62,6 +63,10 @@ BACKUP_JOURNAL_DIR="${BACKUP_JOURNAL_DIR:-}"
 BACKUP_JOURNAL_STOP_UNIT="${BACKUP_JOURNAL_STOP_UNIT:-}"
 JOURNAL_RESTIC_REPOSITORY="${JOURNAL_RESTIC_REPOSITORY:-}"
 JOURNAL_RESTIC_PASSWORD_FILE="${JOURNAL_RESTIC_PASSWORD_FILE:-}"
+
+# Optional space-separated host directories to back up into the primary restic
+# repository under tag `catbird-files` (and `dir:<slug>`), separate from DB dumps.
+BACKUP_EXTRA_DIRS="${BACKUP_EXTRA_DIRS:-}"
 
 # Optional dead-man's-switch URL (for example a healthchecks.io check). The
 # script pings URL/start, URL on success and URL/fail on failure.
@@ -184,13 +189,45 @@ backup_journal() {
   rm -rf -- "$copy"
 }
 
+backup_extra_dirs() {
+  [[ -n "$BACKUP_EXTRA_DIRS" ]] || return 0
+  local -a dirs=()
+  local dir slug
+  read -r -a dirs <<<"$BACKUP_EXTRA_DIRS"
+  for dir in "${dirs[@]}"; do
+    dir="${dir%/}"
+    [[ -n "$dir" ]] || continue
+    [[ -d "$dir" ]] || die "extra backup directory $dir does not exist"
+    slug="${dir#/}"
+    slug="${slug//\//-}"
+    log "backing up directory $dir (tag dir:$slug)"
+    restic_db backup --quiet \
+      --host "$BACKUP_HOST_TAG" \
+      --tag catbird-files --tag "dir:$slug" \
+      "$dir"
+  done
+}
+
 apply_retention() {
   log "applying retention: $KEEP_DAILY daily, $KEEP_WEEKLY weekly, $KEEP_MONTHLY monthly"
   local keep=(--keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY")
   (( KEEP_MONTHLY > 0 )) && keep+=(--keep-monthly "$KEEP_MONTHLY")
+  # A run that is killed while it holds a repository lock leaves the lock
+  # behind, and `forget --prune` then refuses to run, every day, until someone
+  # notices. `unlock` removes only stale locks (the process that made it is
+  # gone, or it has not been refreshed for 30 minutes). A lock held by a live
+  # restic stays, and the retention below still waits its turn behind it.
+  restic_db unlock --quiet
+  if [[ -n "$BACKUP_JOURNAL_DIR" ]]; then
+    restic_journal unlock --quiet
+  fi
   # --group-by host,tags keeps a separate history for each database.
   restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-db \
     --group-by host,tags "${keep[@]}" --prune
+  if [[ -n "$BACKUP_EXTRA_DIRS" ]]; then
+    restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-files \
+      --group-by host,tags "${keep[@]}" --prune
+  fi
   if [[ -n "$BACKUP_JOURNAL_DIR" ]]; then
     restic_journal forget --quiet --host "$BACKUP_HOST_TAG" --tag recovery-journal \
       --group-by host,tags "${keep[@]}" --prune
@@ -215,6 +252,7 @@ run_backup() {
     dump_database "$db"
   done
   backup_journal
+  backup_extra_dirs
   apply_retention
   log "backup finished"
   ping_health
@@ -256,8 +294,9 @@ run_verify() {
 require restic
 case "$MODE" in
   backup) run_backup ;;
+  files)  backup_extra_dirs ;;
   prune)  apply_retention ;;
   check)  restic_db check --read-data-subset=5% ;;
   verify) run_verify ;;
-  *) die "unknown mode: $MODE (use backup, prune, check or verify)" ;;
+  *) die "unknown mode: $MODE (use backup, files, prune, check or verify)" ;;
 esac
