@@ -50,6 +50,13 @@ pub async fn get_keys_handler(
     tracing::debug!("Handling getKeys request");
     let space_uri = q.space.as_str();
     let limit = checked_limit(Some(q.limit))?;
+    if is_owners_unactivated_circle(&state, space_uri, &user.did).await? {
+        return Ok((
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"keys":[],"latestKeyVersion":0,"skipped":0}"#,
+        )
+            .into_response());
+    }
     access::check_member_access(&state, space_uri, &user.did).await?;
 
     let rows: Vec<(i64, String, String, serde_json::Value)> = sqlx::query_as(
@@ -105,6 +112,37 @@ pub async fn get_keys_handler(
         entries.join(",")
     );
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+/// True when the caller is the Space's own authority and this AppView has no row for
+/// the Space yet.
+///
+/// Creating an encrypted Circle writes the first key record to the Space and reads it
+/// back through `getKeys` before `activateCircle`, which is the call that first tells
+/// this AppView the Space exists. Nothing is indexed at that point, so the truthful
+/// answer is an empty page. The member check would instead answer `NotFound`, which is
+/// not a declared `getKeys` error and which the app reports as an invalid response,
+/// failing the creation. Only the authority gets the empty page (its DID is part of the
+/// Space URI, so this reveals nothing), and only while its account is active; every
+/// other caller still goes through the member check.
+async fn is_owners_unactivated_circle(
+    state: &AppState,
+    space_uri: &str,
+    user_did: &str,
+) -> Result<bool, AppError> {
+    if access::extract_authority_did(space_uri)? != user_did {
+        return Ok(false);
+    }
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM circles WHERE space_uri = $1)")
+            .bind(space_uri)
+            .fetch_one(&state.db)
+            .await?;
+    if known {
+        return Ok(false);
+    }
+    access::ensure_active_account(state, user_did).await?;
+    Ok(true)
 }
 
 /// The optional `limit` param (1..=64, default 64). The generated query type defaults it

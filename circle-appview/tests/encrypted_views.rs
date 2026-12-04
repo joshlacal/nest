@@ -1223,3 +1223,48 @@ async fn get_keys_scans_past_malformed_rows(pool: PgPool) {
     assert_eq!(key_versions(&out), vec![4]);
     assert_eq!(out["skipped"], json!(3));
 }
+
+/// While a Circle is being created, the owner writes the first key record to the Space
+/// and reads it back here before `activateCircle` has told this AppView the Space
+/// exists. That read answers with an empty page ("not indexed yet"), not an undeclared
+/// `NotFound`. Only the Space's own authority gets that answer.
+#[sqlx::test(migrations = "./migrations")]
+async fn get_keys_for_the_owners_not_yet_activated_circle_is_an_empty_page(pool: PgPool) {
+    const UNACTIVATED: &str =
+        "at:space/did:plc:alice-enc-views/blue.catbird.circle.encrypted/not-activated";
+    let setup = setup(&pool).await;
+    let query = format!("space={}&sinceVersion=0&limit=64", url_encode(UNACTIVATED));
+
+    let (status, body) = xrpc_get(
+        &setup,
+        OWNER_DID,
+        &setup.owner_key,
+        "blue.catbird.circle.getKeys",
+        &query,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let out: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(out["keys"], json!([]));
+    assert_eq!(out["latestKeyVersion"], json!(0));
+    assert_eq!(out["skipped"], json!(0));
+
+    // Anyone else asking about a Space this AppView does not know is still refused.
+    let (status, _) = xrpc_get(
+        &setup,
+        BOB_DID,
+        &setup.bob_key,
+        "blue.catbird.circle.getKeys",
+        &query,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The read created nothing: the Circle is still unknown here.
+    let known: i64 = sqlx::query_scalar("SELECT count(*) FROM circles WHERE space_uri = $1")
+        .bind(UNACTIVATED)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(known, 0);
+}
