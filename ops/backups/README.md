@@ -93,6 +93,20 @@ taken. Two rules keep a restore honest:
    again for every DID deleted after the snapshot's date, before reopening the
    service.
 
+### A run that was killed
+
+restic locks the repository while it works. A run that is killed (a reboot, a
+manual stop, an out-of-memory kill) leaves its lock behind, and `forget
+--prune` refuses to run while any lock exists. The dumps of later nights still
+upload, but nothing is pruned and the unit ends as failed. This happened on
+netcup from December 1 to December 4, 2026.
+
+The script now runs `restic unlock` before it applies retention. That removes
+only stale locks: the process that made the lock is gone, or the lock has not
+been refreshed for 30 minutes. A lock held by a running restic is left alone.
+
+Nothing reports a failed run unless `BACKUP_HEALTHCHECK_URL` is set, so set it.
+
 ## Setting it up on a host
 
 Do this on each VPS that runs PostgreSQL. Commands are for Ubuntu/Debian.
