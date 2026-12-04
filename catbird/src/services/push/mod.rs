@@ -1,3 +1,4 @@
+pub mod alert_image;
 pub mod apns;
 pub mod chat_text_seal;
 pub mod decision;

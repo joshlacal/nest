@@ -87,6 +87,9 @@ pub struct LogMessage {
     pub sender: LogSender,
     #[serde(default)]
     pub text: Option<String>,
+    /// A shared post or a join link. Message content: never logged.
+    #[serde(default)]
+    pub embed: Option<serde_json::Value>,
     pub sent_at: String,
 }
 
@@ -97,6 +100,7 @@ impl std::fmt::Debug for LogMessage {
             .field("id", &self.id)
             .field("sender", &self.sender)
             .field("text", &self.text.as_ref().map(|_| "<redacted>"))
+            .field("embed", &self.embed.as_ref().map(|_| "<redacted>"))
             .field("sent_at", &self.sent_at)
             .finish()
     }
@@ -151,6 +155,11 @@ pub struct ChatPushEvent {
     pub message_id: String,
     #[serde(default)]
     pub message_text: String,
+    /// The picture of a post the message shares, if it may be shown
+    /// (`push::alert_image`). Message content: never serialized in the clear,
+    /// only inside the sealed preview.
+    #[serde(default, skip_serializing)]
+    pub image_url: Option<String>,
     pub sent_at: String,
     pub auth_generation: i64,
     /// Source log revision for durable read suppression; legacy events omit it.
@@ -166,6 +175,7 @@ impl std::fmt::Debug for ChatPushEvent {
             .field("convo_id", &self.convo_id)
             .field("message_id", &self.message_id)
             .field("message_text", &"<redacted>")
+            .field("image_url", &self.image_url.as_ref().map(|_| "<redacted>"))
             .field("sent_at", &self.sent_at)
             .field("auth_generation", &self.auth_generation)
             .field("log_rev", &self.log_rev)

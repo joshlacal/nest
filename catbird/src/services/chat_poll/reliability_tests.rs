@@ -75,6 +75,7 @@ fn message(convo: &str, rev: &str, id: &str) -> LogMessageEvent {
                 did: "did:plc:senderfixture".into(),
             },
             text: Some("fixture preview text".into()),
+            embed: None,
             sent_at: chrono::Utc::now().to_rfc3339(),
         },
     }
@@ -1100,7 +1101,12 @@ async fn queued_chat_text_is_erased_on_hold_and_after_the_retention_window() {
     };
     let opened = |sealed: Option<String>, message_id: &str| {
         sealed.and_then(|s| {
-            crate::services::push::chat_text_seal::open(&s, "did:plc:localpollfixture", message_id)
+            crate::services::push::chat_text_seal::open_preview(
+                &s,
+                "did:plc:localpollfixture",
+                message_id,
+            )
+            .map(|p| p.text)
         })
     };
     assert_eq!(

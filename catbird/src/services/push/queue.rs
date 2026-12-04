@@ -26,9 +26,15 @@ pub async fn enqueue_chat_tx(
     let mut persisted = event.clone();
     persisted.message_text.clear();
     let mut record = serde_json::to_value(persisted)?;
-    let preview = crate::services::chat_poll::types::chat_push_preview(Some(&event.message_text));
+    let preview = super::chat_text_seal::ChatPreview {
+        text: crate::services::chat_poll::types::chat_push_preview(Some(&event.message_text)),
+        image: event
+            .image_url
+            .as_deref()
+            .and_then(super::alert_image::allowed),
+    };
     if let Some(sealed) =
-        super::chat_text_seal::seal(&preview, &event.recipient_did, &event.message_id)
+        super::chat_text_seal::seal_preview(&preview, &event.recipient_did, &event.message_id)
     {
         record[super::chat_text_seal::SEALED_TEXT_KEY] = Value::String(sealed);
     }

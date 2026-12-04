@@ -39,6 +39,10 @@ pub struct ThreadEvidence {
     /// The text of the post that was liked or reposted, for the alert. Held in
     /// memory for this one delivery; never stored and never logged.
     subject_text: Option<String>,
+    /// The post's first picture, if it has one and neither the post nor its
+    /// author is labeled. Whether this push may show it is decided by
+    /// `alert_image::may_show`. Held in memory for this one delivery.
+    image: Option<String>,
     observed_at: Instant,
 }
 
@@ -62,6 +66,10 @@ impl ThreadEvidence {
     /// post has text.
     pub fn subject_text(&self) -> Option<&str> {
         self.subject_text.as_deref()
+    }
+    /// The picture of the post this push is about, when it has a clean one.
+    pub fn image(&self) -> Option<&str> {
+        self.image.as_deref()
     }
     pub fn relevant_uri(&self) -> &str {
         &self.relevant_uri
@@ -197,6 +205,7 @@ struct PostProof {
     root_uri: String,
     muted: bool,
     text: String,
+    image: Option<String>,
 }
 
 /// Whether the post this push is about is the thing acted on (a like or a
@@ -264,6 +273,7 @@ fn parse_post_proof(body: &[u8], requested: &str) -> Result<PostProof> {
         root_uri: root.to_owned(),
         muted,
         text,
+        image: super::alert_image::from_post_view(post),
     })
 }
 
@@ -358,6 +368,7 @@ async fn resolve_inner(state: &Arc<AppState>, row: &QueueRow) -> Result<ThreadEv
         relevant_uri,
         root_uri: proof.root_uri,
         muted: proof.muted,
+        image: proof.image,
         subject_text: (alert_quotes_subject(&row.notification_type) && !proof.text.is_empty())
             .then_some(proof.text),
         observed_at,
@@ -411,6 +422,21 @@ mod tests {
     }
     fn parse(value: Value) -> Result<PostProof> {
         parse_post_proof(value.to_string().as_bytes(), SUBJECT)
+    }
+
+    #[test]
+    fn the_post_picture_is_read_unless_the_post_is_labeled() {
+        let thumb = "https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:a/bafy@jpeg";
+        let mut with_picture = post(json!(false), false);
+        with_picture["posts"][0]["embed"] =
+            json!({"$type": "app.bsky.embed.images#view", "images": [{"thumb": thumb}]});
+        assert_eq!(
+            parse(with_picture.clone()).unwrap().image.as_deref(),
+            Some(thumb)
+        );
+        with_picture["posts"][0]["labels"] = json!([{"val": "porn"}]);
+        assert_eq!(parse(with_picture).unwrap().image, None);
+        assert_eq!(parse(post(json!(false), false)).unwrap().image, None);
     }
 
     #[test]
@@ -523,6 +549,7 @@ mod tests {
             root_uri: ROOT.into(),
             muted: false,
             subject_text: None,
+            image: None,
             observed_at: Instant::now(),
         };
         assert!(proof.matches(&event, 7, 3));

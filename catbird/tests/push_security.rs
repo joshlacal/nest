@@ -1708,6 +1708,7 @@ async fn test_mid_poll_reauth_stale_event_rejected() {
         convo_id: "convo_123".to_string(),
         message_id: "msg_456".to_string(),
         message_text: "Hello from old session".to_string(),
+        image_url: None,
         // Keep this event fresh so the source-age hold cannot mask the
         // authorization-generation fence this regression is exercising.
         sent_at: Utc::now().to_rfc3339(),

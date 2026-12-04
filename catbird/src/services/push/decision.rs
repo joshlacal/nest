@@ -161,7 +161,18 @@ impl PushDecisionEngine {
         let subject_text = thread_evidence
             .as_ref()
             .and_then(|evidence| evidence.subject_text());
-        let notification = build_notification(row, prefs, actor_label.as_deref(), subject_text);
+        // A picture is shown only when the recipient has a reason to expect it.
+        let picture_allowed =
+            super::alert_image::may_show(&row.notification_type, moderation.verdict.following);
+        let extras = AlertExtras {
+            subject_text,
+            image: thread_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.image())
+                .filter(|_| picture_allowed),
+            picture_allowed,
+        };
+        let notification = build_notification(row, prefs, actor_label.as_deref(), extras);
         let deliveries = registrations
             .into_iter()
             .map(|registration| (registration, notification.clone()))
@@ -257,7 +268,23 @@ fn alert_words(
 /// The most post or message text an alert shows, in characters.
 const ALERT_TEXT_MAX_CHARS: usize = 160;
 
-fn build_chat_notification(row: &QueueRow, actor_label: Option<&str>) -> ApnsNotification {
+/// What the delivery decision learned beyond the queue row.
+#[derive(Clone, Copy, Default)]
+struct AlertExtras<'a> {
+    /// The liked or reposted post's text.
+    subject_text: Option<&'a str>,
+    /// A social push's picture, already cleared by `alert_image::may_show`.
+    image: Option<&'a str>,
+    /// Whether this push may show a picture at all. A chat push carries its
+    /// picture inside the sealed preview, so the rule is applied when it opens.
+    picture_allowed: bool,
+}
+
+fn build_chat_notification(
+    row: &QueueRow,
+    actor_label: Option<&str>,
+    picture_allowed: bool,
+) -> ApnsNotification {
     let field = |key: &str| {
         row.event_record_json
             .get(key)
@@ -269,12 +296,18 @@ fn build_chat_notification(row: &QueueRow, actor_label: Option<&str>) -> ApnsNot
     // The preview, sealed in the row by this process. It does not open after a
     // restart, and it is gone once the queue has erased it (a held or
     // long-retried row); the alert then says only that a message arrived.
-    let preview = super::chat_text_seal::open(
+    let preview = super::chat_text_seal::open_preview(
         field(super::chat_text_seal::SEALED_TEXT_KEY),
         &row.recipient_did,
         message_id,
     )
     .unwrap_or_default();
+    let image = preview
+        .image
+        .as_deref()
+        .filter(|_| picture_allowed)
+        .and_then(super::alert_image::allowed);
+    let preview = preview.text;
     let words = alert_words(
         "chat_message",
         actor_label.unwrap_or("New message"),
@@ -292,6 +325,10 @@ fn build_chat_notification(row: &QueueRow, actor_label: Option<&str>) -> ApnsNot
     // it the extension falls back to its own generic line.
     if words.body != "Sent you a message" {
         custom_data.insert("messageText".to_string(), words.body.clone());
+    }
+    // The picture of a post the message shares. The extension downloads it.
+    if let Some(image) = image {
+        custom_data.insert(super::alert_image::IMAGE_URL_KEY.to_string(), image);
     }
 
     ApnsNotification {
@@ -312,10 +349,10 @@ fn build_notification(
     row: &QueueRow,
     _prefs: &PushPreferencesDocument,
     actor_label: Option<&str>,
-    subject_text: Option<&str>,
+    extras: AlertExtras<'_>,
 ) -> ApnsNotification {
     if row.notification_type == "chat_message" {
-        return build_chat_notification(row, actor_label);
+        return build_chat_notification(row, actor_label, extras.picture_allowed);
     }
     let actor_label = actor_label
         .map(str::to_string)
@@ -326,7 +363,14 @@ fn build_notification(
         .get("text")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    let words = alert_words(&row.notification_type, &actor_label, text, subject_text);
+    let words = alert_words(
+        &row.notification_type,
+        &actor_label,
+        text,
+        extras.subject_text,
+    );
+    // Re-checked here so nothing but a Bluesky CDN address can leave in a push.
+    let image = extras.image.and_then(super::alert_image::allowed);
 
     let mut custom_data = HashMap::new();
     custom_data.insert("reason".to_string(), row.notification_type.clone());
@@ -344,13 +388,19 @@ fn build_notification(
     if let Some(thread_root_uri) = &row.thread_root_uri {
         custom_data.insert("threadRootUri".to_string(), thread_root_uri.clone());
     }
+    // A push with a picture wakes the app's notification extension, which
+    // downloads and attaches it. One without stays a plain alert.
+    let has_image = image.is_some();
+    if let Some(image) = image {
+        custom_data.insert(super::alert_image::IMAGE_URL_KEY.to_string(), image);
+    }
 
     ApnsNotification {
         title: words.title,
         body: words.body,
         user_did: row.recipient_did.clone(),
         custom_data,
-        mutable_content: false,
+        mutable_content: has_image,
         thread_id: None,
     }
 }
@@ -404,7 +454,7 @@ mod tests {
             &row,
             &PushPreferencesDocument::default(),
             Some("Alice Example"),
-            None,
+            AlertExtras::default(),
         );
 
         assert_eq!(notification.title, "Alice Example");
@@ -416,8 +466,12 @@ mod tests {
     fn social_notification_body_avoids_raw_did_when_label_missing() {
         let row = queue_row("repost");
 
-        let notification =
-            build_notification(&row, &PushPreferencesDocument::default(), None, None);
+        let notification = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            None,
+            AlertExtras::default(),
+        );
 
         assert_eq!(notification.title, "Someone");
         assert_eq!(notification.body, "Reposted your post");
@@ -430,7 +484,7 @@ mod tests {
         row.event_record_json = json!({
             "convoId": "conversation-1",
             "messageId": "message-1",
-            "sealedText": super::super::chat_text_seal::seal("see you at six", "did:plc:recipient", "message-1"),
+            "sealedText": sealed("see you at six", "did:plc:recipient", "message-1"),
             "messageText": "a key the chat alert never reads",
             "text": "a key the chat alert never reads",
             "recipientDid": "did:plc:untrusted-event-recipient",
@@ -440,7 +494,7 @@ mod tests {
             &row,
             &PushPreferencesDocument::default(),
             Some("Alice"),
-            None,
+            AlertExtras::default(),
         );
         assert_eq!(notification.title, "Alice");
         assert_eq!(notification.body, "see you at six");
@@ -460,14 +514,92 @@ mod tests {
         assert_eq!(notification.thread_id.as_deref(), Some("chat:aade54abfc42f9f1c0919f253ea44189672ec4125865c3cb292e4b933df6ad1a:conversation-1"));
     }
 
+    fn sealed(text: &str, recipient_did: &str, message_id: &str) -> Option<String> {
+        sealed_with(text, None, recipient_did, message_id)
+    }
+
+    fn sealed_with(
+        text: &str,
+        image: Option<&str>,
+        recipient_did: &str,
+        message_id: &str,
+    ) -> Option<String> {
+        use super::super::chat_text_seal::{seal_preview, ChatPreview};
+        seal_preview(
+            &ChatPreview {
+                text: text.to_string(),
+                image: image.map(str::to_string),
+            },
+            recipient_did,
+            message_id,
+        )
+    }
+
+    const THUMB: &str = "https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:a/bafy@jpeg";
+
+    #[test]
+    fn a_social_push_with_a_picture_wakes_the_extension_and_one_without_does_not() {
+        let row = queue_row("like");
+        let with_picture = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            Some("Robin"),
+            AlertExtras {
+                subject_text: None,
+                image: Some(THUMB),
+                picture_allowed: true,
+            },
+        );
+        assert!(with_picture.mutable_content);
+        assert_eq!(with_picture.custom_data["imageUrl"], THUMB);
+        assert!(!with_picture.custom_data.contains_key("type"));
+
+        let plain = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            Some("Robin"),
+            AlertExtras::default(),
+        );
+        assert!(!plain.mutable_content);
+        assert!(!plain.custom_data.contains_key("imageUrl"));
+
+        let off_cdn = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            Some("Robin"),
+            AlertExtras {
+                subject_text: None,
+                image: Some("https://evil.example/x.jpg"),
+                picture_allowed: true,
+            },
+        );
+        assert!(!off_cdn.mutable_content);
+        assert!(!off_cdn.custom_data.contains_key("imageUrl"));
+    }
+
+    #[test]
+    fn a_chat_picture_is_shown_only_when_the_sender_is_followed() {
+        let mut row = queue_row("chat_message");
+        row.event_record_json = json!({
+            "convoId": "c", "messageId": "m",
+            "sealedText": sealed_with("look at this", Some(THUMB), &row.recipient_did, "m")
+        });
+        let followed = build_chat_notification(&row, Some("Alice"), true);
+        assert_eq!(followed.body, "look at this");
+        assert_eq!(followed.custom_data["imageUrl"], THUMB);
+        let stranger = build_chat_notification(&row, Some("Alice"), false);
+        assert_eq!(stranger.body, "look at this");
+        assert!(!stranger.custom_data.contains_key("imageUrl"));
+    }
+
     #[test]
     fn a_preview_sealed_for_another_row_is_not_shown() {
         let mut row = queue_row("chat_message");
         row.event_record_json = json!({
             "convoId": "c", "messageId": "m",
-            "sealedText": super::super::chat_text_seal::seal("not yours", "did:plc:someone-else", "m")
+            "sealedText": sealed("not yours", "did:plc:someone-else", "m")
         });
-        let notification = build_chat_notification(&row, Some("Alice"));
+        let notification = build_chat_notification(&row, Some("Alice"), false);
         assert_eq!(notification.body, "Sent you a message");
     }
 
@@ -480,13 +612,18 @@ mod tests {
             &row,
             &PushPreferencesDocument::default(),
             Some("Alice"),
-            None,
+            AlertExtras::default(),
         );
         assert_eq!(notification.title, "Alice");
         assert_eq!(notification.body, "Sent you a message");
         assert!(!notification.custom_data.contains_key("messageText"));
 
-        let unnamed = build_notification(&row, &PushPreferencesDocument::default(), None, None);
+        let unnamed = build_notification(
+            &row,
+            &PushPreferencesDocument::default(),
+            None,
+            AlertExtras::default(),
+        );
         assert_eq!(unnamed.title, "New message");
     }
 
@@ -495,9 +632,9 @@ mod tests {
         let mut row = queue_row("chat_message");
         row.event_record_json = json!({
             "convoId": "c", "messageId": "m",
-            "sealedText": super::super::chat_text_seal::seal(&"é".repeat(500), &row.recipient_did, "m")
+            "sealedText": sealed(&"é".repeat(500), &row.recipient_did, "m")
         });
-        let notification = build_chat_notification(&row, Some("Alice"));
+        let notification = build_chat_notification(&row, Some("Alice"), false);
         assert_eq!(notification.body.chars().count(), ALERT_TEXT_MAX_CHARS);
         assert_eq!(notification.custom_data["messageText"], notification.body);
     }
@@ -577,8 +714,8 @@ mod tests {
     #[test]
     fn debug_output_never_carries_text() {
         let mut row = queue_row("chat_message");
-        row.event_record_json = json!({ "convoId": "c", "messageId": "m", "sealedText": super::super::chat_text_seal::seal("sekrit words", &row.recipient_did, "m") });
-        let notification = build_chat_notification(&row, Some("Alice"));
+        row.event_record_json = json!({ "convoId": "c", "messageId": "m", "sealedText": sealed("sekrit words", &row.recipient_did, "m") });
+        let notification = build_chat_notification(&row, Some("Alice"), false);
         assert!(!format!("{row:?}").contains("sekrit"));
         assert!(!format!("{notification:?}").contains("sekrit"));
     }
@@ -587,22 +724,22 @@ mod tests {
     fn chat_thread_is_stable_for_messages_and_scoped_to_account_and_conversation() {
         let mut row = queue_row("chat_message");
         row.event_record_json = json!({ "convoId": "conversation-1", "messageId": "message-1" });
-        let first = build_chat_notification(&row, None);
+        let first = build_chat_notification(&row, None, false);
         row.event_record_json["messageId"] = json!("message-2");
         assert_eq!(
             first.thread_id,
-            build_chat_notification(&row, None).thread_id
+            build_chat_notification(&row, None, false).thread_id
         );
         row.recipient_did = "did:plc:other-account".to_string();
         assert_ne!(
             first.thread_id,
-            build_chat_notification(&row, None).thread_id
+            build_chat_notification(&row, None, false).thread_id
         );
         row.recipient_did = first.user_did.clone();
         row.event_record_json["convoId"] = json!("conversation-2");
         assert_ne!(
             first.thread_id,
-            build_chat_notification(&row, None).thread_id
+            build_chat_notification(&row, None, false).thread_id
         );
     }
 }

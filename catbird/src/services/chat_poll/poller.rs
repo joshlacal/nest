@@ -1177,6 +1177,11 @@ async fn persist_log_page_with_multiplier(
                 convo_id: event.convo_id.clone(),
                 message_id: event.message.id.clone(),
                 message_text: super::types::chat_push_preview(event.message.text.as_deref()),
+                image_url: event
+                    .message
+                    .embed
+                    .as_ref()
+                    .and_then(crate::services::push::alert_image::from_shared_post),
                 sent_at: event.message.sent_at.clone(),
                 auth_generation,
                 log_rev: Some(event.rev.clone()),
@@ -1270,6 +1275,7 @@ mod tests {
                     did: sender_did.to_string(),
                 },
                 text: Some("hello".to_string()),
+                embed: None,
                 sent_at: "2026-07-06T00:00:00Z".to_string(),
             },
         }
