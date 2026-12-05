@@ -2591,7 +2591,7 @@ mod wake_dispatch_tests {
     }
 
     #[test]
-    fn invite_link_wake_kinds_parse_and_seal_while_unknown_remains_rejected() {
+    fn invite_link_and_device_added_wake_kinds_parse_and_seal_while_unknown_remains_rejected() {
         for (raw_kind, expected_variant) in [
             (
                 "group_join_fulfillment_needed",
@@ -2601,6 +2601,7 @@ mod wake_dispatch_tests {
                 "group_join_request_pending",
                 WakePayloadWakeKind::GroupJoinRequestPending,
             ),
+            ("deviceAdded", WakePayloadWakeKind::DeviceAdded),
         ] {
             let body = serde_json::to_vec(&json!({
                 "pushKey": PUSH_KEY,
