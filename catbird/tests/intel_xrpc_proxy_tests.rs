@@ -116,6 +116,8 @@ fn intel_service_ref_and_endpoints_are_registered() {
     assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.expandGraphNeighborhood"));
     assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getQuoteChain"));
     assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getTopicClusters"));
+    assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getClusterTrends"));
+    assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getClusterTrendFeed"));
 }
 
 #[tokio::test]
@@ -214,6 +216,68 @@ async fn intel_proxy_mints_pds_service_auth_and_forwards_get_query_with_repeated
         .map(|(_, v)| v.into_owned())
         .collect();
     assert_eq!(seeds, vec!["did:plc:synth1", "did:plc:synth2"]);
+}
+
+#[tokio::test]
+async fn intel_proxy_forwards_cluster_trends_and_trend_feed_get_queries() {
+    let pds = MockServer::start().await;
+    let intel = MockServer::start().await;
+
+    for (lexicon, raw_q, token) in [
+        (
+            "blue.catbird.intel.getClusterTrends",
+            "scope=auto&dedup=true&excludePolitical=true&includePosts=true&limit=15",
+            "intel-jwt-cluster-trends-1",
+        ),
+        (
+            "blue.catbird.intel.getClusterTrendFeed",
+            "trendId=c497_abc123&limit=30",
+            "intel-jwt-cluster-trend-feed-1",
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.server.getServiceAuth"))
+            .and(query_param("aud", INTEL_APPVIEW_SERVICE_REF))
+            .and(query_param("lxm", lexicon))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "token": token })),
+            )
+            .expect(1)
+            .mount(&pds)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/xrpc/{lexicon}")))
+            .and(header("authorization", format!("Bearer {token}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "lxm": lexicon })),
+            )
+            .expect(1)
+            .mount(&intel)
+            .await;
+
+        let (state, session, dpop_data) =
+            build_intel_test_fixture(pds.uri(), intel.uri(), true).await;
+        let mut headers = HeaderMap::new();
+        headers.insert("atproto-proxy", INTEL_APPVIEW_SERVICE_REF.parse().unwrap());
+
+        let response = catbird::handlers::atproto::proxy_xrpc(
+            axum::extract::State(state),
+            axum::Extension(session),
+            None,
+            Some(axum::Extension(dpop_data)),
+            Method::GET,
+            axum::extract::Path(lexicon.to_string()),
+            axum::extract::RawQuery(Some(raw_q.to_string())),
+            headers,
+            axum::body::Body::empty(),
+        )
+        .await
+        .expect("Intel GET cluster trends proxy succeeds");
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 #[tokio::test]

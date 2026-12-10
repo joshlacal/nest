@@ -41,6 +41,8 @@ pub const INTEL_ENDPOINTS: &[&str] = &[
     "blue.catbird.intel.expandGraphNeighborhood",
     "blue.catbird.intel.getQuoteChain",
     "blue.catbird.intel.getTopicClusters",
+    "blue.catbird.intel.getClusterTrends",
+    "blue.catbird.intel.getClusterTrendFeed",
     "blue.catbird.onboarding.getCatalog",
     "blue.catbird.onboarding.getSceneCards",
     "blue.catbird.onboarding.getCalibrationSwipes",
