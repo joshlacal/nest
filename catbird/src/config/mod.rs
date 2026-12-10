@@ -823,11 +823,15 @@ pub fn default_optional_scopes() -> Vec<String> {
 }
 
 /// Default scopes added at sign-in for a server that implements Spaces: what encrypted chat
-/// needs to enrol a device and keep its Labyrinth mailbox and conversation archives, minus
-/// `atproto`, which every sign-in already requests. The mailbox scope is the current one
-/// (with invite-link secrets); the pre-invite-link spelling stays requestable on upgrade only.
+/// needs to enrol a device and keep its Labyrinth mailbox and conversation archives, and the
+/// two Circle space scopes, so that turning on chat or Circles later needs no second consent
+/// screen. `atproto` is left out because every sign-in already requests it. The mailbox scope
+/// is the current one (with invite-link secrets); the pre-invite-link spelling stays
+/// requestable on upgrade only.
 pub fn default_spaces_sign_in_scopes() -> Vec<String> {
     vec![
+        crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
         crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
@@ -2779,7 +2783,7 @@ mod spaces_sign_in_scope_tests {
             config.spaces_sign_in_scopes,
             default_spaces_sign_in_scopes()
         );
-        assert_eq!(config.spaces_sign_in_scopes.len(), 6);
+        assert_eq!(config.spaces_sign_in_scopes.len(), 8);
         assert!(!config.spaces_sign_in_scopes.iter().any(|s| s == "atproto"));
     }
 

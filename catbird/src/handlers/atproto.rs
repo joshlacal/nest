@@ -494,13 +494,121 @@ pub async fn login(
 /// Handle OAuth callback
 ///
 /// GET /auth/callback?code=...&state=...&iss=...
+///
+/// Browsers sometimes ask for this URL twice: they drop the first request and send it again,
+/// or reload it after the answer. The authorization code works once, so the callback is
+/// processed by one request, in its own task so that a dropped connection cannot stop it
+/// halfway, and a repeated request with the same state and code is sent where the first one
+/// was. See [`crate::services::oauth_callback_replay`].
 pub async fn oauth_callback(
     State(state): State<Arc<AppState>>,
-    Query(mut callback): Query<OAuthCallback>,
+    Query(callback): Query<OAuthCallback>,
     jar: CookieJar,
-) -> AppResult<(CookieJar, Response)> {
+) -> Response {
+    use crate::services::oauth_callback_replay::{
+        CallbackReplay, Entry, WAIT_FOR_FIRST_REQUEST, WAIT_POLL_INTERVAL,
+    };
+    use axum::response::IntoResponse;
+    use tracing::Instrument;
+
     tracing::info!("OAuth callback received");
 
+    let mut replay = CallbackReplay::new(
+        &state,
+        &callback.state,
+        callback.code.as_deref().unwrap_or_default(),
+    );
+    if let Some(replay) = replay.as_mut() {
+        let deadline = Instant::now() + WAIT_FOR_FIRST_REQUEST;
+        loop {
+            match replay.enter().await {
+                Ok(Entry::First) => break,
+                Ok(Entry::Finished(location)) => {
+                    tracing::info!("OAuth callback repeated; sending the first request's redirect");
+                    return Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("Location", location)
+                        .body(Body::empty())
+                        .unwrap_or_else(|e| {
+                            tracing::error!(error = %e, "Failed to build replayed redirect response");
+                            AppError::Internal("Failed to build redirect response".into())
+                                .into_response()
+                        });
+                }
+                Ok(Entry::InProgress) if Instant::now() < deadline => {
+                    tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+                }
+                Ok(Entry::InProgress) => {
+                    tracing::warn!(
+                        "OAuth callback repeated; the first request did not finish in time"
+                    );
+                    return AppError::Upstream {
+                        status: 409,
+                        message: "OAuth callback already in progress".into(),
+                    }
+                    .into_response();
+                }
+                Err(error) => {
+                    tracing::error!(%error, "OAuth callback could not reach the session store");
+                    return AppError::AuthTemporarilyUnavailable("OAuth store unavailable".into())
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    let mut task_replay = replay.clone();
+    let task = tokio::spawn(
+        async move {
+            let response = process_oauth_callback(state, callback, jar)
+                .await
+                .into_response();
+            if let Some(replay) = task_replay.as_mut() {
+                match replayable_redirect(&response) {
+                    Some(location) => replay.record(location).await,
+                    None => replay.release().await,
+                }
+            }
+            response
+        }
+        .in_current_span(),
+    );
+    match task.await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "OAuth callback task ended without an answer");
+            if let Some(replay) = replay.as_mut() {
+                replay.release().await;
+            }
+            AppError::Internal("OAuth callback failed".into()).into_response()
+        }
+    }
+}
+
+/// The target of a redirect that a repeated callback request may be given again: one that
+/// sets no cookie, so that sending it twice hands out nothing the first answer did not.
+fn replayable_redirect(response: &Response) -> Option<&str> {
+    if response.status() != StatusCode::FOUND
+        || response
+            .headers()
+            .contains_key(axum::http::header::SET_COOKIE)
+    {
+        return None;
+    }
+    response
+        .headers()
+        .get(axum::http::header::LOCATION)?
+        .to_str()
+        .ok()
+}
+
+/// Redeems the provider's callback: finishes a sign-in or a scope upgrade and answers with the
+/// redirect back to the app.
+async fn process_oauth_callback(
+    state: Arc<AppState>,
+    mut callback: OAuthCallback,
+    jar: CookieJar,
+) -> AppResult<(CookieJar, Response)> {
     let store = state
         .auth_store
         .as_ref()

@@ -175,6 +175,8 @@ nest/catbird/src/
 
 1. **Login**: iOS requests login URL -> Nest generates PAR -> redirects to PDS
 2. **Callback**: PDS redirects to Nest -> token exchange (Private Key JWT) -> creates Redis session -> redirects to iOS with session cookie
+   - **Repeated callback requests** (`services/oauth_callback_replay.rs`): browsers sometimes ask for the callback URL twice (Safari drops the first request and sends it again, or reloads it). The authorization code works once, so one request per `(state, code)` does the work, in its own task so a dropped connection cannot stop it halfway, and a repeat within 60 seconds is sent to the same redirect. Only a `302` that sets no cookie is replayed; any other outcome releases the claim so a retry can run. A repeat waits up to 20 seconds for the first request, then gets `409`.
+   - **Sign-in scopes on a Spaces server**: when the account's server implements Spaces, sign-in also asks for `default_spaces_sign_in_scopes()` (`config/mod.rs`): the encrypted-chat scopes and both Circle space scopes, so turning on chat or Circles later needs no second consent screen. Every one must be declared in the static client metadata at `https://catbird.blue/oauth-client-metadata.json` and its space type must be a published lexicon, or the authorization server refuses consent. `CATBIRD__OAUTH__SPACES_SIGN_IN_SCOPES` overrides the list; set it empty to turn the addition off.
 3. **Requests**: Cookie validated -> access token retrieved from Redis -> refreshed if expired -> DPoP-signed request to PDS
 4. **Scope upgrade** (`services/oauth_upgrade.rs`): `POST /auth/upgrade` (session + browser nonce) -> PDS consent -> fixed callback `https://catbird.blue/oauth/permission-callback` -> `POST /auth/upgrade/exchange` -> `POST /auth/upgrade/commit`. Commit activates the candidate session atomically; the old session stays live until then. Only `ALLOWED_UPGRADE_SCOPES` can be requested.
 
@@ -194,7 +196,7 @@ Catmos keeps two scope lists. `CATMOS_OAUTH_SCOPES` (default `atproto transition
 
 ## Deployment
 
-Nest runs as a systemd service (`catbird-nest-prod.service`) on port 3000, launched via `doppler run --project catbird-nest --config prd -- .../target/release/catbird`.
+Nest runs as a systemd service (`catbird-nest-prod.service`) on port 3006 (3000 is the default outside production), launched via `doppler run --project catbird-nest --config prd -- .../target/release/catbird`.
 
 > **Note:** `catbird-nest-dev.service` is the **disabled legacy unit** (inactive/dead) — `dev-api.catbird.blue` was retired ~Apr 2026. `catbird-nest-prod` is the live deployment.
 

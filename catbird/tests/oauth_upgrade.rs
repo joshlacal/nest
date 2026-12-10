@@ -2779,3 +2779,253 @@ async fn test_login_spaces_sign_in_turned_off_never_probes() {
         .iter()
         .any(|r| r.url.path() == SPACES_PROBE_PATH));
 }
+
+// ---------------------------------------------------------------------------
+// Repeated and dropped callback requests
+//
+// A browser sometimes asks for the provider's redirect twice: it sends the request, drops it,
+// and sends it again, or reloads it after the answer. The authorization code works once, so
+// the second request must get the first one's answer rather than an error.
+// ---------------------------------------------------------------------------
+
+/// Starts an `identity:handle` upgrade for a freshly seeded session and returns the path the
+/// provider sends the browser back to.
+async fn start_upgrade_and_callback_path(
+    mock: &MockServer,
+    state: &AppState,
+    server: &TestServer,
+) -> String {
+    let old_session_id = Uuid::new_v4().to_string();
+    seed_active_session(
+        state,
+        &old_session_id,
+        FIXED_TEST_DID,
+        vec!["atproto", "transition:generic", "transition:chat.bsky"],
+    )
+    .await;
+    let start_resp = server
+        .post("/auth/upgrade")
+        .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+        .add_header("origin", CATBIRD_ORIGIN)
+        .json(&json!({
+            "additional_scopes": ["identity:handle"],
+            "browser_nonce": BROWSER_NONCE,
+        }))
+        .await;
+    assert_status(&start_resp, StatusCode::OK, "Expected 200 on /auth/upgrade");
+    let requests = mock.received_requests().await.expect("received requests");
+    let upgrade_state = par_state(&requests);
+    format!(
+        "/auth/callback?code=mock_upgrade_code_777&state={}&iss={}",
+        urlencoding::encode(&upgrade_state),
+        urlencoding::encode(ISSUER)
+    )
+}
+
+/// The `state` of the most recent pushed authorization request.
+fn par_state(requests: &[WiremockRequest]) -> String {
+    let par = requests
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/par")
+        .last()
+        .expect("PAR request recorded");
+    url::form_urlencoded::parse(&par.body)
+        .find(|(k, _)| k == "state")
+        .expect("state in PAR request")
+        .1
+        .into_owned()
+}
+
+async fn token_request_count(mock: &MockServer) -> usize {
+    mock.received_requests()
+        .await
+        .expect("received requests")
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/token")
+        .count()
+}
+
+fn location_of(response: &TestResponse) -> String {
+    response
+        .header("Location")
+        .to_str()
+        .expect("valid Location header")
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_upgrade_callback_repeated_request_gets_the_first_redirect() {
+    let _env_guard = EnvVarGuard::set("CATBIRD_TEST_OAUTH_IDENTIFIER", FIXED_TEST_DID).await;
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(
+        &mock,
+        FIXED_TEST_DID,
+        "atproto transition:generic transition:chat.bsky identity:handle",
+    )
+    .await;
+    let (state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let callback_path = start_upgrade_and_callback_path(&mock, &state, &server).await;
+
+    let first = server.get(&callback_path).await;
+    assert_status(&first, StatusCode::FOUND, "First callback must redirect");
+    let first_location = location_of(&first);
+    assert!(
+        first_location.starts_with(&format!("{FIXED_UPGRADE_CALLBACK_URL}?code=")),
+        "First callback must carry the one-time code, got: {first_location}"
+    );
+
+    let second = server.get(&callback_path).await;
+    assert_status(
+        &second,
+        StatusCode::FOUND,
+        "A repeated callback must be answered, not refused",
+    );
+    assert_eq!(
+        location_of(&second),
+        first_location,
+        "A repeated callback must get the first request's redirect"
+    );
+    assert!(
+        second.maybe_header("Set-Cookie").is_none(),
+        "A repeated callback must not set a cookie"
+    );
+    assert_eq!(
+        token_request_count(&mock).await,
+        1,
+        "The authorization code must be redeemed exactly once"
+    );
+}
+
+#[tokio::test]
+async fn test_upgrade_callback_finishes_when_the_browser_drops_the_request() {
+    let _env_guard = EnvVarGuard::set("CATBIRD_TEST_OAUTH_IDENTIFIER", FIXED_TEST_DID).await;
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(
+        &mock,
+        FIXED_TEST_DID,
+        "atproto transition:generic transition:chat.bsky identity:handle",
+    )
+    .await;
+    // A slow token endpoint, so the first request is still redeeming the code when it is dropped.
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("DPoP-Nonce", "mock-token-nonce")
+                .set_delay(Duration::from_millis(700))
+                .set_body_json(json!({
+                    "access_token": "mock-access-token-slow",
+                    "refresh_token": "mock-refresh-token-slow",
+                    "token_type": "DPoP",
+                    "expires_in": 3600,
+                    "sub": FIXED_TEST_DID,
+                    "scope": "atproto transition:generic transition:chat.bsky identity:handle"
+                })),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let (state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let callback_path = start_upgrade_and_callback_path(&mock, &state, &server).await;
+
+    let dropped = tokio::time::timeout(Duration::from_millis(150), async {
+        server.get(&callback_path).await
+    })
+    .await;
+    assert!(
+        dropped.is_err(),
+        "The first request must still be in flight when the browser drops it"
+    );
+
+    let second = server.get(&callback_path).await;
+    assert_status(
+        &second,
+        StatusCode::FOUND,
+        "The request the browser sends again must redirect",
+    );
+    let location = location_of(&second);
+    assert!(
+        location.starts_with(&format!("{FIXED_UPGRADE_CALLBACK_URL}?code=")),
+        "The upgrade must finish despite the dropped request, got: {location}"
+    );
+    assert_eq!(
+        token_request_count(&mock).await,
+        1,
+        "The authorization code must be redeemed exactly once"
+    );
+}
+
+#[tokio::test]
+async fn test_login_callback_repeated_request_gets_the_first_redirect() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(
+        &mock,
+        FIXED_TEST_DID,
+        "atproto transition:generic transition:chat.bsky",
+    )
+    .await;
+    let (_state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+
+    let encoded_did = urlencoding::encode(FIXED_TEST_DID);
+    let login = server
+        .get(&format!(
+            "/auth/login?identifier={encoded_did}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
+        ))
+        .await;
+    assert_status(&login, StatusCode::FOUND, "Expected 302 on /auth/login");
+    let login_state = par_state(&mock.received_requests().await.expect("received requests"));
+    let callback_path = format!(
+        "/auth/callback?code=mock_login_code_1&state={}&iss={}",
+        urlencoding::encode(&login_state),
+        urlencoding::encode(ISSUER)
+    );
+
+    let first = server.get(&callback_path).await;
+    assert_status(&first, StatusCode::FOUND, "First callback must redirect");
+    let first_location = location_of(&first);
+    assert!(
+        first_location.starts_with("https://catbird.blue/oauth/callback?code="),
+        "First callback must hand the app its exchange code, got: {first_location}"
+    );
+
+    let second = server.get(&callback_path).await;
+    assert_status(
+        &second,
+        StatusCode::FOUND,
+        "A repeated sign-in callback must be answered, not refused",
+    );
+    assert_eq!(
+        location_of(&second),
+        first_location,
+        "A repeated sign-in callback must get the first request's redirect"
+    );
+    assert_eq!(
+        token_request_count(&mock).await,
+        1,
+        "The authorization code must be redeemed exactly once"
+    );
+}
+
+#[tokio::test]
+async fn test_login_on_spaces_server_asks_for_circle_scopes_too() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    let (_state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+
+    let pars = login_par_scopes(&mock, &server).await;
+    assert_eq!(pars.len(), 1, "one PAR for a Spaces server");
+    for scope in [
+        catbird::models::oauth_upgrade::CIRCLE_SPACE_SCOPE,
+        catbird::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE,
+    ] {
+        assert!(
+            pars[0].contains(scope),
+            "sign-in on a Spaces server must ask for {scope}"
+        );
+    }
+}
