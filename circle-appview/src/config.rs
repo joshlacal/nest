@@ -274,6 +274,8 @@ pub struct AppState {
     pub credential_store: Arc<CredentialStore>,
     pub space_client: Arc<SpaceClient>,
     pub space_locks: Arc<crate::access::SpaceLockManager>,
+    /// Coalesces member-list refreshes and remembers recent failures per Space.
+    pub member_refresh: Arc<crate::member_refresh::MemberRefreshCoordinator>,
     /// Where the revision sweep resumes budget-cut listWriters listings.
     pub listing_resume: Arc<crate::sync::ListingResumePoints>,
     pub profile_hydrator: Arc<crate::hydration::ProfileHydrator>,
@@ -368,6 +370,7 @@ impl AppState {
             credential_store,
             space_client,
             space_locks,
+            member_refresh: Default::default(),
             listing_resume: Arc::new(crate::sync::ListingResumePoints::new()),
             profile_hydrator,
             oauth_service,

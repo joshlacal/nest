@@ -193,6 +193,7 @@ async fn setup_test(pool: PgPool) -> TestSetup {
         credential_store: credential_store.clone(),
         space_client,
         space_locks,
+        member_refresh: Default::default(),
         listing_resume: Default::default(),
         profile_hydrator,
         oauth_service,

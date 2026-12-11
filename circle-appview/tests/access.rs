@@ -128,6 +128,7 @@ async fn setup_test(pool: PgPool) -> TestSetup {
         credential_store,
         space_client,
         space_locks,
+        member_refresh: Default::default(),
         listing_resume: Default::default(),
         profile_hydrator,
         oauth_service,
@@ -1498,7 +1499,7 @@ async fn test_activate_circle_missing_grant_returns_auth_required_not_404_and_pr
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn membership_and_authority_app_access_expire_after_thirty_seconds_with_expired_oauth(
+async fn membership_and_authority_app_access_expire_after_the_hard_bound_with_expired_oauth(
     pool: PgPool,
 ) {
     let setup = setup_test(pool.clone()).await;
@@ -1547,7 +1548,7 @@ async fn membership_and_authority_app_access_expire_after_thirty_seconds_with_ex
     access::check_member_access(&state, &space, AUTHORITY_DID)
         .await
         .unwrap();
-    sqlx::query("UPDATE circle_member_cache_meta SET last_refreshed_at=now()-INTERVAL '31 seconds' WHERE space_uri=$1")
+    sqlx::query("UPDATE circle_member_cache_meta SET last_refreshed_at=now()-INTERVAL '121 seconds' WHERE space_uri=$1")
         .bind(&space).execute(&pool).await.unwrap();
     for did in [ALICE_DID, AUTHORITY_DID] {
         assert!(matches!(

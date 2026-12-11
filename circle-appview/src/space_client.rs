@@ -450,6 +450,54 @@ pub struct DefaultSpaceHostTransport {
     test_root_cert: Option<reqwest::Certificate>,
     dns_resolver: Arc<dyn SpaceHostDnsResolver>,
     allow_loopback_for_test: bool,
+    /// Pinned clients reused across calls (see [`PinnedClientCache`]).
+    client_cache: Arc<PinnedClientCache>,
+}
+
+/// How long a resolved, SSRF-checked address and its client are reused before
+/// the host is resolved and checked again.
+pub const PINNED_CLIENT_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bound on a Space host DNS lookup.
+const SPACE_HOST_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Bound on opening a connection to a Space host.
+const SPACE_HOST_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_CACHED_PINNED_CLIENTS: usize = 512;
+
+/// Pinned `reqwest::Client`s keyed by scheme, host and port. Each client is
+/// built with `.resolve(host, addr)` for one address that passed the SSRF
+/// checks, so reuse never re-resolves the name; after [`PINNED_CLIENT_TTL`]
+/// the host is resolved and checked again. Reuse keeps the connection pool
+/// (TCP and TLS) warm instead of paying DNS, connect and handshake per call.
+#[derive(Default)]
+pub struct PinnedClientCache {
+    entries: std::sync::Mutex<HashMap<String, (reqwest::Client, std::time::Instant)>>,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl PinnedClientCache {
+    fn get(&self, key: &str) -> Option<reqwest::Client> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .get(key)
+            .filter(|(_, built_at)| built_at.elapsed() < PINNED_CLIENT_TTL)
+            .map(|(client, _)| client.clone())
+    }
+
+    fn insert(&self, key: String, client: reqwest::Client) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, (_, built_at)| built_at.elapsed() < PINNED_CLIENT_TTL);
+        if entries.len() >= MAX_CACHED_PINNED_CLIENTS {
+            entries.clear();
+        }
+        entries.insert(key, (client, std::time::Instant::now()));
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Clients built (cache misses) so far.
+    pub fn build_count(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl Default for DefaultSpaceHostTransport {
@@ -464,6 +512,7 @@ impl DefaultSpaceHostTransport {
             test_root_cert: None,
             dns_resolver: Arc::new(DefaultSpaceHostDnsResolver),
             allow_loopback_for_test: false,
+            client_cache: Default::default(),
         }
     }
 
@@ -472,6 +521,7 @@ impl DefaultSpaceHostTransport {
             test_root_cert: None,
             dns_resolver,
             allow_loopback_for_test: false,
+            client_cache: Default::default(),
         }
     }
 
@@ -483,6 +533,7 @@ impl DefaultSpaceHostTransport {
             test_root_cert: cert,
             dns_resolver,
             allow_loopback_for_test: false,
+            client_cache: Default::default(),
         }
     }
 
@@ -495,6 +546,7 @@ impl DefaultSpaceHostTransport {
             test_root_cert: cert,
             dns_resolver,
             allow_loopback_for_test: allow_loopback,
+            client_cache: Default::default(),
         }
     }
 
@@ -503,7 +555,13 @@ impl DefaultSpaceHostTransport {
             test_root_cert: None,
             dns_resolver: Arc::new(DefaultSpaceHostDnsResolver),
             allow_loopback_for_test: allow_loopback,
+            client_cache: Default::default(),
         }
+    }
+
+    /// The transport's pinned-client cache.
+    pub fn client_cache(&self) -> &PinnedClientCache {
+        &self.client_cache
     }
 
     pub fn allows_loopback_for_test(&self) -> bool {
@@ -539,17 +597,23 @@ impl DefaultSpaceHostTransport {
         }
 
         let port = target_url.port().unwrap_or(443);
+        let cache_key = format!("{}://{host}:{port}", target_url.scheme());
+        if let Some(client) = self.client_cache.get(&cache_key) {
+            return Ok(client);
+        }
 
-        let addrs = self
-            .dns_resolver
-            .resolve_dns(host, port)
-            .await
-            .map_err(|e| match e {
-                AuthReason::SsrfBlocked => AppError::Unauthorized(AuthReason::SsrfBlocked),
-                other => {
-                    AppError::Internal(format!("DNS resolution failed for {host}:{port}: {other}"))
-                }
-            })?;
+        let addrs = tokio::time::timeout(
+            SPACE_HOST_DNS_TIMEOUT,
+            self.dns_resolver.resolve_dns(host, port),
+        )
+        .await
+        .map_err(|_| AppError::Internal(format!("DNS resolution timed out for {host}:{port}")))?
+        .map_err(|e| match e {
+            AuthReason::SsrfBlocked => AppError::Unauthorized(AuthReason::SsrfBlocked),
+            other => {
+                AppError::Internal(format!("DNS resolution failed for {host}:{port}: {other}"))
+            }
+        })?;
 
         if addrs.is_empty() {
             return Err(AppError::Internal(format!(
@@ -570,6 +634,8 @@ impl DefaultSpaceHostTransport {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(SPACE_HOST_CONNECT_TIMEOUT)
+            .pool_idle_timeout(PINNED_CLIENT_TTL)
             .resolve(host, pinned_addr);
 
         if let Some(cert) = &self.test_root_cert {
@@ -578,9 +644,11 @@ impl DefaultSpaceHostTransport {
             builder = builder.danger_accept_invalid_certs(true);
         }
 
-        builder
+        let client = builder
             .build()
-            .map_err(|e| AppError::Internal(format!("Failed to build pinned HTTPS client: {e}")))
+            .map_err(|e| AppError::Internal(format!("Failed to build pinned HTTPS client: {e}")))?;
+        self.client_cache.insert(cache_key, client.clone());
+        Ok(client)
     }
 }
 
@@ -2728,6 +2796,50 @@ mod tests {
                 other
             ),
         }
+    }
+
+    #[derive(Default)]
+    struct CountingResolver(std::sync::atomic::AtomicUsize);
+    impl SpaceHostDnsResolver for CountingResolver {
+        fn resolve_dns<'a>(
+            &'a self,
+            _host: &'a str,
+            port: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, AuthReason>> + Send + 'a>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(vec![SocketAddr::from(([93, 184, 216, 34], port))]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_clients_are_reused_per_host_without_re_resolving() {
+        let resolver = Arc::new(CountingResolver::default());
+        let transport = DefaultSpaceHostTransport::with_dns_resolver(resolver.clone());
+        let a = url::Url::parse("https://pds.example.com/xrpc/one").unwrap();
+        let a2 = url::Url::parse("https://pds.example.com/xrpc/two?cursor=x").unwrap();
+        let b = url::Url::parse("https://other.example.com/xrpc/one").unwrap();
+        transport.build_pinned_client(&a).await.unwrap();
+        transport.build_pinned_client(&a2).await.unwrap();
+        transport.build_pinned_client(&a).await.unwrap();
+        assert_eq!(resolver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(transport.client_cache().build_count(), 1);
+        transport.build_pinned_client(&b).await.unwrap();
+        assert_eq!(resolver.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(transport.client_cache().build_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn ssrf_rejection_is_never_cached_as_a_client() {
+        let transport = DefaultSpaceHostTransport::new();
+        let url = url::Url::parse("https://127.0.0.1/xrpc/endpoint").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                transport.build_pinned_client(&url).await,
+                Err(AppError::Unauthorized(AuthReason::SsrfBlocked))
+            ));
+        }
+        assert_eq!(transport.client_cache().build_count(), 0);
     }
 
     #[tokio::test]

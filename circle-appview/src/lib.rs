@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod hydration;
 pub mod identity_events;
 pub mod media;
+pub mod member_refresh;
 pub mod moderation;
 pub mod notifications;
 pub mod notify;
