@@ -1165,7 +1165,7 @@ impl SyncEngine {
                     JOIN circles c ON c.space_uri = m.space_uri AND c.deleted_at IS NULL AND c.app_access_granted = true
                     JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
                     WHERE m.space_uri = $1 AND m.member_did = $2 AND m.can_read = true
-                      AND meta.last_refreshed_at > now() - INTERVAL '30 seconds'
+                      AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
                       AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN (m.member_did, c.authority_did))
                     "#,
                 )
@@ -1728,7 +1728,7 @@ impl SyncEngine {
                     JOIN circles c ON c.space_uri = m.space_uri AND c.deleted_at IS NULL AND c.app_access_granted = true
                     JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
                     WHERE m.space_uri = $1 AND m.member_did = $2 AND m.can_read = true
-                      AND meta.last_refreshed_at > now() - INTERVAL '30 seconds'
+                      AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
                       AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN (m.member_did, c.authority_did))
                     "#,
                 )

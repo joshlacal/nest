@@ -291,15 +291,15 @@ async fn list_circles_handler(
         LEFT JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri
         LEFT JOIN circle_preferences pref ON pref.space_uri = c.space_uri AND pref.member_did = $1
         WHERE c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids) AND c.app_access_granted = true
-          AND (
-              c.authority_did = $1
-              OR (
-                  m.member_did IS NOT NULL
-                  AND meta.app_access_granted = true
-                  AND meta.access_epoch = c.access_epoch
-                  AND meta.last_refreshed_at > now() - INTERVAL '30 seconds'
-              )
-          )
+          -- The same predicate verify_member_access authorizes on without
+          -- contacting the host: a member list within the hard freshness bound
+          -- for the current access epoch that grants this app, and the caller
+          -- is the owner or a reading member. Owner and authority account
+          -- status is the circle_inactive_dids filter above.
+          AND meta.app_access_granted = true
+          AND meta.access_epoch = c.access_epoch
+          AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
+          AND (c.authority_did = $1 OR m.member_did IS NOT NULL)
           AND (
               $2::timestamptz IS NULL
               OR c.created_at < $2
@@ -335,17 +335,15 @@ async fn list_circles_handler(
         None
     };
 
+    // The query above already applied the authorization predicate, so rows are
+    // not re-verified one by one (that cost ~11 queries and possibly a host
+    // round trip per Circle). Key versions come from one batched query.
+    let listed_spaces: Vec<String> = result_rows.iter().map(|r| r.0.clone()).collect();
+    let key_versions = crate::feed::summary_key_versions(&state.db, &listed_spaces).await?;
     let mut circles = Vec::with_capacity(result_rows.len());
     for (space_uri, circle_id, authority_did, display_name, _created_at, muted, member_count) in
         result_rows
     {
-        if access::verify_member_access(&state, space_uri, &user.did).await?
-            != access::MemberAccessOutcome::Authorized
-        {
-            return Err(AppError::AccessRemoved(
-                "Circle membership changed while listing".into(),
-            ));
-        }
         let circle_tid = Tid::parse(circle_id)
             .map_err(|e| AppError::Internal(format!("Invalid circle TID: {e}")))?;
         let uri = SpaceRef::parse(space_uri)
@@ -360,7 +358,7 @@ async fn list_circles_handler(
             name: String::from(display_name),
             owner,
             uri,
-            latest_key_version: crate::feed::summary_key_version(&state.db, space_uri).await?,
+            latest_key_version: key_versions.get(space_uri.as_str()).copied(),
             extra_data: None,
         });
     }

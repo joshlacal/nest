@@ -3,9 +3,13 @@ use crate::auth::{
 };
 use crate::config::AppState;
 use crate::error::{AppError, AuthReason};
+use crate::member_refresh::{
+    MAX_CONCURRENT_REFRESHES, MEMBER_CACHE_HARD_TTL_SECS, MEMBER_CACHE_SOFT_TTL_SECS,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use petrel_catbird::generated::blue::catbird::circle::defs::CircleSummary;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -594,15 +598,21 @@ pub async fn verify_member_access(
     .await
     .map_err(AppError::Database)?;
 
+    // A list younger than the hard bound authorizes; past the soft bound it is
+    // revalidated in the background so the next request sees fresh data.
     let now = Utc::now();
-    let is_fresh =
-        cache_meta
-            .as_ref()
-            .is_some_and(|(refreshed_at, _, meta_epoch, meta_app_access)| {
-                *meta_app_access
-                    && *meta_epoch == circle_epoch
-                    && now.signed_duration_since(*refreshed_at).num_seconds() < 30
-            });
+    let cache_age = cache_meta
+        .as_ref()
+        .filter(|(_, _, meta_epoch, meta_app_access)| {
+            *meta_app_access && *meta_epoch == circle_epoch
+        })
+        .map(|(refreshed_at, _, _, _)| now.signed_duration_since(*refreshed_at).num_seconds());
+    let is_fresh = cache_age.is_some_and(|age| age < MEMBER_CACHE_HARD_TTL_SECS);
+    if cache_age
+        .is_some_and(|age| (MEMBER_CACHE_SOFT_TTL_SECS..MEMBER_CACHE_HARD_TTL_SECS).contains(&age))
+    {
+        spawn_background_refreshes(state, vec![space_uri.to_string()]);
+    }
 
     if is_fresh {
         if is_authority {
@@ -622,8 +632,9 @@ pub async fn verify_member_access(
         // Cached denial or miss: revalidate against PDS
     }
 
-    // Refresh member cache from owner's PDS
-    match refresh_member_cache(state, space_uri).await {
+    // Refresh member cache from owner's PDS, unless a refresh just failed: the
+    // answer would be the same indeterminate denial, only slower.
+    match refresh_member_cache_unless_backing_off(state, space_uri).await {
         Ok(members) => {
             if is_authority || members.iter().any(|m| m == user_did) {
                 Ok(MemberAccessOutcome::Authorized)
@@ -670,13 +681,21 @@ pub const MAX_FORMER_MEMBER_REVALIDATIONS_PER_REQUEST: i64 = 5;
 /// Circles a refresh dropped the user from. The host sends no membership
 /// notification, so this is how a re-added member's own listing finds a quiet
 /// Circle again. A user who was never on a member list causes no refresh.
+///
+/// Spaces whose list is missing, past the hard bound or from an older access
+/// epoch, and claimed former-member Circles, are refreshed before returning
+/// (several at once, see [`MAX_CONCURRENT_REFRESHES`]); merely soft-stale ones
+/// are refreshed in the background and keep being served meanwhile.
 pub async fn revalidate_stale_member_spaces(
     state: &AppState,
     user_did: &str,
 ) -> Result<(), AppError> {
-    let mut stale_spaces: Vec<String> = sqlx::query_scalar(
+    let stale_rows: Vec<(String, bool)> = sqlx::query_as(
         r#"
-        SELECT DISTINCT c.space_uri
+        SELECT DISTINCT c.space_uri,
+               (meta.last_refreshed_at IS NULL
+                OR meta.last_refreshed_at <= now() - INTERVAL '120 seconds'
+                OR meta.access_epoch <> c.access_epoch) AS must_block
         FROM circles c
         LEFT JOIN circle_member_cache m ON m.space_uri = c.space_uri AND m.member_did = $1
         LEFT JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri
@@ -719,21 +738,98 @@ pub async fn revalidate_stale_member_spaces(
     .fetch_all(&state.db)
     .await
     .map_err(AppError::Database)?;
-    for space_uri in former_spaces {
-        if !stale_spaces.contains(&space_uri) {
-            stale_spaces.push(space_uri);
+
+    let mut blocking = Vec::new();
+    let mut background = Vec::new();
+    for (space_uri, must_block) in stale_rows {
+        if must_block {
+            blocking.push(space_uri);
+        } else {
+            background.push(space_uri);
         }
     }
-
-    for space_uri in stale_spaces {
-        let _ = refresh_member_cache(state, &space_uri).await;
+    // Former-member Circles are hidden until refreshed, so a re-added member's
+    // own request waits for them (at most MAX_FORMER_MEMBER_REVALIDATIONS_PER_REQUEST).
+    // The DB claim above already paces these (once per 30 s each), so they
+    // skip the in-memory failure backoff.
+    let mut blocking: Vec<(String, bool)> = blocking.into_iter().map(|s| (s, true)).collect();
+    for space_uri in former_spaces {
+        background.retain(|s| s != &space_uri);
+        blocking.retain(|(s, _)| s != &space_uri);
+        blocking.push((space_uri, false));
     }
+
+    spawn_background_refreshes(state, background);
+    // Errors are not fatal here: an unreadable Space stays past the hard bound
+    // and the listing's freshness gate leaves it out (fail-closed).
+    futures_util::stream::iter(blocking)
+        .for_each_concurrent(
+            MAX_CONCURRENT_REFRESHES,
+            |(space_uri, respect_backoff)| async move {
+                let _ = if respect_backoff {
+                    refresh_member_cache_unless_backing_off(state, &space_uri).await
+                } else {
+                    refresh_member_cache(state, &space_uri).await
+                };
+            },
+        )
+        .await;
 
     Ok(())
 }
 
-/// Refreshes the member list cache by calling com.atproto.memberspace.listMembers on the owner's PDS.
+/// Refreshes `space_uris` on a detached task, skipping any already refreshing
+/// or backing off after a failure.
+pub fn spawn_background_refreshes(state: &AppState, space_uris: Vec<String>) {
+    let space_uris: Vec<String> = space_uris
+        .into_iter()
+        .filter(|s| !state.member_refresh.in_flight(s) && !state.member_refresh.backing_off(s))
+        .collect();
+    if space_uris.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let state = &state;
+        futures_util::stream::iter(space_uris)
+            .for_each_concurrent(MAX_CONCURRENT_REFRESHES, |space_uri| async move {
+                if let Err(e) = refresh_member_cache(state, &space_uri).await {
+                    tracing::debug!(error = %e, space = %space_fingerprint(&space_uri), "background member refresh failed");
+                }
+            })
+            .await;
+    });
+}
+
+/// Request-driven refresh: fails fast while a recent refresh of this Space failed.
+pub async fn refresh_member_cache_unless_backing_off(
+    state: &AppState,
+    space_uri: &str,
+) -> Result<Vec<String>, AppError> {
+    if state.member_refresh.backing_off(space_uri) {
+        return Err(AppError::Forbidden(
+            "Member list refresh failed recently; retrying later".into(),
+        ));
+    }
+    refresh_member_cache(state, space_uri).await
+}
+
+/// Refreshes the member list cache from the owner's PDS. Concurrent callers
+/// for one Space share a single upstream refresh (see [`crate::member_refresh`]).
 pub async fn refresh_member_cache(
+    state: &AppState,
+    space_uri: &str,
+) -> Result<Vec<String>, AppError> {
+    state
+        .member_refresh
+        .run(space_uri, || {
+            refresh_member_cache_uncoalesced(state, space_uri)
+        })
+        .await
+}
+
+/// Refreshes the member list cache by calling com.atproto.memberspace.listMembers on the owner's PDS.
+async fn refresh_member_cache_uncoalesced(
     state: &AppState,
     space_uri: &str,
 ) -> Result<Vec<String>, AppError> {
@@ -887,24 +983,30 @@ pub async fn refresh_member_cache(
         current_epoch
     };
 
-    sqlx::query("DELETE FROM circle_member_cache WHERE space_uri = $1")
-        .bind(space_uri)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::Database)?;
+    // An unchanged list needs no rewrite; the meta row below still records
+    // the successful refresh.
+    if membership_changed {
+        sqlx::query("DELETE FROM circle_member_cache WHERE space_uri = $1")
+            .bind(space_uri)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::Database)?;
 
-    for m in &members {
+        let reads: Vec<bool> = members.iter().map(|m| m.read).collect();
+        let writes: Vec<bool> = members.iter().map(|m| m.write).collect();
         sqlx::query(
             r#"
             INSERT INTO circle_member_cache (space_uri, member_did, can_read, can_write, cached_at)
-            VALUES ($1, $2, $3, $4, now())
+            SELECT DISTINCT ON (u.did) $1, u.did, u.can_read, u.can_write, now()
+            FROM unnest($2::text[], $3::bool[], $4::bool[]) WITH ORDINALITY AS u(did, can_read, can_write, ord)
+            ORDER BY u.did, u.ord DESC
             ON CONFLICT (space_uri, member_did) DO UPDATE SET can_read = EXCLUDED.can_read, can_write = EXCLUDED.can_write, cached_at = now()
             "#,
         )
         .bind(space_uri)
-        .bind(&m.did)
-        .bind(m.read)
-        .bind(m.write)
+        .bind(&listed_dids)
+        .bind(&reads)
+        .bind(&writes)
         .execute(&mut *tx)
         .await
         .map_err(AppError::Database)?;
@@ -2189,6 +2291,7 @@ mod tests {
             credential_store: credential_store.clone(),
             space_client,
             space_locks: Arc::new(SpaceLockManager::new()),
+            member_refresh: Default::default(),
             listing_resume: Default::default(),
             profile_hydrator,
             oauth_service,
@@ -2298,6 +2401,7 @@ mod tests {
             credential_store: Arc::new(CredentialStore::new()),
             space_client: Arc::new(SpaceClient::with_transport(mock_transport)),
             space_locks: Arc::new(SpaceLockManager::new()),
+            member_refresh: Default::default(),
             listing_resume: Default::default(),
             oauth_service,
             push_client: None,
@@ -2723,6 +2827,7 @@ mod tests {
             credential_store: credential_store.clone(),
             space_client,
             space_locks: Arc::new(SpaceLockManager::new()),
+            member_refresh: Default::default(),
             listing_resume: Default::default(),
             profile_hydrator,
             oauth_service,
@@ -2988,6 +3093,7 @@ mod tests {
             credential_store: credential_store.clone(),
             space_client,
             space_locks: Arc::new(SpaceLockManager::new()),
+            member_refresh: Default::default(),
             listing_resume: Default::default(),
             profile_hydrator,
             oauth_service,

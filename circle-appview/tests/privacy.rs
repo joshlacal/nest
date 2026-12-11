@@ -284,6 +284,7 @@ async fn setup_privacy_test(pool: PgPool) -> PrivacyTestSetup {
         credential_store,
         space_client,
         space_locks,
+        member_refresh: Default::default(),
         listing_resume: Default::default(),
         profile_hydrator: profile_hydrator.clone(),
         oauth_service,
@@ -3983,7 +3984,7 @@ async fn membership_expiring_during_profile_hydration_cannot_return_a_private_po
     setup
         .mock_transport
         .set_space_members(SPACE_1, vec![ALICE_DID.into()]);
-    sqlx::query("UPDATE circle_member_cache_meta SET last_refreshed_at=now()-INTERVAL '31 seconds' WHERE space_uri=$1")
+    sqlx::query("UPDATE circle_member_cache_meta SET last_refreshed_at=now()-INTERVAL '121 seconds' WHERE space_uri=$1")
         .bind(SPACE_1).execute(&pool).await.unwrap();
     let result = request.await.unwrap();
     assert!(

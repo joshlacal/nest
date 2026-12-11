@@ -90,7 +90,7 @@ pub async fn list_notifications(
         FROM circle_notifications n
         JOIN circles c ON c.space_uri = n.space_uri AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids) AND c.app_access_granted = true
         JOIN circle_member_cache m ON m.space_uri = n.space_uri AND m.member_did = $1 AND m.can_read = true
-        JOIN circle_member_cache_meta meta ON meta.space_uri = n.space_uri AND meta.app_access_granted = true AND meta.access_epoch = c.access_epoch AND meta.last_refreshed_at > now() - INTERVAL '30 seconds'
+        JOIN circle_member_cache_meta meta ON meta.space_uri = n.space_uri AND meta.app_access_granted = true AND meta.access_epoch = c.access_epoch AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
         LEFT JOIN circle_preferences pref ON pref.space_uri = n.space_uri AND pref.member_did = $1
         WHERE n.recipient_did = $1 AND n.actor_did NOT IN (SELECT did FROM circle_inactive_dids)
           AND COALESCE(pref.muted, false) = false
@@ -221,10 +221,11 @@ pub async fn list_notifications(
     for space in spaces {
         crate::access::check_member_access(state, space, recipient_did).await?;
     }
-    for notification in &notifications {
-        crate::identity_events::require_active_account(&state.db, notification.actor.did.as_str())
-            .await?;
-    }
+    crate::identity_events::require_active_accounts(
+        &state.db,
+        notifications.iter().map(|n| n.actor.did.as_str()),
+    )
+    .await?;
     Ok(ListNotificationsOutput {
         cursor: next_cursor,
         notifications,

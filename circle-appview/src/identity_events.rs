@@ -76,6 +76,62 @@ pub async fn is_healthy(pool: &PgPool, relay_url: &str) -> Result<bool, AppError
         .bind(relay_url).bind(HEALTH_SECS as f64).fetch_optional(pool).await?.unwrap_or(false))
 }
 
+/// [`require_active_account`] for every DID in `dids`, in two queries instead
+/// of two per DID. Returns the error the first failing DID (in input order)
+/// would have produced, so callers that looped over the single check behave
+/// the same.
+pub async fn require_active_accounts<'a, I>(pool: &PgPool, dids: I) -> Result<(), AppError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let ordered: Vec<String> = dids
+        .into_iter()
+        .filter(|did| seen.insert(*did))
+        .map(str::to_owned)
+        .collect();
+    if ordered.is_empty() {
+        return Ok(());
+    }
+    let statuses: std::collections::HashMap<String, (bool, Option<String>)> =
+        sqlx::query_as::<_, (String, bool, Option<String>)>(
+            "SELECT did, active, status FROM circle_account_status WHERE did = ANY($1)",
+        )
+        .bind(&ordered)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(did, active, status)| (did, (active, status)))
+        .collect();
+    let restricted: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT did FROM moderation_account_labels \
+          WHERE did = ANY($1) AND NOT neg AND (exp IS NULL OR exp > $2)",
+    )
+    .bind(&ordered)
+    .bind(chrono::Utc::now())
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    for did in &ordered {
+        match statuses.get(did) {
+            Some((false, Some(status))) if status == "deleted" => {
+                return Err(AppError::AccessRemoved("Account deleted".into()))
+            }
+            Some((false, _)) => {
+                return Err(AppError::Forbidden(
+                    "Account temporarily unavailable".into(),
+                ))
+            }
+            _ if restricted.contains(did) => {
+                return Err(AppError::Forbidden("Account unavailable".into()))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub async fn require_active_account(pool: &PgPool, did: &str) -> Result<(), AppError> {
     let row: Option<(bool, Option<String>)> =
         sqlx::query_as("SELECT active, status FROM circle_account_status WHERE did = $1")
@@ -830,6 +886,66 @@ mod tests {
     use serde_json::json;
 
     const RELAY: &str = "wss://relay.example.com/";
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn batched_account_check_matches_the_single_check(pool: PgPool) {
+        let active = "did:plc:active1";
+        let paused = "did:plc:paused1";
+        let deleted = "did:plc:deleted1";
+        let taken_down = "did:plc:takendown1";
+        let unknown = "did:plc:unknown1";
+        for (did, is_active, status) in [
+            (active, true, None),
+            (paused, false, Some("suspended")),
+            (deleted, false, Some("deleted")),
+            (taken_down, true, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO circle_account_status (did, active, status, pds_url, source_seq, relay_url) \
+                 VALUES ($1, $2, $3, 'https://pds.example.com', 0, $4)",
+            )
+            .bind(did)
+            .bind(is_active)
+            .bind(status)
+            .bind(RELAY)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO moderation_account_labels (src, did, val, cts, neg, updated_at) \
+             VALUES ('did:plc:labeler', $1, '!takedown', now(), false, now())",
+        )
+        .bind(taken_down)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let describe = |r: Result<(), AppError>| match r {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        for did in [active, paused, deleted, taken_down, unknown] {
+            assert_eq!(
+                describe(require_active_account(&pool, did).await),
+                describe(require_active_accounts(&pool, [did, active]).await),
+                "{did}"
+            );
+        }
+        for order in [[deleted, paused], [paused, deleted]] {
+            assert_eq!(
+                describe(require_active_account(&pool, order[0]).await),
+                describe(require_active_accounts(&pool, order).await),
+                "the first failing DID decides"
+            );
+        }
+        assert!(require_active_accounts(&pool, [active, unknown, active])
+            .await
+            .is_ok());
+        assert!(require_active_accounts(&pool, std::iter::empty::<&str>())
+            .await
+            .is_ok());
+    }
     const OWNER: &str = "did:plc:lifecycleownerabcdefghij";
     const AUTHOR: &str = "did:plc:lifecycleauthorabcdefghi";
     const SPACE: &str = "at:space/did:plc:lifecycleownerabcdefghij/blue.catbird.circle/test";

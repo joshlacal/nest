@@ -4,6 +4,9 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 pub async fn init_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
         .max_connections(20)
+        // Fail a request quickly instead of queueing it for the 30 s default
+        // while every connection is busy.
+        .acquire_timeout(std::time::Duration::from_secs(3))
         .connect(database_url)
         .await
 }

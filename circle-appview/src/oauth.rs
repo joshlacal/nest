@@ -1660,6 +1660,11 @@ pub fn create_dpop_proof(
 /// Same RFC 9449 §8 dance as [`post_form_with_dpop`], but a resource server
 /// signals the requirement with 401 and `WWW-Authenticate: DPoP
 /// error="use_dpop_nonce"` rather than a 400 body, so both are accepted.
+///
+/// The last `DPoP-Nonce` each origin sent is remembered (see
+/// [`DpopNonceCache`]) and used in the first proof, so a resource server that
+/// requires nonces normally answers on the first request instead of after a
+/// `use_dpop_nonce` round trip.
 pub async fn get_with_dpop(
     http_client: &reqwest::Client,
     key: &p256::ecdsa::SigningKey,
@@ -1673,10 +1678,19 @@ pub async fn get_with_dpop(
             .header("DPoP", proof)
             .send()
     };
+    let origin = dpop_nonce_origin(url);
+    let cached_nonce = origin.as_deref().and_then(|o| DPOP_NONCES.get(o));
 
-    let first = send(create_dpop_proof(key, "GET", url, Some(token), None)?)
-        .await
-        .map_err(|e| AppError::Internal(format!("DPoP request failed: {e}")))?;
+    let first = send(create_dpop_proof(
+        key,
+        "GET",
+        url,
+        Some(token),
+        cached_nonce.as_deref(),
+    )?)
+    .await
+    .map_err(|e| AppError::Internal(format!("DPoP request failed: {e}")))?;
+    remember_dpop_nonce(origin.as_deref(), &first);
 
     let status = first.status();
     if status != reqwest::StatusCode::UNAUTHORIZED && status != reqwest::StatusCode::BAD_REQUEST {
@@ -1708,18 +1722,72 @@ pub async fn get_with_dpop(
     }
 
     match nonce {
-        Some(nonce) => send(create_dpop_proof(
-            key,
-            "GET",
-            url,
-            Some(token),
-            Some(&nonce),
-        )?)
-        .await
-        .map_err(|e| AppError::Internal(format!("DPoP retry failed: {e}"))),
+        Some(nonce) => {
+            let retry = send(create_dpop_proof(
+                key,
+                "GET",
+                url,
+                Some(token),
+                Some(&nonce),
+            )?)
+            .await
+            .map_err(|e| AppError::Internal(format!("DPoP retry failed: {e}")))?;
+            remember_dpop_nonce(origin.as_deref(), &retry);
+            Ok(retry)
+        }
         None => Err(AppError::Internal(
             "Server demanded a DPoP nonce but sent no DPoP-Nonce header".into(),
         )),
+    }
+}
+
+/// The most recent `DPoP-Nonce` per resource-server origin (RFC 9449 §8:
+/// a server-provided nonce stays valid until the server sends a new one).
+/// A stale nonce only costs the `use_dpop_nonce` retry the uncached path
+/// always paid, so the cache needs no expiry beyond its size bound.
+#[derive(Default)]
+pub struct DpopNonceCache {
+    nonces: std::sync::Mutex<HashMap<String, String>>,
+}
+
+const MAX_CACHED_DPOP_NONCES: usize = 1024;
+
+impl DpopNonceCache {
+    pub fn get(&self, origin: &str) -> Option<String> {
+        self.nonces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(origin)
+            .cloned()
+    }
+
+    pub fn set(&self, origin: &str, nonce: &str) {
+        let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        if nonces.len() >= MAX_CACHED_DPOP_NONCES && !nonces.contains_key(origin) {
+            nonces.clear();
+        }
+        nonces.insert(origin.to_string(), nonce.to_string());
+    }
+}
+
+static DPOP_NONCES: std::sync::LazyLock<DpopNonceCache> =
+    std::sync::LazyLock::new(DpopNonceCache::default);
+
+fn dpop_nonce_origin(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+}
+
+fn remember_dpop_nonce(origin: Option<&str>, response: &reqwest::Response) {
+    if let (Some(origin), Some(nonce)) = (
+        origin,
+        response
+            .headers()
+            .get("DPoP-Nonce")
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        DPOP_NONCES.set(origin, nonce);
     }
 }
 
@@ -2998,6 +3066,7 @@ mod tests {
             credential_store: Arc::new(crate::access::CredentialStore::new()),
             space_client: Arc::new(crate::space_client::SpaceClient::new()),
             space_locks: Arc::new(crate::access::SpaceLockManager::new()),
+            member_refresh: Default::default(),
             listing_resume: Default::default(),
             profile_hydrator: Arc::new(crate::hydration::ProfileHydrator::new(
                 "https://public.api.bsky.app".into(),
@@ -3209,6 +3278,47 @@ mod tests {
                 "Oldest idle pending state `{key}` should have been evicted at capacity"
             );
         }
+    }
+
+    fn proof_nonce(request: &wiremock::Request) -> Option<String> {
+        let proof = request.headers.get("DPoP")?.to_str().ok()?;
+        let claims = proof.split('.').nth(1)?;
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+        claims.get("nonce")?.as_str().map(str::to_owned)
+    }
+
+    #[tokio::test]
+    async fn get_with_dpop_reuses_the_last_nonce_so_the_next_call_is_one_request() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(|r: &wiremock::Request| proof_nonce(r).as_deref() == Some("n1"))
+            .respond_with(ResponseTemplate::new(200).insert_header("DPoP-Nonce", "n1"))
+            .mount(&server)
+            .await;
+        Mock::given(|r: &wiremock::Request| proof_nonce(r).as_deref() != Some("n1"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("DPoP-Nonce", "n1")
+                    .insert_header("WWW-Authenticate", "DPoP error=\"use_dpop_nonce\""),
+            )
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        let url = format!("{}/xrpc/com.atproto.space.listMembers", server.uri());
+
+        let first = get_with_dpop(&client, &key, &url, "tok").await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+        let second = get_with_dpop(&client, &key, &url, "tok").await.unwrap();
+        assert_eq!(second.status(), 200);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            3,
+            "the cached nonce must make the second call a single request"
+        );
     }
 
     #[test]

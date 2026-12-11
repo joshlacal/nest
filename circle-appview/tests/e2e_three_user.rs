@@ -528,6 +528,7 @@ impl ThreeUserEnv {
             credential_store,
             space_client,
             space_locks,
+            member_refresh: Default::default(),
             listing_resume: Default::default(),
             profile_hydrator: profile_hydrator.clone(),
             oauth_service,

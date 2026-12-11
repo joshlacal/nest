@@ -589,9 +589,8 @@ pub async fn get_post_thread(
     };
 
     access::check_member_access(state, space_uri, user_did).await?;
-    for did in &all_dids {
-        crate::identity_events::require_active_account(&state.db, did).await?;
-    }
+    crate::identity_events::require_active_accounts(&state.db, all_dids.iter().map(|d| d.as_str()))
+        .await?;
     Ok(GetPostThreadOutput {
         thread: main_thread_view,
         circle: circle_summary,
@@ -679,7 +678,7 @@ async fn fetch_replies_batch(
         LEFT JOIN reply_counts ON reply_counts.canonical_parent = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')
         JOIN circles c ON c.space_uri = r.space_uri AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids) AND c.app_access_granted = true
         JOIN circle_member_cache m ON m.space_uri = r.space_uri AND m.member_did = $3 AND m.can_read = true
-        JOIN circle_member_cache_meta meta ON meta.space_uri = r.space_uri AND meta.app_access_granted = true AND meta.access_epoch = c.access_epoch AND meta.last_refreshed_at > now() - INTERVAL '30 seconds'
+        JOIN circle_member_cache_meta meta ON meta.space_uri = r.space_uri AND meta.app_access_granted = true AND meta.access_epoch = c.access_epoch AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
         WHERE r.parent_uri = ANY($1)
           AND r.space_uri = $2
           AND r.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')

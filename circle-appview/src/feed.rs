@@ -61,6 +61,24 @@ pub async fn summary_key_version(
         .map(|(version, _)| version))
 }
 
+/// [`summary_key_version`] for many Spaces in one query; Spaces without key
+/// records are absent from the map.
+pub async fn summary_key_versions(
+    pool: &sqlx::PgPool,
+    space_uris: &[String],
+) -> Result<std::collections::HashMap<String, i64>, AppError> {
+    if space_uris.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT DISTINCT ON (space_uri) space_uri, key_version FROM circle_keys WHERE space_uri = ANY($1) ORDER BY space_uri, key_version DESC",
+    )
+    .bind(space_uris)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Prefix of every Space ref and in-space record URI (`at:space/{spaceDid}/...`).
 pub const SPACE_URI_PREFIX: &str = "at:space/";
 
@@ -421,7 +439,7 @@ pub async fn get_feed(
                   m.member_did IS NOT NULL
                   AND meta.app_access_granted = true
                   AND meta.access_epoch = c.access_epoch
-                  AND meta.last_refreshed_at > now() - INTERVAL '30 seconds'
+                  AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
               )
           )
           AND ($2::TEXT IS NULL OR r.space_uri = $2)
@@ -565,16 +583,17 @@ pub async fn get_feed(
     for space in spaces {
         access::check_member_access(state, space, user_did).await?;
     }
+    let mut author_dids = Vec::with_capacity(feed_items.len());
     for item in &feed_items {
-        let author_did = match &item.post {
+        author_dids.push(match &item.post {
             FeedItemPost::FeedViewPost(view) => view.post.author.did.as_str(),
             FeedItemPost::EncryptedPostView(view) => view.author.did.as_str(),
             FeedItemPost::Unknown(_) => {
                 return Err(AppError::Internal("feed item without a post view".into()))
             }
-        };
-        crate::identity_events::require_active_account(&state.db, author_did).await?;
+        });
     }
+    crate::identity_events::require_active_accounts(&state.db, author_dids).await?;
     Ok(GetFeedOutput {
         feed: feed_items,
         cursor: next_cursor,
