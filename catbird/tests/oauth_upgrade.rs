@@ -3029,3 +3029,69 @@ async fn test_login_on_spaces_server_asks_for_circle_scopes_too() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_upgrade_restart_supersedes_unfinished_flow() {
+    let provider = MockServer::start().await;
+    let did_str = FIXED_TEST_DID;
+    setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+    let (state, server, _service, _redis) = setup_test_server_with_provider(Some(&provider)).await;
+    let old_session_id = Uuid::new_v4().to_string();
+    seed_active_session_with_pds(
+        &state,
+        &old_session_id,
+        did_str,
+        vec!["atproto", "transition:generic"],
+        ISSUER,
+    )
+    .await;
+
+    let start = || {
+        server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .add_header("origin", CATBIRD_ORIGIN)
+            .json(&json!({"additional_scopes":["identity:handle"],"browser_nonce":BROWSER_NONCE}))
+    };
+
+    // The user opens the consent sheet and closes it: no callback ever reaches the gateway.
+    start().await.assert_status_ok();
+    let first_state = par_state(&provider.received_requests().await.unwrap());
+
+    // Retrying right away must start a new flow instead of answering 409.
+    let retry = start().await;
+    assert_status(
+        &retry,
+        StatusCode::OK,
+        "A retry must supersede the unfinished flow",
+    );
+    let second_state = par_state(&provider.received_requests().await.unwrap());
+    assert_ne!(first_state, second_state, "The retry must use a fresh flow");
+
+    // A late callback for the superseded flow must not stage a candidate.
+    let late = server
+        .get(&format!(
+            "/auth/callback?code=late_code&state={}&iss={}",
+            urlencoding::encode(&first_state),
+            urlencoding::encode(ISSUER)
+        ))
+        .await;
+    let location = late
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !location.contains("code="),
+        "A superseded flow must not hand out an exchange code: status={} location={location}",
+        late.status_code()
+    );
+
+    // The old session stays valid throughout.
+    let session_resp = server
+        .get("/auth/session")
+        .add_header("authorization", format!("Bearer {old_session_id}"))
+        .await;
+    assert_status(&session_resp, StatusCode::OK, "Old session must stay valid");
+}
