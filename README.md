@@ -1,18 +1,10 @@
-# nest
+# Nest
 
-Rust backend-for-frontend (BFF) gateway (`catbird`), blind push wake relay, and private Circles AppView (`circle-appview`) for Catbird.
+This repository contains the Catbird OAuth gateway and the Circle AppView. They run as separate Rust services and use the Petrel and PetrelCatbird SDKs from sibling checkouts.
 
-## Workspace Components
+| Service | Use it for | Start here |
+| --- | --- | --- |
+| `catbird/` | Sign a client into its PDS, manage gateway sessions, proxy XRPC requests and deliver notifications. For encrypted chat wakes, Nest accepts signed requests from the delivery service and seals the payload for APNs or FCM. | [Run the gateway](catbird/README.md) · [Request routing](NEST_ARCHITECTURE.md) |
+| `circle-appview/` | Index and serve audience metadata for private Circles backed by AT Protocol Spaces. The AppView uses its own OAuth client identity. | [Circle protocol](circle-appview/PROTOCOL_20261112.md) · [Identity lifecycle](circle-appview/IDENTITY_LIFECYCLE.md) |
 
-- **`catbird/` (Confidential OAuth 2.1 Gateway & Push Relay):**
-  - Acts as an optional confidential AT Protocol OAuth 2.1 + DPoP client storing encrypted upstream tokens in Valkey/Redis (`AES-256-GCM`).
-  - Negotiates hybrid post-quantum outbound TLS (`X25519MLKEM768` preferred key share via `rustls` `aws-lc-rs`, `#48`).
-  - Relays `SealedWake` v2 2,560-byte padded APNs/FCM wakes, encrypted group invite-link/join-request wakeups (`#46`), and adaptive `5s/15s/60s/300s` Bluesky chat polling (`#45`).
-  - Enforces the 44-method clean-chat `authFull` `lxm` allowlist while retiring legacy v1 gateway-delegated chat tokens (`#47`; clients sign MLS requests directly with their device Ed25519 keys and `chat-dpop`).
-- **`circle-appview/`:** Indexes and serves audience metadata for private Circles backed by AT Protocol Spaces (`circle-appview/PROTOCOL_20261112.md`).
-
-## Documentation
-
-- Gateway architecture: [NEST_ARCHITECTURE.md](NEST_ARCHITECTURE.md)
-- Service configuration & development: [catbird/README.md](catbird/README.md) and [AGENTS.md](AGENTS.md)
-- Security policy: [SECURITY.md](SECURITY.md)
+For release dependency checks, chat proxy policy and the push worker, see the [maintainer guide](AGENTS.md). For backups or vulnerability reports, see the [database backup guide](ops/backups/README.md) and [security policy](SECURITY.md).

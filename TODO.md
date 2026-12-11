@@ -1,4 +1,6 @@
-# Nest Implementation Checklist
+# Original Nest implementation checklist
+
+Historical planning record. For the implemented session, proxy and push flows, see the [architecture guide](NEST_ARCHITECTURE.md).
 
 ## Phase 1: Foundation & Setup
 - [ ] **Project Structure:** Ensure `axum`, `tokio`, `tracing`, `config` are set up in `main.rs`.
