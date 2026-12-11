@@ -627,15 +627,14 @@ if KEYS[5] and redis.call('GET', KEYS[5]) ~= ARGV[5] then
     return 2
 end
 
+-- A start from the session's own bearer supersedes the session's unfinished flow: the
+-- user closed that consent sheet, so its callback never arrived. Deleting the old flow
+-- makes any late callback for it fail closed. A flow whose callback already ran has
+-- consumed its flow key, so its staged candidate is unaffected.
 local hmac_state = redis.call('GET', KEYS[1])
 if hmac_state then
-    local hmac_flow_key = ARGV[4] .. hmac_state
-    if redis.call('EXISTS', hmac_flow_key) == 1 then
-        return 1
-    else
-        redis.call('DEL', KEYS[1])
-        redis.call('DEL', hmac_flow_key)
-    end
+    redis.call('DEL', ARGV[4] .. hmac_state)
+    redis.call('DEL', KEYS[1])
 end
 
 redis.call('SETEX', KEYS[2], tonumber(ARGV[3]), ARGV[2])
