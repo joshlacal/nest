@@ -2,7 +2,7 @@
 
 ## Overview
 
-Nest is a Rust-based Backend-for-Frontend (BFF) gateway for the Catbird iOS app. It acts as a **Confidential OAuth Client** for AT Protocol, managing authentication, DPoP signatures, and session storage server-side. The iOS client only holds a session cookie - Nest holds the real tokens.
+Nest is a Rust-based Backend-for-Frontend (BFF) gateway for the Catbird iOS app. It acts as a **Confidential OAuth Client** for AT Protocol, managing authentication, DPoP signatures, and session storage server-side. The client holds a Nest session identifier in a bearer header or cookie. Nest holds the upstream tokens.
 
 Petrel supports three auth modes. Nest enables the third:
 1. **Legacy**: Direct password auth to PDS
@@ -16,7 +16,7 @@ Petrel supports three auth modes. Nest enables the third:
 cd nest/catbird && cargo build
 
 # Run (requires .env or env vars)
-cd nest/catbird && cargo run
+cd nest/catbird && cargo run --locked --bin catbird
 
 # Test
 cd nest/catbird && cargo test
@@ -56,11 +56,7 @@ and the exact dependency each needs:
 
 ## Environment Variables
 
-Required:
-- `REDIS_URL` - Redis/Valkey connection string (session storage)
-- `CLIENT_ID` / `CLIENT_SECRET` - OAuth confidential client credentials
-- `REDIRECT_URI` - OAuth callback URL
-- `BASE_URL` - Nest's public URL
+Use `CATBIRD__REDIS__URL` for Redis or Valkey and `SESSION_ENCRYPTION_KEY` for session encryption. OAuth sign-in uses a P-256 private signing key, the client metadata identifier and the registered redirect URI. See the [gateway setup guide](catbird/README.md) for the exact settings and readiness check.
 
 ## Architecture
 
@@ -73,8 +69,7 @@ Catbird iOS --[Session Cookie]--> Nest Gateway --[DPoP + Access Token]--> User P
 2. Nest validates cookie against Redis
 3. Nest retrieves/refreshes ATProto access token from Redis
 4. Nest signs request with DPoP and forwards to PDS
-5. Nest optionally enriches response (content injection)
-6. Returns modified JSON to iOS
+5. Nest returns the upstream response with permitted headers, streaming larger responses where supported.
 
 ### Chat proxy path (nest is NOT MLS-free)
 
@@ -88,7 +83,7 @@ MLS implementation and storage live in **mls-ds**, but nest is on the hot chat r
 ### Push notifications (nest owns ALL push — social + chat)
 
 Since July 2026, nest is the single push-notification owner for Catbird
-(`bluesky-push-notifier` is **deprecated**). Two pieces:
+(`bluesky-push-notifier` is **deprecated**). The gateway has three push components:
 
 - **`services/push/`** — APNS delivery pipeline: `apns.rs` (sender),
   `decision.rs` (should-notify logic — use staleness guards, not
@@ -102,13 +97,12 @@ Since July 2026, nest is the single push-notification owner for Catbird
   worker. See ADR-022.
 - **`services/chat_poll/`** — polls `chat.bsky.convo.getLog` for enrolled
   accounts and enqueues chat push (`poller.rs`, `scheduler.rs`,
-  `rate_budget.rs` per-PDS budgets, `mute_sync.rs`). Dormant in prod as of
-  Jul 2026 (Bsky chat parity program).
+  `rate_budget.rs` per-PDS budgets, `mute_sync.rs`). The worker starts only when chat polling is enabled and its release gate is open.
 - **`services/push/gateway.rs` — D2 MLS Push Gateway** (handlers in `handlers/push_gateway.rs`).
   - `POST /xrpc/blue.catbird.push.registerKey` (session auth) stores the device's encrypted native APNs/FCM token and returns an opaque 256-bit `pushKey` bound to the account DID, device ID, app ID and one delivery service DID. The device then registers that key with its DS through `blue.catbird.chat.registerPushGateway`.
   - **Which delivery service a key is bound to** (`resolve_user_push_delivery_service`): the `#atproto_mls` service in the account's DID document when it has one; that entry always wins and a malformed one fails registration. Otherwise the `deliveryService` of the account's public `blue.catbird.chat.declaration/self` record, read with one credential-free `com.atproto.repo.getRecord` from the DID document's `#atproto_pds` (`services/push/delivery_service_declaration.rs`: no redirects, 10 s deadline, 64 KiB cap, strict decode; only a structured `RecordNotFound` means "no record"). A declared service is accepted only if it is on the allowlist: `mls.service_did` by default, or `CATBIRD_PUSH_DECLARATION_DELIVERY_SERVICES` (comma-separated DIDs; set but empty turns the fallback off). The binding is stored with the key and never re-read on `deliver`; it changes only when the device registers again. Failures: `400 InvalidMlsServiceDid` when nothing usable is declared, the declared service is not allowed, or the account's DID document can never be read (the directory or host answers 404 or 410, the DID is not a valid `did:plc` or `did:web`, a `did:web` host is refused by the SSRF check, or the document is over 256 KiB); `503 TemporarilyUnavailable` when the DID document or PDS failed in a way a retry can fix (no connection, any other HTTP status, an interrupted body). `getServiceAuth` uses the DID-document lookup only (`resolve_user_mls_service_did`) and must not gain this fallback without a separate decision.
   - `POST /xrpc/blue.catbird.push.deliver` sits outside session auth. The DS signs a `#atproto` DID-JWT (ES256 or ES256K) bound to `htm`, `htu` (path `/xrpc/blue.catbird.push.deliver`), `iat`/`exp` (±60 s skew, ≤60 s lifetime), a single-use `jti` and the body SHA-256. Bodies are capped at 16 KiB.
-  - The payload is wake metadata only: `wakeKind` (`applicationMessage`, `controlTransition`, `directRequest`, `welcome`, `group_join_fulfillment_needed`, or `group_join_request_pending`), `conversationId`, `generation`, `seq`, `epoch`, and an optional `ciphertext` of at most 2,200 bytes. Any other field, including `aps`, `title` or `body`, is `400 InvalidRequest`. Nest writes the only display text: APNs gets `aps.alert.body = "New message"` with `mutable-content: 1` plus a `catbird` object (`recipientAccountHash`, the wake fields, `fetchRequired`); FCM gets a high-priority data-only message whose `data.catbird` is that object as a JSON string.
+  - The delivery service supplies wake metadata: `wakeKind` (`applicationMessage`, `controlTransition`, `directRequest`, `welcome`, `group_join_fulfillment_needed`, `group_join_request_pending`, or `deviceAdded`), `conversationId`, `generation`, `seq`, `epoch`, and an optional `ciphertext` of at most 2,200 bytes. Any other field, including `aps`, `title` or `body`, is `400 InvalidRequest`. Nest seals and pads the default provider envelope. The device opens it to recover the wake metadata. See the payload-format tests in [gateway.rs](catbird/src/services/push/gateway.rs).
   - Unknown, revoked or wrong-DS `pushKey`s all get the same `202 {"accepted": true}` (constant-time comparison). `410 PushTokenGone` is returned only when the calling DS is the key's bound service and the provider reported the native token unregistered. Per-DS and per-key token buckets drop floods before any provider call.
   - `deliver` has its own pre-authentication limit, `PUSH_DELIVER_IP_LIMIT` (1,200 requests a minute per source IP, `middleware/rate_limit.rs`), counted separately from the sign-in limiter. Over it the caller gets `429 RateLimited`. The caller's DID document is read with a 256 KiB cap enforced while streaming, because it is fetched before the signature is verified.
   - Each key records the fingerprint of the session that registered it (`push_gateway_keys.auth_session_fingerprint`). The key is revoked when that session signs out or calls `unregisterPush` for the same app, follows the session through a scope upgrade, and is deleted with the account in account erasure. There is no `unregisterKey` method.
@@ -174,7 +168,7 @@ nest/catbird/src/
 ## Auth Flow
 
 1. **Login**: iOS requests login URL -> Nest generates PAR -> redirects to PDS
-2. **Callback**: PDS redirects to Nest -> token exchange (Private Key JWT) -> creates Redis session -> redirects to iOS with session cookie
+2. **Callback**: PDS redirects to Nest -> token exchange (Private Key JWT) -> creates Redis session -> redirects to the client, which redeems a short-lived code in the exchange flow
    - **Repeated callback requests** (`services/oauth_callback_replay.rs`): browsers sometimes ask for the callback URL twice (Safari drops the first request and sends it again, or reloads it). The authorization code works once, so one request per `(state, code)` does the work, in its own task so a dropped connection cannot stop it halfway, and a repeat within 60 seconds is sent to the same redirect. Only a `302` that sets no cookie is replayed; any other outcome releases the claim so a retry can run. A repeat waits up to 20 seconds for the first request, then gets `409`.
    - **Sign-in scopes on a Spaces server**: when the account's server implements Spaces, sign-in also asks for `default_spaces_sign_in_scopes()` (`config/mod.rs`): the encrypted-chat scopes and both Circle space scopes, so turning on chat or Circles later needs no second consent screen. Every one must be declared in the static client metadata at `https://catbird.blue/oauth-client-metadata.json` and its space type must be a published lexicon, or the authorization server refuses consent. `CATBIRD__OAUTH__SPACES_SIGN_IN_SCOPES` overrides the list; set it empty to turn the addition off.
 3. **Requests**: Cookie validated -> access token retrieved from Redis -> refreshed if expired -> DPoP-signed request to PDS
@@ -215,7 +209,7 @@ Secrets are managed via Doppler — never hardcode credentials. The server is Li
 
 ## Security Notes
 
-- iOS client never holds refresh tokens - only session cookies
+- The client holds a Nest session identifier. Nest stores upstream refresh tokens.
 - DPoP handled entirely by Nest
 - SSRF prevention on upstream requests (`services/ssrf.rs`)
 - Rate limiting on all endpoints
