@@ -1065,7 +1065,12 @@ pub fn validate_atproto_proxy_headers(
 /// - atproto-accept-labelers
 /// - accept-signature (per-request HPKE key share; required for authenticated Space reads)
 /// - atproto-space-credential (signed capability delegation; required for cross-PDS Space reads/writes)
+/// - x-atproto-bsky-topics (the viewer's saved interest tags; read by AppView suggestion and feed
+///   endpoints and by Catbird's feed generator), at most `MAX_TOPICS_HEADER_LEN` bytes
 /// All other headers (e.g. host, forwarded, x-forwarded-*, sec-*, cookie, authorization, dpop, hop-by-hop) are dropped.
+/// Longest `x-atproto-bsky-topics` value forwarded upstream; longer values are dropped.
+pub const MAX_TOPICS_HEADER_LEN: usize = 2048;
+
 pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut HeaderMap) {
     for (name, value) in client_headers.iter() {
         let name_str = name.as_str();
@@ -1082,8 +1087,12 @@ pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut Heade
                 | "atproto-space-want-mac"
                 | "signature-input"
                 | "signature"
+                | "x-atproto-bsky-topics"
         ) {
             if name_str == "content-type" && out_headers.contains_key(CONTENT_TYPE) {
+                continue;
+            }
+            if name_str == "x-atproto-bsky-topics" && value.len() > MAX_TOPICS_HEADER_LEN {
                 continue;
             }
             out_headers.insert(name.clone(), value.clone());
@@ -1358,6 +1367,40 @@ mod tests {
             "did:plc:ar7c404540u662fuut8jh7tr;redact"
         );
         assert_eq!(out_headers.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_client_headers_forwards_bounded_topics_header_only() {
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(
+            HeaderName::from_static("x-atproto-bsky-topics"),
+            HeaderValue::from_static("art,dev,music;2026-12-01T10:00:00.000Z"),
+        );
+        client_headers.insert(
+            HeaderName::from_static("x-bsky-topics"),
+            HeaderValue::from_static("legacy"),
+        );
+        client_headers.insert(
+            HeaderName::from_static("x-atproto-bsky-geo-ip"),
+            HeaderValue::from_static("203.0.113.7"),
+        );
+        let mut out_headers = HeaderMap::new();
+        filter_client_headers(&client_headers, &mut out_headers);
+        assert_eq!(
+            out_headers.get("x-atproto-bsky-topics").unwrap(),
+            "art,dev,music;2026-12-01T10:00:00.000Z"
+        );
+        assert!(!out_headers.contains_key("x-bsky-topics"));
+        assert!(!out_headers.contains_key("x-atproto-bsky-geo-ip"));
+
+        let mut oversized = HeaderMap::new();
+        oversized.insert(
+            HeaderName::from_static("x-atproto-bsky-topics"),
+            HeaderValue::from_str(&"a,".repeat(MAX_TOPICS_HEADER_LEN)).unwrap(),
+        );
+        let mut out_headers = HeaderMap::new();
+        filter_client_headers(&oversized, &mut out_headers);
+        assert!(!out_headers.contains_key("x-atproto-bsky-topics"));
     }
 
     #[test]
