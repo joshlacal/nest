@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    config::AppState,
+    config::{AppConfig, AppState},
     error::{AppError, AppResult},
     models::CatbirdSession,
     services::push::{
@@ -20,6 +20,51 @@ use crate::{
         },
     },
 };
+
+pub fn configured_push_service_dids_for_config(config: &AppConfig) -> Vec<String> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(did) = config.push.service_did.as_ref() {
+        let trimmed = did.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    if let Some(did) = config.mls.gateway_did.as_ref() {
+        let trimmed = did.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(&config.server.base_url) {
+        if let Some(host) = parsed.host_str() {
+            let web_did = format!("did:web:{}", host.to_ascii_lowercase());
+            if !out.iter().any(|existing| existing == &web_did) {
+                out.push(web_did);
+            }
+        }
+    }
+    out
+}
+
+pub fn configured_push_service_dids(state: &AppState) -> Vec<String> {
+    configured_push_service_dids_for_config(&state.config)
+}
+
+pub fn validate_push_service_did_for_config(
+    config: &AppConfig,
+    service_did: &str,
+) -> AppResult<()> {
+    let allowed = configured_push_service_dids_for_config(config);
+    if allowed.iter().any(|candidate| candidate == service_did) {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(format!(
+            "Unexpected serviceDid {}, expected one of {}",
+            service_did,
+            allowed.join(", ")
+        )))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ListActivitySubscriptionsQuery {
@@ -36,7 +81,7 @@ pub async fn register_push(
         .validate()
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let push = state.push.as_ref().ok_or_else(push_unavailable_error)?;
-    push.registry.validate_service_did(&input.service_did)?;
+    validate_push_service_did_for_config(&state.config, &input.service_did)?;
     push.registry
         .upsert_registration(&session, &input)
         .await
@@ -75,7 +120,7 @@ pub async fn unregister_push(
         .validate()
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
     let push = state.push.as_ref().ok_or_else(push_unavailable_error)?;
-    push.registry.validate_service_did(&input.service_did)?;
+    validate_push_service_did_for_config(&state.config, &input.service_did)?;
     push.registry
         .deactivate_registration(&session, &input)
         .await
@@ -283,4 +328,26 @@ pub async fn put_activity_subscription(
 
 fn internal_error(err: anyhow::Error) -> AppError {
     AppError::Internal(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn configured_push_service_dids_accepts_base_url_host_alongside_push_service_did() {
+        let mut config = AppConfig::test_default();
+        config.server.base_url = "https://api.catbird.blue".to_string();
+        config.push.service_did = Some("did:web:push.catbird.blue".to_string());
+        config.mls.gateway_did = Some("did:web:gateway.catbird.blue".to_string());
+
+        let allowed = configured_push_service_dids_for_config(&config);
+        assert!(allowed.contains(&"did:web:push.catbird.blue".to_string()));
+        assert!(allowed.contains(&"did:web:gateway.catbird.blue".to_string()));
+        assert!(allowed.contains(&"did:web:api.catbird.blue".to_string()));
+        assert!(validate_push_service_did_for_config(&config, "did:web:api.catbird.blue").is_ok());
+        assert!(validate_push_service_did_for_config(&config, "did:web:push.catbird.blue").is_ok());
+        assert!(validate_push_service_did_for_config(&config, "did:web:evil.example").is_err());
+    }
 }

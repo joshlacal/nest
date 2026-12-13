@@ -88,6 +88,7 @@ pub const SQL_TABLES: &[SqlTableSpec] = &[
     table!("chat_poll_state", "account_did", "text", true),
     table!("chat_mute_sync_generations", "account_did", "text", true),
     table!("push_event_queue", "recipient_did", "text", true),
+    table!("push_engagement_rollups", "recipient_did", "text", false),
     table!("actor_moderation_verdict", "recipient_did", "text", true),
     table!("relationship_audit_log", "user_did", "text", false),
     table!("user_blocks_encrypted", "user_did", "text", false),
@@ -834,5 +835,27 @@ pub fn completion(
         CleanupCompletion::ErasedWithExplicitRetryCredentialException
     } else {
         CleanupCompletion::ErasedWithReplayTombstones
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_tables_includes_push_engagement_rollups_before_push_accounts() {
+        let rollup_idx = SQL_TABLES
+            .iter()
+            .position(|spec| spec.table == "push_engagement_rollups")
+            .expect("push_engagement_rollups must be registered in SQL_TABLES");
+        let push_accounts_idx = SQL_TABLES
+            .iter()
+            .position(|spec| spec.table == "push_accounts")
+            .expect("push_accounts must be registered in SQL_TABLES");
+        assert!(rollup_idx < push_accounts_idx);
+        let spec = &SQL_TABLES[rollup_idx];
+        assert_eq!(spec.owner_column, "recipient_did");
+        assert_eq!(spec.owner_type, "text");
+        assert!(!spec.required);
     }
 }
