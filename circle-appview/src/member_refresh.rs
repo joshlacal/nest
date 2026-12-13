@@ -16,12 +16,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
-
 use crate::error::AppError;
+use crate::sync_primitives::{
+    AsyncMutex as Mutex, AtomicU64, Clock, Ordering, StdMutex, SystemClock,
+};
 
 /// Age after which a cached member list is revalidated in the background.
 pub const MEMBER_CACHE_SOFT_TTL_SECS: i64 = 30;
@@ -39,48 +40,89 @@ const MAX_TRACKED_SPACES: usize = 4096;
 
 #[derive(Default)]
 struct Flight {
-    /// When the last successful refresh finished, and the reading members it found.
-    last_success: Option<(Instant, Vec<String>)>,
+    /// Monotonic generation incremented on every successful refresh completion.
+    /// Using a generation counter rather than `Instant` avoids false coalescing
+    /// when a sequential caller arrives on the same monotonic clock tick, while
+    /// still coalescing concurrent callers when a refresh finishes within one tick.
+    completed_gen: u64,
+    /// Reading members returned by the most recent successful refresh.
+    last_success: Option<Vec<String>>,
 }
 
 #[derive(Default)]
+struct FlightSlot {
+    completed_gen: AtomicU64,
+    mutex: Mutex<Flight>,
+}
+
 pub struct MemberRefreshCoordinator {
-    flights: StdMutex<HashMap<String, Arc<Mutex<Flight>>>>,
+    flights: StdMutex<HashMap<String, Arc<FlightSlot>>>,
     failures: StdMutex<HashMap<String, Instant>>,
+    max_tracked_spaces: usize,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for MemberRefreshCoordinator {
+    fn default() -> Self {
+        Self::with_capacity_and_clock(MAX_TRACKED_SPACES, Arc::new(SystemClock))
+    }
 }
 
 impl MemberRefreshCoordinator {
-    fn flight(&self, space_uri: &str) -> Arc<Mutex<Flight>> {
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self::with_capacity_and_clock(MAX_TRACKED_SPACES, clock)
+    }
+
+    pub fn with_capacity_and_clock(max_tracked_spaces: usize, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            flights: StdMutex::new(HashMap::new()),
+            failures: StdMutex::new(HashMap::new()),
+            max_tracked_spaces: max_tracked_spaces.max(1),
+            clock,
+        }
+    }
+
+    fn flight(&self, space_uri: &str) -> Arc<FlightSlot> {
         let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        if flights.len() >= MAX_TRACKED_SPACES && !flights.contains_key(space_uri) {
+        if flights.len() >= self.max_tracked_spaces && !flights.contains_key(space_uri) {
             flights.retain(|_, flight| Arc::strong_count(flight) > 1);
         }
         flights.entry(space_uri.to_string()).or_default().clone()
     }
 
+    /// Number of Spaces currently tracked in the flight table.
+    pub fn tracked_spaces(&self) -> usize {
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// True while a refresh of `space_uri` failed within [`REFRESH_FAILURE_BACKOFF`].
     pub fn backing_off(&self, space_uri: &str) -> bool {
+        let now = self.clock.now();
         let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        failures
-            .get(space_uri)
-            .is_some_and(|failed_at| failed_at.elapsed() < REFRESH_FAILURE_BACKOFF)
+        failures.get(space_uri).is_some_and(|failed_at| {
+            now.saturating_duration_since(*failed_at) < REFRESH_FAILURE_BACKOFF
+        })
     }
 
     /// True while a refresh of `space_uri` is running.
     pub fn in_flight(&self, space_uri: &str) -> bool {
-        let flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-        flights
-            .get(space_uri)
-            .is_some_and(|flight| flight.try_lock().is_err())
+        let slot = {
+            let flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            flights.get(space_uri).cloned()
+        };
+        slot.is_some_and(|slot| slot.mutex.try_lock().is_err())
     }
 
     fn note_result(&self, space_uri: &str, ok: bool) {
+        let now = self.clock.now();
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         if ok {
             failures.remove(space_uri);
         } else {
-            failures.retain(|_, failed_at| failed_at.elapsed() < REFRESH_FAILURE_BACKOFF);
-            failures.insert(space_uri.to_string(), Instant::now());
+            failures.retain(|_, failed_at| {
+                now.saturating_duration_since(*failed_at) < REFRESH_FAILURE_BACKOFF
+            });
+            failures.insert(space_uri.to_string(), now);
         }
     }
 
@@ -94,18 +136,21 @@ impl MemberRefreshCoordinator {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<String>, AppError>>,
     {
-        let requested_at = Instant::now();
-        let flight = self.flight(space_uri);
-        let mut flight = flight.lock().await;
-        if let Some((finished_at, members)) = &flight.last_success {
-            if *finished_at >= requested_at {
+        let slot = self.flight(space_uri);
+        let seen_gen = slot.completed_gen.load(Ordering::SeqCst);
+        let mut flight = slot.mutex.lock().await;
+        if flight.completed_gen > seen_gen {
+            if let Some(members) = &flight.last_success {
                 return Ok(members.clone());
             }
         }
         let result = refresh().await;
         self.note_result(space_uri, result.is_ok());
         if let Ok(members) = &result {
-            flight.last_success = Some((Instant::now(), members.clone()));
+            let next_gen = flight.completed_gen.wrapping_add(1);
+            flight.completed_gen = next_gen;
+            flight.last_success = Some(members.clone());
+            slot.completed_gen.store(next_gen, Ordering::SeqCst);
         }
         result
     }
@@ -191,5 +236,38 @@ mod tests {
             .await
             .unwrap();
         assert!(!coordinator.backing_off("s"));
+    }
+
+    #[tokio::test]
+    async fn same_tick_sequential_refreshes_do_not_coalesce_stale_members() {
+        struct FrozenClock(Instant);
+        impl Clock for FrozenClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+
+        let coordinator =
+            MemberRefreshCoordinator::with_clock(Arc::new(FrozenClock(Instant::now())));
+        let calls = AtomicUsize::new(0);
+
+        let first = coordinator
+            .run("s1", || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec!["did:plc:alice".to_string(), "did:plc:bob".to_string()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(first, vec!["did:plc:alice", "did:plc:bob"]);
+
+        let second = coordinator
+            .run("s1", || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec!["did:plc:alice".to_string()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(second, vec!["did:plc:alice"]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

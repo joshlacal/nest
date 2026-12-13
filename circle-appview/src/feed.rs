@@ -215,6 +215,8 @@ pub fn build_post_view(
         repost_count: None,
         quote_count: None,
         bookmark_count: None,
+        edited_at: None,
+        view_count: None,
         embed,
         labels: None,
         threadgate: None,

@@ -1654,6 +1654,81 @@ pub fn create_dpop_proof(
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
+/// Result of a single DPoP-authenticated HTTP exchange, abstracted so the
+/// RFC 9449 §8 `use_dpop_nonce` retry and [`DpopNonceCache`] state machine can
+/// be exercised directly without a live TCP socket (e.g., under Shuttle).
+pub struct DpopHttpExchange<T> {
+    pub status: reqwest::StatusCode,
+    pub dpop_nonce: Option<String>,
+    pub www_authenticate: Option<String>,
+    pub response: T,
+}
+
+/// Core RFC 9449 §8 DPoP GET + single-retry `use_dpop_nonce` state machine
+/// backed by `cache`. Called directly by [`get_with_dpop`].
+pub async fn execute_get_with_dpop_cache<T, SendFn, SendFut, ReadBodyFn, ReadBodyFut>(
+    cache: &DpopNonceCache,
+    key: &p256::ecdsa::SigningKey,
+    url: &str,
+    token: &str,
+    mut send: SendFn,
+    read_body: ReadBodyFn,
+) -> Result<T, AppError>
+where
+    SendFn: FnMut(String) -> SendFut,
+    SendFut: std::future::Future<Output = Result<DpopHttpExchange<T>, AppError>>,
+    ReadBodyFn: FnOnce(T) -> ReadBodyFut,
+    ReadBodyFut: std::future::Future<Output = String>,
+{
+    let origin = dpop_nonce_origin(url);
+    let cached_nonce = origin.as_deref().and_then(|o| cache.get(o));
+
+    let first = send(create_dpop_proof(
+        key,
+        "GET",
+        url,
+        Some(token),
+        cached_nonce.as_deref(),
+    )?)
+    .await?;
+    remember_dpop_nonce_value(cache, origin.as_deref(), first.dpop_nonce.as_deref());
+
+    let status = first.status;
+    if status != reqwest::StatusCode::UNAUTHORIZED && status != reqwest::StatusCode::BAD_REQUEST {
+        return Ok(first.response);
+    }
+
+    let nonce = first.dpop_nonce;
+    let challenge = first.www_authenticate.unwrap_or_default();
+
+    // Only retry when the server actually asked for a nonce; otherwise this is a
+    // real auth failure and must surface, not be silently retried.
+    if !challenge.contains("use_dpop_nonce") {
+        let body = read_body(first.response).await;
+        if !body.contains("use_dpop_nonce") {
+            return Err(AppError::Internal(format!("{status}: {body}")));
+        }
+    }
+
+    match nonce {
+        Some(nonce) => {
+            let retry = send(create_dpop_proof(
+                key,
+                "GET",
+                url,
+                Some(token),
+                Some(&nonce),
+            )?)
+            .await?;
+            remember_dpop_nonce_value(cache, origin.as_deref(), retry.dpop_nonce.as_deref());
+            Ok(retry.response)
+        }
+        None => Err(AppError::Internal(
+            "Server demanded a DPoP nonce but sent no DPoP-Nonce header".into(),
+        )),
+    }
+}
+
 /// Sends a DPoP-bound GET with an access token, satisfying a resource server
 /// that demands a DPoP nonce.
 ///
@@ -1671,88 +1746,87 @@ pub async fn get_with_dpop(
     url: &str,
     token: &str,
 ) -> Result<reqwest::Response, AppError> {
-    let send = |proof: String| {
-        http_client
-            .get(url)
-            .header(reqwest::header::AUTHORIZATION, format!("DPoP {token}"))
-            .header("DPoP", proof)
-            .send()
-    };
-    let origin = dpop_nonce_origin(url);
-    let cached_nonce = origin.as_deref().and_then(|o| DPOP_NONCES.get(o));
-
-    let first = send(create_dpop_proof(
+    let mut is_retry = false;
+    execute_get_with_dpop_cache(
+        &DPOP_NONCES,
         key,
-        "GET",
         url,
-        Some(token),
-        cached_nonce.as_deref(),
-    )?)
+        token,
+        |proof| {
+            let label = if is_retry {
+                "DPoP retry failed"
+            } else {
+                is_retry = true;
+                "DPoP request failed"
+            };
+            let req = http_client
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, format!("DPoP {token}"))
+                .header("DPoP", proof)
+                .send();
+            async move {
+                let resp = req
+                    .await
+                    .map_err(|e| AppError::Internal(format!("{label}: {e}")))?;
+                let status = resp.status();
+                let dpop_nonce = resp
+                    .headers()
+                    .get("DPoP-Nonce")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let www_authenticate = resp
+                    .headers()
+                    .get(reqwest::header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                Ok(DpopHttpExchange {
+                    status,
+                    dpop_nonce,
+                    www_authenticate,
+                    response: resp,
+                })
+            }
+        },
+        |resp| async move {
+            let body_bytes =
+                crate::auth::read_bounded_response_bytes(resp, MAX_OAUTH_RESPONSE_BYTES)
+                    .await
+                    .unwrap_or_default();
+            String::from_utf8_lossy(&body_bytes).into_owned()
+        },
+    )
     .await
-    .map_err(|e| AppError::Internal(format!("DPoP request failed: {e}")))?;
-    remember_dpop_nonce(origin.as_deref(), &first);
-
-    let status = first.status();
-    if status != reqwest::StatusCode::UNAUTHORIZED && status != reqwest::StatusCode::BAD_REQUEST {
-        return Ok(first);
-    }
-
-    let nonce = first
-        .headers()
-        .get("DPoP-Nonce")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let challenge = first
-        .headers()
-        .get(reqwest::header::WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-
-    // Only retry when the server actually asked for a nonce; otherwise this is a
-    // real auth failure and must surface, not be silently retried.
-    if !challenge.contains("use_dpop_nonce") {
-        let body_bytes = crate::auth::read_bounded_response_bytes(first, MAX_OAUTH_RESPONSE_BYTES)
-            .await
-            .unwrap_or_default();
-        let body = String::from_utf8_lossy(&body_bytes);
-        if !body.contains("use_dpop_nonce") {
-            return Err(AppError::Internal(format!("{status}: {body}")));
-        }
-    }
-
-    match nonce {
-        Some(nonce) => {
-            let retry = send(create_dpop_proof(
-                key,
-                "GET",
-                url,
-                Some(token),
-                Some(&nonce),
-            )?)
-            .await
-            .map_err(|e| AppError::Internal(format!("DPoP retry failed: {e}")))?;
-            remember_dpop_nonce(origin.as_deref(), &retry);
-            Ok(retry)
-        }
-        None => Err(AppError::Internal(
-            "Server demanded a DPoP nonce but sent no DPoP-Nonce header".into(),
-        )),
-    }
 }
 
 /// The most recent `DPoP-Nonce` per resource-server origin (RFC 9449 §8:
 /// a server-provided nonce stays valid until the server sends a new one).
 /// A stale nonce only costs the `use_dpop_nonce` retry the uncached path
 /// always paid, so the cache needs no expiry beyond its size bound.
-#[derive(Default)]
 pub struct DpopNonceCache {
-    nonces: std::sync::Mutex<HashMap<String, String>>,
+    nonces: crate::sync_primitives::StdMutex<HashMap<String, String>>,
+    max_entries: usize,
 }
 
 const MAX_CACHED_DPOP_NONCES: usize = 1024;
 
+impl Default for DpopNonceCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DpopNonceCache {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_CACHED_DPOP_NONCES)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            nonces: crate::sync_primitives::StdMutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
     pub fn get(&self, origin: &str) -> Option<String> {
         self.nonces
             .lock()
@@ -1763,10 +1837,18 @@ impl DpopNonceCache {
 
     pub fn set(&self, origin: &str, nonce: &str) {
         let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
-        if nonces.len() >= MAX_CACHED_DPOP_NONCES && !nonces.contains_key(origin) {
+        if nonces.len() >= self.max_entries && !nonces.contains_key(origin) {
             nonces.clear();
         }
         nonces.insert(origin.to_string(), nonce.to_string());
+    }
+
+    pub fn len(&self) -> usize {
+        self.nonces.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -1779,15 +1861,9 @@ fn dpop_nonce_origin(url: &str) -> Option<String> {
         .map(|u| u.origin().ascii_serialization())
 }
 
-fn remember_dpop_nonce(origin: Option<&str>, response: &reqwest::Response) {
-    if let (Some(origin), Some(nonce)) = (
-        origin,
-        response
-            .headers()
-            .get("DPoP-Nonce")
-            .and_then(|v| v.to_str().ok()),
-    ) {
-        DPOP_NONCES.set(origin, nonce);
+fn remember_dpop_nonce_value(cache: &DpopNonceCache, origin: Option<&str>, nonce: Option<&str>) {
+    if let (Some(origin), Some(nonce)) = (origin, nonce) {
+        cache.set(origin, nonce);
     }
 }
 

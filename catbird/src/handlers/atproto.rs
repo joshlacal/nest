@@ -2182,9 +2182,16 @@ async fn validate_client_service_auth_request(
                 Err(refuse())
             };
         }
-        if lxm_val == "blue.catbird.push.registerKey" {
+        if lxm_val == "blue.catbird.push.registerKey"
+            || lxm_val == "com.atproto.moderation.createReport"
+        {
+            let allowed_fragments: &[&str] = if lxm_val == "com.atproto.moderation.createReport" {
+                &["atproto_labeler", "atproto_gateway"]
+            } else {
+                &["atproto_push", "atproto_gateway"]
+            };
             let aud_bare = match aud.split_once('#') {
-                Some((did_part, "atproto_push" | "atproto_gateway")) => did_part,
+                Some((did_part, frag)) if allowed_fragments.contains(&frag) => did_part,
                 Some(_) => return Err(refuse()),
                 None => aud.as_str(),
             };
@@ -2319,6 +2326,7 @@ fn is_non_canonical_policy_nsid(lexicon: &str) -> bool {
     BLOCKED_PROXY_XRPC_NSIDS
         .iter()
         .chain(std::iter::once(&SERVICE_AUTH_NSID))
+        .chain(std::iter::once(&"com.atproto.moderation.createReport"))
         .chain(CIRCLE_ENDPOINTS)
         .chain(INTEL_ENDPOINTS)
         .chain(crate::services::CHAT_ENDPOINTS)

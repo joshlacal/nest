@@ -184,6 +184,8 @@ async fn main() -> anyhow::Result<()> {
                 axum::http::header::CONTENT_TYPE,
                 axum::http::header::ACCEPT,
                 axum::http::HeaderName::from_static("accept-signature"),
+                axum::http::HeaderName::from_static("atproto-accept-labelers"),
+                axum::http::HeaderName::from_static("atproto-proxy"),
                 axum::http::HeaderName::from_static("atproto-space-credential"),
                 axum::http::HeaderName::from_static("atproto-space-audience"),
                 axum::http::HeaderName::from_static("atproto-space-want-mac"),

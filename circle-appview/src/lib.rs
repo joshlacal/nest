@@ -26,6 +26,7 @@ pub mod space_signature;
 pub mod space_star;
 pub mod space_uri;
 pub mod sync;
+pub mod sync_primitives;
 pub mod thread;
 pub mod validator;
 pub mod xrpc_query;

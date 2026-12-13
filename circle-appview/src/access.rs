@@ -6,6 +6,10 @@ use crate::error::{AppError, AuthReason};
 use crate::member_refresh::{
     MAX_CONCURRENT_REFRESHES, MEMBER_CACHE_HARD_TTL_SECS, MEMBER_CACHE_SOFT_TTL_SECS,
 };
+use crate::sync_primitives::{
+    spawn as spawn_detached, AsyncMutex as Mutex, AsyncRwLock as RwLock, AtomicUsize, Ordering,
+    OwnedMutexGuard,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -15,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 /// A space credential and the ephemeral P-256 key it is bound to (`cnf.kid`).
 /// Every use is signed with that key (RFC 9421 HTTP message signature).
@@ -64,7 +67,7 @@ impl CredentialStore {
         self.insert_at(space, cred, Utc::now()).await
     }
 
-    async fn insert_at(&self, space: String, cred: ActiveSpaceCredential, now: DateTime<Utc>) {
+    pub async fn insert_at(&self, space: String, cred: ActiveSpaceCredential, now: DateTime<Utc>) {
         if cred.expires_at <= now {
             return;
         }
@@ -92,7 +95,7 @@ impl CredentialStore {
         self.get_at(space, Utc::now()).await
     }
 
-    async fn get_at(&self, space: &str, now: DateTime<Utc>) -> Option<ActiveSpaceCredential> {
+    pub async fn get_at(&self, space: &str, now: DateTime<Utc>) -> Option<ActiveSpaceCredential> {
         {
             let lock = self.values.read().await;
             let stored = lock.get(space)?;
@@ -178,22 +181,22 @@ const DEFAULT_MAX_LOCK_ENTRIES: usize = 1000;
 #[derive(Clone)]
 struct SpaceLockEntry {
     mutex: Arc<Mutex<()>>,
-    waiters: Arc<std::sync::atomic::AtomicUsize>,
+    waiters: Arc<AtomicUsize>,
 }
 
 fn decrement_waiters(
     space: &str,
     locks: &Arc<RwLock<HashMap<String, SpaceLockEntry>>>,
-    waiters: &Arc<std::sync::atomic::AtomicUsize>,
+    waiters: &Arc<AtomicUsize>,
 ) {
-    let remaining = waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let remaining = waiters.fetch_sub(1, Ordering::SeqCst);
     if remaining <= 1 {
         let locks = locks.clone();
         let space = space.to_string();
         let waiters = waiters.clone();
-        tokio::spawn(async move {
+        spawn_detached(async move {
             let mut map = locks.write().await;
-            if waiters.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            if waiters.load(Ordering::SeqCst) == 0 {
                 if let Some(entry) = map.get(&space) {
                     if Arc::ptr_eq(&entry.waiters, &waiters) {
                         map.remove(&space);
@@ -207,7 +210,7 @@ fn decrement_waiters(
 struct WaiterGuard {
     space: String,
     locks: Arc<RwLock<HashMap<String, SpaceLockEntry>>>,
-    waiters: Arc<std::sync::atomic::AtomicUsize>,
+    waiters: Arc<AtomicUsize>,
     active: bool,
 }
 
@@ -220,14 +223,29 @@ impl Drop for WaiterGuard {
 }
 
 pub struct SpaceLockGuard {
-    _guard: OwnedMutexGuard<()>,
+    guard: Option<OwnedMutexGuard<()>>,
+    #[cfg(feature = "shuttle")]
+    mutex: Arc<Mutex<()>>,
     space: String,
     locks: Arc<RwLock<HashMap<String, SpaceLockEntry>>>,
-    waiters: Arc<std::sync::atomic::AtomicUsize>,
+    waiters: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "shuttle")]
+impl SpaceLockGuard {
+    /// Exposes the underlying per-space mutex handle for Shuttle invariant
+    /// assertions (verifying an evicted mutex is never still locked).
+    pub fn mutex_handle(&self) -> Arc<Mutex<()>> {
+        self.mutex.clone()
+    }
 }
 
 impl Drop for SpaceLockGuard {
     fn drop(&mut self) {
+        // Release the per-space mutex before decrementing waiters and spawning
+        // map eviction so no caller can observe `waiters == 0` or evict the
+        // entry while this guard still holds the underlying lock.
+        drop(self.guard.take());
         decrement_waiters(&self.space, &self.locks, &self.waiters);
     }
 }
@@ -260,17 +278,15 @@ impl SpaceLockManager {
         let (mutex, waiters) = {
             let mut map = self.locks.write().await;
             if map.len() >= self.max_capacity && !map.contains_key(space) {
-                map.retain(|_, v| v.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0);
+                map.retain(|_, v| v.waiters.load(Ordering::SeqCst) > 0);
             }
             let entry = map
                 .entry(space.to_string())
                 .or_insert_with(|| SpaceLockEntry {
                     mutex: Arc::new(Mutex::new(())),
-                    waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    waiters: Arc::new(AtomicUsize::new(0)),
                 });
-            entry
-                .waiters
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            entry.waiters.fetch_add(1, Ordering::SeqCst);
             (entry.mutex.clone(), entry.waiters.clone())
         };
         let mut waiter_guard = WaiterGuard {
@@ -279,10 +295,14 @@ impl SpaceLockManager {
             waiters: waiters.clone(),
             active: true,
         };
+        #[cfg(feature = "shuttle")]
+        let mutex_for_guard = mutex.clone();
         let guard = mutex.lock_owned().await;
         waiter_guard.active = false;
         SpaceLockGuard {
-            _guard: guard,
+            guard: Some(guard),
+            #[cfg(feature = "shuttle")]
+            mutex: mutex_for_guard,
             space: space.to_string(),
             locks: self.locks.clone(),
             waiters,
@@ -292,7 +312,7 @@ impl SpaceLockManager {
     pub async fn waiter_count(&self, space: &str) -> usize {
         let map = self.locks.read().await;
         if let Some(entry) = map.get(space) {
-            entry.waiters.load(std::sync::atomic::Ordering::SeqCst)
+            entry.waiters.load(Ordering::SeqCst)
         } else {
             0
         }
@@ -305,7 +325,7 @@ impl SpaceLockManager {
 
     pub async fn clean_idle(&self) {
         let mut map = self.locks.write().await;
-        map.retain(|_, v| v.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        map.retain(|_, v| v.waiters.load(Ordering::SeqCst) > 0);
     }
 }
 

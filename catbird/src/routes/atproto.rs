@@ -114,9 +114,11 @@ pub fn create_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 )),
         );
 
-    // Push Gateway routes with handler-managed auth (outside session-only auth_middleware):
+    // Routes with handler-managed auth (outside session-only auth_middleware):
     // - `/blue.catbird.push.deliver`: server-to-server `mls-ds` `#atproto` DID-JWT
     // - `/blue.catbird.push.registerKey`: dual Nest session OR PDS `ServiceJWT` (`D-09`)
+    // - `/com.atproto.moderation.createReport`: dual Nest session (first-party Catbird
+    //   `#atproto_labeler` intake + public labeler passthrough) OR PDS `ServiceJWT`
     let public_xrpc_routes = Router::new()
         .route(
             "/blue.catbird.push.deliver",
@@ -131,6 +133,15 @@ pub fn create_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/blue.catbird.push.registerKey",
             post(crate::handlers::push_gateway::register_key)
                 .layer(DefaultBodyLimit::max(16 * 1024))
+                .layer(middleware::from_fn_with_state(
+                    rate_limit_state.clone(),
+                    ip_rate_limit,
+                )),
+        )
+        .route(
+            "/com.atproto.moderation.createReport",
+            post(crate::handlers::moderation::create_report)
+                .layer(DefaultBodyLimit::max(64 * 1024))
                 .layer(middleware::from_fn_with_state(
                     rate_limit_state.clone(),
                     ip_rate_limit,
@@ -297,18 +308,34 @@ async fn jwks(
 async fn did_document(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> axum::Json<serde_json::Value> {
-    // Get the gateway DID from config, or derive from base_url
-    let gateway_did = state.config.mls.gateway_did.clone().unwrap_or_else(|| {
-        // Derive did:web from base_url (e.g., https://api.catbird.blue -> did:web:api.catbird.blue)
-        let base = &state.config.server.base_url;
-        let host = base
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or("localhost");
-        format!("did:web:{}", host)
-    });
+    // Get the gateway DID from config (stripping any `#fragment`), or derive from base_url
+    let gateway_did = state
+        .config
+        .mls
+        .gateway_did
+        .as_deref()
+        .map(|did| did.split_once('#').map_or(did, |(bare, _)| bare).trim())
+        .filter(|did| !did.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            // Derive did:web from base_url (e.g., https://api.catbird.blue -> did:web:api.catbird.blue)
+            let base = &state.config.server.base_url;
+            let host = base
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or("localhost");
+            format!("did:web:{}", host)
+        });
+    let service_endpoint = state.config.server.base_url.trim_end_matches('/');
+    let services = serde_json::json!([
+        {
+            "id": "#atproto_labeler",
+            "type": "AtprotoLabeler",
+            "serviceEndpoint": service_endpoint
+        }
+    ]);
 
     if let Some(key_store) = &state.key_store {
         let keys = key_store.all_keys();
@@ -354,11 +381,12 @@ async fn did_document(
             "id": gateway_did,
             "verificationMethod": verification_methods,
             "authentication": key_refs,
-            "assertionMethod": key_refs
+            "assertionMethod": key_refs,
+            "service": services
         }));
     }
 
-    // No key_store configured — return empty document
+    // No key_store configured — return minimal document with first-party labeler service
     axum::Json(serde_json::json!({
         "@context": [
             "https://www.w3.org/ns/did/v1",
@@ -367,7 +395,8 @@ async fn did_document(
         "id": gateway_did,
         "verificationMethod": [],
         "authentication": [],
-        "assertionMethod": []
+        "assertionMethod": [],
+        "service": services
     }))
 }
 
@@ -502,6 +531,70 @@ mod tests {
                 "mlsChatEnabled": true,
                 "circlesSpacesEnabled": false,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn did_document_exposes_first_party_atproto_labeler_service() {
+        let mut config = crate::config::AppConfig::test_default();
+        config.server.base_url = "https://api.catbird.blue/".to_string();
+        config.mls.gateway_did = Some("did:web:api.catbird.blue#atproto_gateway".to_string());
+
+        let http_client = crate::services::build_hardened_http_client().unwrap();
+        let raw_http_client = crate::services::build_hardened_raw_http_client().unwrap();
+        let redis_client = redis::Client::open(config.redis.url.as_str()).unwrap();
+        let redis = redis::aio::ConnectionManager::new(redis_client)
+            .await
+            .unwrap();
+
+        let state = Arc::new(AppState {
+            config: Arc::new(config),
+            http_client,
+            raw_http_client,
+            redis,
+            push_db: None,
+            key_store: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
+            catmos_oauth_scopes: vec![],
+            catmos_oauth_upgrade_scopes: vec![],
+            trusted_proxies: vec![],
+            auth_store: None,
+            push: None,
+            dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
+            session_encryption_key: None,
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
+            session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+        });
+
+        let app = create_router(state.clone()).with_state(state);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/did.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["id"], "did:web:api.catbird.blue");
+        assert_eq!(
+            doc["service"],
+            serde_json::json!([
+                {
+                    "id": "#atproto_labeler",
+                    "type": "AtprotoLabeler",
+                    "serviceEndpoint": "https://api.catbird.blue"
+                }
+            ])
         );
     }
 }

@@ -1476,166 +1476,61 @@ impl PushGatewayService {
         auth_header: Option<&str>,
         extra_allowed_audiences: &[&str],
     ) -> AppResult<String> {
-        let unauthorized = |msg: &'static str| AppError::AtprotoResponse {
-            status: StatusCode::UNAUTHORIZED,
-            error: "InvalidToken".to_string(),
-            message: msg.to_string(),
-        };
+        self.authenticate_pds_service_jwt(
+            auth_header,
+            "blue.catbird.push.registerKey",
+            &["atproto_push", "atproto_gateway"],
+            "register",
+            true,
+            extra_allowed_audiences,
+        )
+        .await
+    }
 
-        let Some(raw_auth) = auth_header else {
-            return Err(unauthorized("Missing Authorization Bearer token"));
-        };
-        let jwt = raw_auth
-            .strip_prefix("Bearer ")
-            .or_else(|| raw_auth.strip_prefix("bearer "))
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_DELIVER_JWT_BYTES)
-            .ok_or_else(|| unauthorized("Malformed Authorization Bearer header"))?;
+    /// Authenticate an ATProto PDS `ServiceJWT` (`com.atproto.server.getServiceAuth` / PDS
+    /// `atproto-proxy: did:web:api.catbird.blue#atproto_labeler`) for
+    /// `POST /xrpc/com.atproto.moderation.createReport`.
+    pub async fn authenticate_moderation_service_jwt(
+        &self,
+        auth_header: Option<&str>,
+        extra_allowed_audiences: &[&str],
+    ) -> AppResult<String> {
+        self.authenticate_pds_service_jwt(
+            auth_header,
+            "com.atproto.moderation.createReport",
+            &["atproto_labeler", "atproto_gateway"],
+            "moderation_report",
+            false,
+            extra_allowed_audiences,
+        )
+        .await
+    }
 
-        let mut parts = jwt.split('.');
-        let (Some(hdr_b64), Some(claims_b64), Some(sig_b64), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(unauthorized("Malformed compact ServiceJWT"));
-        };
-
-        let hdr_bytes = BASE64URL
-            .decode(hdr_b64)
-            .map_err(|_| unauthorized("Invalid ServiceJWT header base64url"))?;
-        let header: WakeJwtHeader = serde_json::from_slice(&hdr_bytes)
-            .map_err(|_| unauthorized("Invalid ServiceJWT header JSON"))?;
-        if header.jwk.is_some() || header.crit.is_some() {
-            return Err(unauthorized("Unsupported ServiceJWT header extensions"));
-        }
-        if !matches!(header.alg.as_str(), "ES256" | "ES256K") {
-            return Err(unauthorized("Unsupported ServiceJWT signing algorithm"));
-        }
-        if let Some(typ) = header.typ.as_deref() {
-            if !matches!(typ, "JWT" | "jwt" | "at+jwt") {
-                return Err(unauthorized("Invalid ServiceJWT typ"));
-            }
-        }
-
-        let claims_bytes = BASE64URL
-            .decode(claims_b64)
-            .map_err(|_| unauthorized("Invalid ServiceJWT claims base64url"))?;
-        let claims: RegisterServiceJwtClaims = serde_json::from_slice(&claims_bytes)
-            .map_err(|_| unauthorized("Invalid ServiceJWT claims JSON"))?;
-
-        let caller_did = claims.iss.trim();
-        if caller_did.contains('#')
-            || petrel_core::Did::parse(caller_did).is_err()
-            || !(caller_did.starts_with("did:plc:") || caller_did.starts_with("did:web:"))
-        {
-            return Err(unauthorized("Invalid ServiceJWT issuer DID"));
-        }
-
-        if claims.lxm.as_deref() != Some("blue.catbird.push.registerKey") {
-            return Err(unauthorized(
-                "ServiceJWT lxm must equal blue.catbird.push.registerKey",
-            ));
-        }
-
-        let aud_bare = match claims.aud.trim().split_once('#') {
-            Some((did_part, "atproto_push" | "atproto_gateway")) => did_part,
-            Some(_) => return Err(unauthorized("Invalid ServiceJWT audience fragment")),
-            None => claims.aud.trim(),
-        };
+    async fn authenticate_pds_service_jwt(
+        &self,
+        auth_header: Option<&str>,
+        expected_lxm: &'static str,
+        allowed_fragments: &[&str],
+        replay_namespace: &str,
+        require_explicit_jti: bool,
+        extra_allowed_audiences: &[&str],
+    ) -> AppResult<String> {
         let default_gw_did = Url::parse(&self.config.gateway_url).ok().and_then(|u| {
             u.host_str()
                 .map(|h| format!("did:web:{}", h.to_ascii_lowercase()))
         });
-        let aud_matches = default_gw_did.as_deref() == Some(aud_bare)
-            || extra_allowed_audiences.iter().any(|allowed| {
-                let allowed_bare = allowed.split_once('#').map_or(*allowed, |(d, _)| d);
-                !allowed_bare.is_empty() && allowed_bare == aud_bare
-            });
-        if !aud_matches {
-            return Err(unauthorized("ServiceJWT aud does not match gateway DID"));
-        }
-
-        let now = Utc::now().timestamp();
-        if claims.exp < now - 5 || claims.exp > now + REGISTER_SERVICE_JWT_MAX_LIFETIME_SECS {
-            return Err(unauthorized(
-                "ServiceJWT exp expired or exceeds 300s window",
-            ));
-        }
-        if let Some(iat) = claims.iat {
-            if iat > now + JWT_MAX_SKEW_SECS
-                || claims.exp < iat
-                || claims.exp > iat + REGISTER_SERVICE_JWT_MAX_LIFETIME_SECS
-            {
-                return Err(unauthorized("ServiceJWT iat outside allowed window"));
-            }
-        }
-        let jti = claims
-            .jti
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or_else(|| unauthorized("ServiceJWT missing valid jti"))?
-            .to_string();
-
-        let sig_bytes = BASE64URL
-            .decode(sig_b64)
-            .map_err(|_| unauthorized("Invalid ServiceJWT signature base64url"))?;
-        let signing_input = format!("{hdr_b64}.{claims_b64}");
-
-        let vk = self
-            .resolver
-            .resolve_ds_atproto_key(caller_did, false)
-            .await
-            .map_err(|_| unauthorized("Unable to resolve caller #atproto key"))?;
-
-        let verified = if vk
-            .verify_with_options(
-                &sig_bytes,
-                signing_input.as_bytes(),
-                &header.alg,
-                petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
-            )
-            .unwrap_or(false)
-        {
-            true
-        } else if let Ok(refreshed_vk) =
-            self.resolver.resolve_ds_atproto_key(caller_did, true).await
-        {
-            refreshed_vk
-                .verify_with_options(
-                    &sig_bytes,
-                    signing_input.as_bytes(),
-                    &header.alg,
-                    petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
-                )
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if !verified {
-            return Err(unauthorized("ServiceJWT signature verification failed"));
-        }
-
-        if self.jti_replay_cache.len() > 4096 {
-            self.jti_replay_cache.retain(|_, exp_at| *exp_at > now);
-        }
-        if self.jti_replay_cache.len() >= MAX_JTI_CACHE_ENTRIES {
-            return Err(AppError::RateLimitExceeded { retry_after: 5 });
-        }
-        let replay_key = (format!("register:{caller_did}"), jti);
-        let expiry_deadline = claims.exp.max(now) + JWT_MAX_SKEW_SECS;
-        match self.jti_replay_cache.entry(replay_key) {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                if *occ.get() > now {
-                    return Err(unauthorized("Replayed ServiceJWT jti"));
-                }
-                occ.insert(expiry_deadline);
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(expiry_deadline);
-            }
-        }
-
-        Ok(caller_did.to_string())
+        authenticate_pds_service_jwt_with_resolver(
+            self.resolver.as_ref(),
+            &self.jti_replay_cache,
+            auth_header,
+            expected_lxm,
+            allowed_fragments,
+            replay_namespace,
+            require_explicit_jti,
+            default_gw_did.as_deref(),
+            extra_allowed_audiences,
+        )
+        .await
     }
 
     async fn authenticate_ds_jwt(
@@ -2091,6 +1986,183 @@ impl PushGatewayService {
             }
         }
     }
+}
+
+/// Shared ATProto PDS `ServiceJWT` verifier (`ES256` / `ES256K` `#atproto` DID document key,
+/// `lxm` binding, `aud` gateway check, bounded `exp`/`iat`, and single-use replay guard).
+#[allow(clippy::too_many_arguments)]
+pub async fn authenticate_pds_service_jwt_with_resolver(
+    resolver: &dyn MlsDsIdentityResolver,
+    jti_replay_cache: &DashMap<(String, String), i64>,
+    auth_header: Option<&str>,
+    expected_lxm: &'static str,
+    allowed_fragments: &[&str],
+    replay_namespace: &str,
+    require_explicit_jti: bool,
+    default_gw_did: Option<&str>,
+    extra_allowed_audiences: &[&str],
+) -> AppResult<String> {
+    let unauthorized = |msg: &'static str| AppError::AtprotoResponse {
+        status: StatusCode::UNAUTHORIZED,
+        error: "InvalidToken".to_string(),
+        message: msg.to_string(),
+    };
+
+    let Some(raw_auth) = auth_header else {
+        return Err(unauthorized("Missing Authorization Bearer token"));
+    };
+    let jwt = raw_auth
+        .strip_prefix("Bearer ")
+        .or_else(|| raw_auth.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_DELIVER_JWT_BYTES)
+        .ok_or_else(|| unauthorized("Malformed Authorization Bearer header"))?;
+
+    let mut parts = jwt.split('.');
+    let (Some(hdr_b64), Some(claims_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(unauthorized("Malformed compact ServiceJWT"));
+    };
+
+    let hdr_bytes = BASE64URL
+        .decode(hdr_b64)
+        .map_err(|_| unauthorized("Invalid ServiceJWT header base64url"))?;
+    let header: WakeJwtHeader = serde_json::from_slice(&hdr_bytes)
+        .map_err(|_| unauthorized("Invalid ServiceJWT header JSON"))?;
+    if header.jwk.is_some() || header.crit.is_some() {
+        return Err(unauthorized("Unsupported ServiceJWT header extensions"));
+    }
+    if !matches!(header.alg.as_str(), "ES256" | "ES256K") {
+        return Err(unauthorized("Unsupported ServiceJWT signing algorithm"));
+    }
+    if let Some(typ) = header.typ.as_deref() {
+        if !matches!(typ, "JWT" | "jwt" | "at+jwt") {
+            return Err(unauthorized("Invalid ServiceJWT typ"));
+        }
+    }
+
+    let claims_bytes = BASE64URL
+        .decode(claims_b64)
+        .map_err(|_| unauthorized("Invalid ServiceJWT claims base64url"))?;
+    let claims: RegisterServiceJwtClaims = serde_json::from_slice(&claims_bytes)
+        .map_err(|_| unauthorized("Invalid ServiceJWT claims JSON"))?;
+
+    let caller_did = claims.iss.trim();
+    if caller_did.contains('#')
+        || petrel_core::Did::parse(caller_did).is_err()
+        || !(caller_did.starts_with("did:plc:") || caller_did.starts_with("did:web:"))
+    {
+        return Err(unauthorized("Invalid ServiceJWT issuer DID"));
+    }
+
+    if claims.lxm.as_deref() != Some(expected_lxm) {
+        return Err(AppError::AtprotoResponse {
+            status: StatusCode::UNAUTHORIZED,
+            error: "InvalidToken".to_string(),
+            message: format!("ServiceJWT lxm must equal {expected_lxm}"),
+        });
+    }
+
+    let aud_bare = match claims.aud.trim().split_once('#') {
+        Some((did_part, frag)) if allowed_fragments.contains(&frag) => did_part,
+        Some(_) => return Err(unauthorized("Invalid ServiceJWT audience fragment")),
+        None => claims.aud.trim(),
+    };
+    let aud_matches = default_gw_did == Some(aud_bare)
+        || extra_allowed_audiences.iter().any(|allowed| {
+            let allowed_bare = allowed.split_once('#').map_or(*allowed, |(d, _)| d);
+            !allowed_bare.is_empty() && allowed_bare == aud_bare
+        });
+    if !aud_matches {
+        return Err(unauthorized("ServiceJWT aud does not match gateway DID"));
+    }
+
+    let now = Utc::now().timestamp();
+    if claims.exp < now - 5 || claims.exp > now + REGISTER_SERVICE_JWT_MAX_LIFETIME_SECS {
+        return Err(unauthorized(
+            "ServiceJWT exp expired or exceeds 300s window",
+        ));
+    }
+    if let Some(iat) = claims.iat {
+        if iat > now + JWT_MAX_SKEW_SECS
+            || claims.exp < iat
+            || claims.exp > iat + REGISTER_SERVICE_JWT_MAX_LIFETIME_SECS
+        {
+            return Err(unauthorized("ServiceJWT iat outside allowed window"));
+        }
+    }
+    let jti = match claims.jti.as_deref() {
+        Some(raw_jti) => {
+            let trimmed = raw_jti.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 {
+                return Err(unauthorized("ServiceJWT missing valid jti"));
+            }
+            trimmed.to_string()
+        }
+        None if !require_explicit_jti => {
+            format!("jwt256:{}", hex_encode(&Sha256::digest(jwt.as_bytes())))
+        }
+        None => return Err(unauthorized("ServiceJWT missing valid jti")),
+    };
+
+    let sig_bytes = BASE64URL
+        .decode(sig_b64)
+        .map_err(|_| unauthorized("Invalid ServiceJWT signature base64url"))?;
+    let signing_input = format!("{hdr_b64}.{claims_b64}");
+
+    let vk = resolver
+        .resolve_ds_atproto_key(caller_did, false)
+        .await
+        .map_err(|_| unauthorized("Unable to resolve caller #atproto key"))?;
+
+    let verified = if vk
+        .verify_with_options(
+            &sig_bytes,
+            signing_input.as_bytes(),
+            &header.alg,
+            petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
+        )
+        .unwrap_or(false)
+    {
+        true
+    } else if let Ok(refreshed_vk) = resolver.resolve_ds_atproto_key(caller_did, true).await {
+        refreshed_vk
+            .verify_with_options(
+                &sig_bytes,
+                signing_input.as_bytes(),
+                &header.alg,
+                petrel::crypto::ATProtoSignatureVerificationOptions::JWT,
+            )
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !verified {
+        return Err(unauthorized("ServiceJWT signature verification failed"));
+    }
+
+    if jti_replay_cache.len() > 4096 {
+        jti_replay_cache.retain(|_, exp_at| *exp_at > now);
+    }
+    if jti_replay_cache.len() >= MAX_JTI_CACHE_ENTRIES {
+        return Err(AppError::RateLimitExceeded { retry_after: 5 });
+    }
+    let replay_key = (format!("{replay_namespace}:{caller_did}"), jti);
+    let expiry_deadline = claims.exp.max(now) + JWT_MAX_SKEW_SECS;
+    match jti_replay_cache.entry(replay_key) {
+        dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+            if *occ.get() > now {
+                return Err(unauthorized("Replayed ServiceJWT jti"));
+            }
+            occ.insert(expiry_deadline);
+        }
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            vac.insert(expiry_deadline);
+        }
+    }
+
+    Ok(caller_did.to_string())
 }
 
 #[cfg(test)]
