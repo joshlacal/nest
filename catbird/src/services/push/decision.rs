@@ -400,6 +400,16 @@ pub fn engagement_collapse_id(
     ))
 }
 
+pub fn apply_rollup_title(
+    notification: &mut ApnsNotification,
+    notification_type: &str,
+    rollup: &super::rollup::RollupSummary,
+    has_subject_text: bool,
+) {
+    notification.title =
+        super::rollup::format_rolled_up_title(notification_type, rollup, has_subject_text);
+}
+
 fn subtitle_for(notification_type: &str, has_subject_text: bool) -> Option<String> {
     match notification_type {
         "like" | "repost" if has_subject_text => Some("Your post".to_string()),

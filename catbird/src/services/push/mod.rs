@@ -13,6 +13,7 @@ pub mod queue;
 pub mod registry;
 #[cfg(test)]
 mod request_events;
+pub mod rollup;
 pub mod session_devices;
 pub mod subscriptions;
 pub mod thread_evidence;
@@ -743,6 +744,7 @@ impl PushServices {
                     let mut is_lease_lost = false;
                     let mut has_held_delivery = false;
                     let mut readiness_hold = None;
+                    let mut cached_rollup: Option<Option<rollup::RollupSummary>> = None;
 
                     for (registration, mut notification) in deliveries {
                         let mut tx = match self.queue.pool().begin().await {
@@ -787,7 +789,53 @@ impl PushServices {
                         };
 
                         match fence_outcome {
-                            PreSendFenceOutcome::Authorized => {}
+                            PreSendFenceOutcome::Authorized => {
+                                if rollup::is_rollup_eligible(&row.notification_type) {
+                                    if let (Some(collapse_key), Some(_subject_uri)) = (
+                                        notification.collapse_id.as_deref(),
+                                        row.subject_uri.as_deref(),
+                                    ) {
+                                        let summary = match &cached_rollup {
+                                            Some(cached) => cached.clone(),
+                                            None => {
+                                                let actor_label = notification
+                                                    .custom_data
+                                                    .get("actorLabel")
+                                                    .map(String::as_str)
+                                                    .unwrap_or("Someone");
+                                                match rollup::record_and_summarize_tx(
+                                                    &mut *tx,
+                                                    &row,
+                                                    collapse_key,
+                                                    actor_label,
+                                                    time::OffsetDateTime::now_utc(),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(res) => {
+                                                        cached_rollup = Some(res.clone());
+                                                        res
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = tx.rollback().await;
+                                                        transient_error = Some(err);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        if let Some(summary) = summary {
+                                            let has_subject_text = notification.subtitle.is_some();
+                                            decision::apply_rollup_title(
+                                                &mut notification,
+                                                &row.notification_type,
+                                                &summary,
+                                                has_subject_text,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             PreSendFenceOutcome::Revoked => {
                                 let _ = tx.commit().await;
                                 tracing::info!(
@@ -1122,6 +1170,24 @@ impl PushServices {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "Failed to purge revoked account queue rows")
+                    }
+                }
+
+                match self.queue.purge_revoked_rollups().await {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(count = n, "Purged engagement rollups for revoked accounts")
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to purge revoked account engagement rollups")
+                    }
+                }
+
+                match self.queue.prune_stale_rollups().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!(count = n, "Pruned stale engagement rollups"),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to prune stale engagement rollups")
                     }
                 }
 
