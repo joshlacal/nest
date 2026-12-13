@@ -49,6 +49,7 @@ serde_json = "1.0"
 # Crypto for DPoP and Client Assertions
 p256 = { version = "0.13", features = ["jwk", "ecdsa", "pkcs8"] }
 k256 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }
 base64 = "0.22"
 sha2 = "0.10"
 hmac = "0.12"

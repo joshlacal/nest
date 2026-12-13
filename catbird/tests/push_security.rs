@@ -91,6 +91,7 @@ impl TestDb {
             include_str!("../migrations/20261002000200_push_delivery_receipts.up.sql"),
             include_str!("../migrations/20261008000100_device_auth_session.up.sql"),
             include_str!("../migrations/20261202000000_chat_poll_adaptive_activity.up.sql"),
+            include_str!("../migrations/20261213150000_push_engagement_rollups_and_avatars.up.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)

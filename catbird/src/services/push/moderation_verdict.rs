@@ -229,6 +229,8 @@ pub struct ActorModeration {
     pub verdict: ModerationVerdict,
     /// displayName, else "@handle", else None. From the same response.
     pub display_label: Option<String>,
+    /// Allowlisted Bluesky CDN avatar URL, omitted when the profile has labels.
+    pub avatar_url: Option<String>,
     pub freshness: Freshness,
 }
 
@@ -282,7 +284,7 @@ impl ActorModerationResolver {
     ) -> Result<ActorModeration> {
         let cached_row = sqlx::query(
             r#"
-            SELECT verdict, display_label, fetched_at
+            SELECT verdict, display_label, avatar_url, fetched_at
             FROM actor_moderation_verdict
             WHERE recipient_did = $1 AND actor_did = $2
             "#,
@@ -312,7 +314,7 @@ impl ActorModerationResolver {
             None => None,
         };
 
-        if let Some((verdict, display_label, fetched_at)) = &cached {
+        if let Some((verdict, display_label, avatar_url, fetched_at)) = &cached {
             let age = OffsetDateTime::now_utc() - *fetched_at;
             if age >= Duration::ZERO
                 && age < self.ttl
@@ -322,6 +324,7 @@ impl ActorModerationResolver {
                 return Ok(ActorModeration {
                     verdict: *verdict,
                     display_label: display_label.clone(),
+                    avatar_url: avatar_url.clone(),
                     freshness: Freshness::Cached,
                 });
             }
@@ -343,7 +346,7 @@ impl ActorModerationResolver {
                 // closed past that; an unbounded fallback would let a block
                 // added long after the cached answer leak during an outage.
                 match cached {
-                    Some((verdict, display_label, fetched_at))
+                    Some((verdict, display_label, avatar_url, fetched_at))
                         if !require_following
                             && OffsetDateTime::now_utc() - fetched_at <= STALE_VERDICT_CEILING =>
                     {
@@ -356,6 +359,7 @@ impl ActorModerationResolver {
                         Ok(ActorModeration {
                             verdict,
                             display_label,
+                            avatar_url,
                             freshness: Freshness::Stale,
                         })
                     }
@@ -367,11 +371,21 @@ impl ActorModerationResolver {
 
     fn decode_cached(
         row: &sqlx::postgres::PgRow,
-    ) -> Result<(ModerationVerdict, Option<String>, OffsetDateTime)> {
+    ) -> Result<(
+        ModerationVerdict,
+        Option<String>,
+        Option<String>,
+        OffsetDateTime,
+    )> {
         let verdict: ModerationVerdict = serde_json::from_value(row.try_get("verdict")?)?;
+        let avatar_url = row
+            .try_get::<Option<String>, _>("avatar_url")?
+            .as_deref()
+            .and_then(super::alert_image::allowed);
         Ok((
             verdict,
             row.try_get("display_label")?,
+            avatar_url,
             row.try_get("fetched_at")?,
         ))
     }
@@ -541,6 +555,7 @@ impl ActorModerationResolver {
             }
         }
         let display_label = actor_label_from_profile_json(&profile);
+        let avatar_url = actor_avatar_from_profile_json(&profile);
 
         let verdict_json = serde_json::to_value(verdict)?;
 
@@ -577,17 +592,19 @@ impl ActorModerationResolver {
             return Ok(ActorModeration {
                 verdict,
                 display_label,
+                avatar_url,
                 freshness: Freshness::Live,
             });
         }
         sqlx::query(
             r#"
-            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at, generation)
-            VALUES ($1, $2, $3, $4, NOW(), $5)
+            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, avatar_url, fetched_at, generation)
+            VALUES ($1, $2, $3, $4, $5, NOW(), $6)
             ON CONFLICT (recipient_did, actor_did)
             DO UPDATE
             SET verdict = EXCLUDED.verdict,
                 display_label = EXCLUDED.display_label,
+                avatar_url = EXCLUDED.avatar_url,
                 fetched_at = NOW(),
                 generation = EXCLUDED.generation
             "#,
@@ -596,6 +613,7 @@ impl ActorModerationResolver {
         .bind(actor_did)
         .bind(verdict_json)
         .bind(&display_label)
+        .bind(&avatar_url)
         .bind(captured_gen)
         .execute(&mut *tx)
         .await?;
@@ -604,9 +622,28 @@ impl ActorModerationResolver {
         Ok(ActorModeration {
             verdict,
             display_label,
+            avatar_url,
             freshness: Freshness::Live,
         })
     }
+}
+
+fn profile_has_labels(profile: &serde_json::Value) -> bool {
+    match profile.get("labels") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(labels)) => !labels.is_empty(),
+        Some(_) => true,
+    }
+}
+
+pub(crate) fn actor_avatar_from_profile_json(profile: &serde_json::Value) -> Option<String> {
+    if profile_has_labels(profile) {
+        return None;
+    }
+    profile
+        .get("avatar")
+        .and_then(Value::as_str)
+        .and_then(super::alert_image::allowed)
 }
 
 fn actor_label_from_profile_json(profile: &serde_json::Value) -> Option<String> {
@@ -848,5 +885,29 @@ mod tests {
 
         let profile_empty = json!({});
         assert_eq!(actor_label_from_profile_json(&profile_empty), None);
+    }
+
+    #[test]
+    fn test_actor_avatar_parsing_respects_labels_and_cdn_allowlist() {
+        let clean = json!({
+            "avatar": "https://cdn.bsky.app/img/avatar/plain/did:plc:a/bafy@jpeg",
+            "labels": []
+        });
+        assert_eq!(
+            actor_avatar_from_profile_json(&clean).as_deref(),
+            Some("https://cdn.bsky.app/img/avatar/plain/did:plc:a/bafy@jpeg")
+        );
+
+        let labeled = json!({
+            "avatar": "https://cdn.bsky.app/img/avatar/plain/did:plc:a/bafy@jpeg",
+            "labels": [{ "val": "porn" }]
+        });
+        assert_eq!(actor_avatar_from_profile_json(&labeled), None);
+
+        let off_cdn = json!({
+            "avatar": "https://evil.example/avatar.jpg",
+            "labels": []
+        });
+        assert_eq!(actor_avatar_from_profile_json(&off_cdn), None);
     }
 }

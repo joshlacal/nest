@@ -173,6 +173,37 @@ impl PushQueue {
         Ok(result.rows_affected())
     }
 
+    /// Delete engagement rollup summaries for accounts whose auth has been revoked.
+    pub async fn purge_revoked_rollups(&self) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM push_engagement_rollups
+            WHERE recipient_did IN (
+                SELECT account_did FROM push_accounts
+                WHERE auth_revoked_at IS NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.db_pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+
+    /// Prune engagement rollup summaries older than 24 hours.
+    pub async fn prune_stale_rollups(&self) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            DELETE FROM push_engagement_rollups
+            WHERE updated_at < NOW() - INTERVAL '24 hours'
+            "#,
+        )
+        .execute(&self.db_pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+
     pub async fn delete_fenced(
         &self,
         id: i64,

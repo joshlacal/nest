@@ -53,9 +53,10 @@ use super::delivery_service_declaration::{
     declaration_record_url, is_supported_delivery_service_did, parse_declaration_response,
     DeclarationError, MAX_DECLARATION_RESPONSE_BYTES,
 };
+use super::fcm::{is_unregistered_fcm_error, FcmDelivery};
 use super::wake_envelope;
 use crate::{
-    config::{ApnsConfig, PushConfig},
+    config::{ApnsConfig, FcmConfig, PushConfig},
     error::{AppError, AppResult},
     metrics::{
         PUSH_GATEWAY_DELIVERIES_TOTAL, PUSH_GATEWAY_RATE_LIMITED_TOTAL,
@@ -788,12 +789,15 @@ impl PayloadLike for RawJsonApnsPayload<'_> {
 pub struct LivePushGatewayTransport {
     apns_production: Option<Arc<ApnsClient>>,
     apns_sandbox: Option<Arc<ApnsClient>>,
-    http_client: reqwest::Client,
-    fcm_endpoint_and_bearer: Option<(String, String)>,
+    fcm: Option<FcmDelivery>,
 }
 
 impl LivePushGatewayTransport {
-    pub fn from_config(apns: &ApnsConfig, http_client: reqwest::Client) -> Result<Self> {
+    pub fn from_config(
+        apns: &ApnsConfig,
+        fcm: &FcmConfig,
+        http_client: reqwest::Client,
+    ) -> Result<Self> {
         let (apns_production, apns_sandbox) = if apns.enabled {
             if let (Some(key_path), Some(key_id), Some(team_id)) = (
                 apns.key_path.as_deref(),
@@ -823,29 +827,12 @@ impl LivePushGatewayTransport {
             (None, None)
         };
 
-        let fcm_endpoint_and_bearer = match (
-            std::env::var("CATBIRD_FCM_PROJECT_ID").ok(),
-            std::env::var("CATBIRD_FCM_BEARER_TOKEN").ok(),
-        ) {
-            (Some(project_id), Some(token))
-                if !project_id.trim().is_empty() && !token.trim().is_empty() =>
-            {
-                Some((
-                    format!(
-                        "https://fcm.googleapis.com/v1/projects/{}/messages:send",
-                        project_id.trim()
-                    ),
-                    token.trim().to_string(),
-                ))
-            }
-            _ => None,
-        };
+        let fcm = FcmDelivery::from_config_and_env(fcm, http_client)?;
 
         Ok(Self {
             apns_production,
             apns_sandbox,
-            http_client,
-            fcm_endpoint_and_bearer,
+            fcm,
         })
     }
 }
@@ -891,29 +878,16 @@ impl PushGatewayTransport for LivePushGatewayTransport {
                 }
             }
             GatewayPlatform::Fcm => {
-                let Some((endpoint, bearer)) = &self.fcm_endpoint_and_bearer else {
+                let Some(fcm) = &self.fcm else {
                     return Err(anyhow!("FCM HTTP v1 transport is not configured"));
                 };
-                let resp = self
-                    .http_client
-                    .post(endpoint)
-                    .bearer_auth(bearer)
-                    .json(&push.fcm_envelope)
-                    .send()
-                    .await
-                    .context("FCM HTTP v1 request failed")?;
-                let status = resp.status();
-                if status.is_success() {
-                    return Ok(GatewayDeliveryOutcome::Delivered);
+                match fcm.send_raw(&push.fcm_envelope).await {
+                    Ok(()) => Ok(GatewayDeliveryOutcome::Delivered),
+                    Err(err) if is_unregistered_fcm_error(&err) => {
+                        Ok(GatewayDeliveryOutcome::TokenUnregistered)
+                    }
+                    Err(err) => Err(err),
                 }
-                let body_text = resp.text().await.unwrap_or_default();
-                if status == reqwest::StatusCode::NOT_FOUND
-                    || status == reqwest::StatusCode::GONE
-                    || body_text.contains("UNREGISTERED")
-                {
-                    return Ok(GatewayDeliveryOutcome::TokenUnregistered);
-                }
-                Err(anyhow!("FCM HTTP v1 returned {status}"))
             }
             GatewayPlatform::Webpush => {
                 Err(anyhow!("WebPush transport not configured on this gateway"))
@@ -1241,6 +1215,7 @@ impl PushGatewayService {
         );
         let transport = Arc::new(LivePushGatewayTransport::from_config(
             &push_config.apns,
+            &push_config.fcm,
             raw_http_client,
         )?);
         let config = PushGatewayConfig::from_push_and_server_config(push_config, base_url)?;

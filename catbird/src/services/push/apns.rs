@@ -31,21 +31,27 @@ impl std::fmt::Debug for ApnsNotification {
 #[derive(Clone)]
 pub struct ApnsNotification {
     pub title: String,
+    pub subtitle: Option<String>,
     pub body: String,
     pub user_did: String,
     pub custom_data: HashMap<String, String>,
     pub mutable_content: bool,
     pub thread_id: Option<String>,
+    pub interruption_level: Option<&'static str>,
+    pub collapse_id: Option<String>,
+    pub category: Option<&'static str>,
 }
 
-// a2 0.10's APS model has no thread-id field. Extend it at the standard aps
-// location so grouping still works when the notification extension cannot run.
+// a2 0.10's APS model has no thread-id or interruption-level field. Extend it at
+// the standard aps location so grouping and passive delivery work even when NSE cannot run.
 #[derive(Clone, Serialize)]
 struct NotificationAps<'a> {
     #[serde(flatten)]
     content: APS<'a>,
     #[serde(rename = "thread-id", skip_serializing_if = "Option::is_none")]
     thread_id: Option<&'a str>,
+    #[serde(rename = "interruption-level", skip_serializing_if = "Option::is_none")]
+    interruption_level: Option<&'a str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -111,11 +117,18 @@ fn build_payload<'a>(
         .set_body(&notification.body)
         .set_sound(sound_for(notification));
 
+    if let Some(subtitle) = notification.subtitle.as_deref().filter(|s| !s.is_empty()) {
+        builder = builder.set_subtitle(subtitle);
+    }
     if notification.mutable_content {
         builder = builder.set_mutable_content();
     }
-    if notification.custom_data.get("type").map(String::as_str) == Some("chat_message") {
-        builder = builder.set_category("CHAT_MESSAGE");
+    let category = notification.category.or_else(|| {
+        (notification.custom_data.get("type").map(String::as_str) == Some("chat_message"))
+            .then_some("CHAT_MESSAGE")
+    });
+    if let Some(category) = category {
+        builder = builder.set_category(category);
     }
 
     let delivery_id = notification
@@ -125,14 +138,15 @@ fn build_payload<'a>(
     if let Some(delivery_id) = delivery_id {
         uuid::Uuid::parse_str(delivery_id).context("Invalid APNs delivery identifier")?;
     }
+    let collapse_id = notification.collapse_id.as_deref().or(delivery_id);
     let mut payload = builder.build(
         &registration.device_token,
         NotificationOptions {
             apns_topic: Some(topic),
             apns_priority: Some(Priority::High),
-            // The durable per-device UUID is reused for retries of one message.
-            // It can coalesce pending copies, but is not an exactly-once guarantee.
-            apns_collapse_id: delivery_id.map(CollapseId::new).transpose()?,
+            // Engagement rollups share a deterministic <=64-byte collapse key;
+            // all other deliveries reuse the per-device UUID for retry safety.
+            apns_collapse_id: collapse_id.map(CollapseId::new).transpose()?,
             apns_expiration: None,
             // Communication presentation is applied by the extension using
             // INSendMessageIntent; a visible message is still an alert push.
@@ -156,6 +170,7 @@ fn build_payload<'a>(
         aps: NotificationAps {
             content: payload.aps,
             thread_id: notification.thread_id.as_deref(),
+            interruption_level: notification.interruption_level,
         },
         data: payload.data,
     })
@@ -359,6 +374,7 @@ mod tests {
     fn chat_notification() -> ApnsNotification {
         ApnsNotification {
             title: "New Message".to_string(),
+            subtitle: None,
             body: "You have a new message".to_string(),
             user_did: "did:plc:recipient".to_string(),
             custom_data: HashMap::from([
@@ -374,6 +390,9 @@ mod tests {
             ]),
             mutable_content: true,
             thread_id: Some("chat:account-hash:conversation-1".to_string()),
+            interruption_level: None,
+            collapse_id: None,
+            category: Some("CHAT_MESSAGE"),
         }
     }
 
@@ -447,11 +466,15 @@ mod tests {
         let registration = registration();
         let notification = ApnsNotification {
             title: "New like".to_string(),
+            subtitle: None,
             body: "Someone liked your post".to_string(),
             user_did: registration.did.clone(),
             custom_data: HashMap::from([("reason".to_string(), "like".to_string())]),
             mutable_content: false,
             thread_id: None,
+            interruption_level: None,
+            collapse_id: None,
+            category: None,
         };
         let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
         assert_eq!(payload.options.apns_push_type, Some(PushType::Alert));
@@ -471,11 +494,15 @@ mod tests {
             let registration = registration();
             let notification = ApnsNotification {
                 title: "Title".to_string(),
+                subtitle: None,
                 body: "Body".to_string(),
                 user_did: registration.did.clone(),
                 custom_data: HashMap::from([(key.to_string(), value.to_string())]),
                 mutable_content: false,
                 thread_id: None,
+                interruption_level: None,
+                collapse_id: None,
+                category: None,
             };
             let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
             serde_json::to_value(payload).unwrap()["aps"]["sound"]
@@ -608,5 +635,47 @@ mod tests {
             code: 410,
         });
         assert!(!is_bad_device_token(&unregistered_err));
+    }
+
+    #[test]
+    fn social_payload_serializes_subtitle_interruption_level_thread_id_and_collapse_id() {
+        let registration = registration();
+        let notification = ApnsNotification {
+            title: "Robin liked your post".to_string(),
+            subtitle: Some("Your post".to_string()),
+            body: "\u{201C}hello world\u{201D}".to_string(),
+            user_did: registration.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "like".to_string()),
+                ("recipientDid".to_string(), registration.did.clone()),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+            ]),
+            mutable_content: false,
+            thread_id: Some("likes:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            interruption_level: Some("passive"),
+            collapse_id: Some("like:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            category: None,
+        };
+        let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
+        assert_eq!(
+            payload.options.apns_id,
+            Some("ca896c16-a404-47b0-842c-90fb5aefc5ce")
+        );
+        assert_eq!(
+            payload.options.apns_collapse_id.as_ref().map(|c| c.value),
+            Some("like:0123456789abcdef:0123456789abcdef01234567")
+        );
+        let json = serde_json::to_value(payload).unwrap();
+        assert_eq!(json["aps"]["alert"]["title"], "Robin liked your post");
+        assert_eq!(json["aps"]["alert"]["subtitle"], "Your post");
+        assert_eq!(json["aps"]["alert"]["body"], "\u{201C}hello world\u{201D}");
+        assert_eq!(json["aps"]["interruption-level"], "passive");
+        assert_eq!(
+            json["aps"]["thread-id"],
+            "likes:0123456789abcdef:0123456789abcdef01234567"
+        );
     }
 }
