@@ -665,11 +665,7 @@ mod tests {
             Some("ca896c16-a404-47b0-842c-90fb5aefc5ce")
         );
         assert_eq!(
-            payload
-                .options
-                .apns_collapse_id
-                .as_ref()
-                .map(|c| c.value),
+            payload.options.apns_collapse_id.as_ref().map(|c| c.value),
             Some("like:0123456789abcdef:0123456789abcdef01234567")
         );
         let json = serde_json::to_value(payload).unwrap();

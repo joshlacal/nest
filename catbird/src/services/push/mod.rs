@@ -5,6 +5,7 @@ pub mod decision;
 pub mod delivery_service_declaration;
 #[cfg(test)]
 mod delivery_service_resolver_tests;
+pub mod fcm;
 pub mod gateway;
 pub mod lock;
 pub mod moderation_verdict;
@@ -37,6 +38,7 @@ use crate::{
 use self::{
     apns::{ApnsDelivery, ApnsSender},
     decision::{PushDecisionEngine, QueueDisposition},
+    fcm::{is_retryable_fcm_error, is_unregistered_fcm_error, FcmDelivery, FcmSender},
     lock::acquire_account_and_device_lock,
     moderation_verdict::ActorModerationResolver,
     preferences::PushPreferences,
@@ -176,6 +178,7 @@ pub struct PushServices {
     pub queue: PushQueue,
     pub decision: PushDecisionEngine,
     pub apns: Option<Arc<dyn ApnsSender>>,
+    pub fcm: Option<Arc<dyn FcmSender>>,
     pub gateway: Arc<gateway::PushGatewayService>,
 }
 
@@ -191,6 +194,8 @@ impl PushServices {
         let default_base_url = std::env::var("CATBIRD_GATEWAY_BASE_URL")
             .unwrap_or_else(|_| "https://api.catbird.blue".to_string());
         let raw_http_client = crate::services::build_hardened_raw_http_client()?;
+        let fcm = FcmDelivery::from_config_and_env(&config.fcm, raw_http_client.clone())?
+            .map(|d| Arc::new(d) as Arc<dyn FcmSender>);
         let gateway = Arc::new(gateway::PushGatewayService::new_postgres(
             db_pool.clone(),
             &config,
@@ -208,6 +213,7 @@ impl PushServices {
             queue: PushQueue::new(db_pool),
             decision: PushDecisionEngine::new(),
             apns,
+            fcm,
             gateway,
             config,
         })
@@ -221,6 +227,11 @@ impl PushServices {
 
     pub fn with_apns_sender(mut self, sender: Arc<dyn ApnsSender>) -> Self {
         self.apns = Some(sender);
+        self
+    }
+
+    pub fn with_fcm_sender(mut self, sender: Arc<dyn FcmSender>) -> Self {
+        self.fcm = Some(sender);
         self
     }
 
@@ -567,8 +578,10 @@ impl PushServices {
     }
 
     pub fn spawn_worker(self: Arc<Self>, state: Arc<AppState>) {
-        if self.apns.is_none() {
-            tracing::warn!("Skipping push worker startup because APNs is not configured");
+        if self.apns.is_none() && self.fcm.is_none() {
+            tracing::warn!(
+                "Skipping push worker startup because neither APNs nor FCM is configured"
+            );
             return;
         }
 
@@ -580,9 +593,9 @@ impl PushServices {
     }
 
     pub async fn process_queue_batch(self: &Arc<Self>, state: &Arc<AppState>) -> Result<usize> {
-        let Some(apns) = self.apns.clone() else {
+        if self.apns.is_none() && self.fcm.is_none() {
             return Ok(0);
-        };
+        }
 
         let batch_size = i64::from(self.config.queue_batch_size.max(1));
         let rows = self.queue.claim_ready(batch_size).await?;
@@ -804,7 +817,7 @@ impl PushServices {
                                                     .map(String::as_str)
                                                     .unwrap_or("Someone");
                                                 match rollup::record_and_summarize_tx(
-                                                    &mut *tx,
+                                                    &mut tx,
                                                     &row,
                                                     collapse_key,
                                                     actor_label,
@@ -890,6 +903,36 @@ impl PushServices {
                             }
                         }
 
+                        let is_fcm_platform = matches!(
+                            registration.platform.to_ascii_lowercase().as_str(),
+                            "android" | "fcm"
+                        );
+                        let (apns_sender, fcm_sender) = if is_fcm_platform {
+                            let Some(fcm) = self.fcm.clone() else {
+                                let _ = tx.commit().await;
+                                tracing::debug!(
+                                    did = %registration.did,
+                                    device_id = %registration.id,
+                                    platform = %registration.platform,
+                                    "Skipping FCM device because FCM is not configured"
+                                );
+                                continue;
+                            };
+                            (None, Some(fcm))
+                        } else {
+                            let Some(apns) = self.apns.clone() else {
+                                let _ = tx.commit().await;
+                                tracing::debug!(
+                                    did = %registration.did,
+                                    device_id = %registration.id,
+                                    platform = %registration.platform,
+                                    "Skipping APNs device because APNs is not configured"
+                                );
+                                continue;
+                            };
+                            (Some(apns), None)
+                        };
+
                         // Durable intent commits independently while this transaction
                         // keeps the account/device revocation lock through the send.
                         let delivery_id = match self
@@ -921,106 +964,186 @@ impl PushServices {
                         notification
                             .custom_data
                             .insert("pushDeliveryId".to_string(), delivery_id.to_string());
-                        let send_fut = apns.send(&registration, &notification);
-                        let send_res = match tokio::time::timeout(send_timeout, send_fut).await {
-                            Ok(res) => res,
-                            Err(_elapsed) => {
-                                self.queue
-                                    .record_device_outcome(
-                                        delivery_id,
-                                        "held",
-                                        Some("ambiguous_apns_timeout"),
-                                    )
-                                    .await?;
-                                let _ = tx.commit().await;
-                                tracing::warn!(id = row.id, %delivery_id, "APNs acceptance unknown after timeout; holding device delivery");
-                                has_held_delivery = true;
-                                continue;
-                            }
-                        };
-                        let (delivery_state, reason) = match &send_res {
-                            Ok(_) => ("accepted", None),
-                            Err(err) if is_invalid_token(err) => {
-                                ("invalid", Some("invalid_apns_token"))
-                            }
-                            Err(err) if is_definite_retryable_rejection(err) => {
-                                ("retry", Some("apns_rejected_retryable"))
-                            }
-                            Err(_) => ("held", Some("ambiguous_or_permanent_apns_error")),
-                        };
-                        // Failure to persist acceptance leaves the intent visible and
-                        // quarantined on restart, rather than sending a second copy.
-                        self.queue
-                            .record_device_outcome(delivery_id, delivery_state, reason)
-                            .await?;
-                        let _ = tx.commit().await;
 
-                        match send_res {
-                            Ok(delivered_env) => {
-                                if registration.apns_environment.as_deref() != Some(delivered_env) {
+                        if let Some(fcm) = fcm_sender {
+                            let send_fut = fcm.send(&registration, &notification);
+                            let send_res = match tokio::time::timeout(send_timeout, send_fut).await
+                            {
+                                Ok(res) => res,
+                                Err(_elapsed) => {
+                                    self.queue
+                                        .record_device_outcome(
+                                            delivery_id,
+                                            "held",
+                                            Some("ambiguous_fcm_timeout"),
+                                        )
+                                        .await?;
+                                    let _ = tx.commit().await;
+                                    tracing::warn!(id = row.id, %delivery_id, "FCM acceptance unknown after timeout; holding device delivery");
+                                    has_held_delivery = true;
+                                    continue;
+                                }
+                            };
+                            let (delivery_state, reason) = match &send_res {
+                                Ok(()) => ("accepted", None),
+                                Err(err) if is_unregistered_fcm_error(err) => {
+                                    ("invalid", Some("fcm_unregistered"))
+                                }
+                                Err(err) if is_retryable_fcm_error(err) => {
+                                    ("retry", Some("fcm_rejected_retryable"))
+                                }
+                                Err(_) => ("held", Some("ambiguous_or_permanent_fcm_error")),
+                            };
+                            self.queue
+                                .record_device_outcome(delivery_id, delivery_state, reason)
+                                .await?;
+                            let _ = tx.commit().await;
+
+                            match send_res {
+                                Ok(()) => {}
+                                Err(err) if is_unregistered_fcm_error(&err) => {
                                     tracing::info!(
                                         did = %registration.did,
                                         device_id = %registration.id,
-                                        env = delivered_env,
-                                        "Learned APNs environment"
+                                        "Deactivating unregistered FCM token"
                                     );
-                                    if let Err(err) = self
+                                    if let Err(update_err) = self
                                         .registry
-                                        .set_apns_environment_if_current(
+                                        .deactivate_invalid_token_if_current(
                                             &registration.did,
                                             registration.id,
                                             &registration.device_token,
                                             row.auth_generation,
-                                            delivered_env,
+                                            "fcm_unregistered",
                                         )
                                         .await
                                     {
-                                        tracing::warn!(
+                                        tracing::error!(error = %update_err, "Failed to deactivate unregistered FCM token");
+                                    }
+                                }
+                                Err(err) if is_auth_revocation_error(&err) => {
+                                    tracing::info!(
+                                        recipient = %row.recipient_did,
+                                        error = %err,
+                                        "Auth revoked during delivery; skipping remaining events for account"
+                                    );
+                                    revoked_dids.insert(row.recipient_did.clone());
+                                    is_revoked = true;
+                                    break;
+                                }
+                                Err(err) if is_retryable_fcm_error(&err) => {
+                                    transient_error = Some(err);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(id = row.id, %delivery_id, error = %err, "FCM outcome held for inspection");
+                                    has_held_delivery = true;
+                                }
+                            }
+                        } else if let Some(apns) = apns_sender {
+                            let send_fut = apns.send(&registration, &notification);
+                            let send_res = match tokio::time::timeout(send_timeout, send_fut).await
+                            {
+                                Ok(res) => res,
+                                Err(_elapsed) => {
+                                    self.queue
+                                        .record_device_outcome(
+                                            delivery_id,
+                                            "held",
+                                            Some("ambiguous_apns_timeout"),
+                                        )
+                                        .await?;
+                                    let _ = tx.commit().await;
+                                    tracing::warn!(id = row.id, %delivery_id, "APNs acceptance unknown after timeout; holding device delivery");
+                                    has_held_delivery = true;
+                                    continue;
+                                }
+                            };
+                            let (delivery_state, reason) = match &send_res {
+                                Ok(_) => ("accepted", None),
+                                Err(err) if is_invalid_token(err) => {
+                                    ("invalid", Some("invalid_apns_token"))
+                                }
+                                Err(err) if is_definite_retryable_rejection(err) => {
+                                    ("retry", Some("apns_rejected_retryable"))
+                                }
+                                Err(_) => ("held", Some("ambiguous_or_permanent_apns_error")),
+                            };
+                            // Failure to persist acceptance leaves the intent visible and
+                            // quarantined on restart, rather than sending a second copy.
+                            self.queue
+                                .record_device_outcome(delivery_id, delivery_state, reason)
+                                .await?;
+                            let _ = tx.commit().await;
+
+                            match send_res {
+                                Ok(delivered_env) => {
+                                    if registration.apns_environment.as_deref()
+                                        != Some(delivered_env)
+                                    {
+                                        tracing::info!(
                                             did = %registration.did,
                                             device_id = %registration.id,
                                             env = delivered_env,
-                                            error = %err,
-                                            "Failed to persist learned APNs environment"
+                                            "Learned APNs environment"
                                         );
+                                        if let Err(err) = self
+                                            .registry
+                                            .set_apns_environment_if_current(
+                                                &registration.did,
+                                                registration.id,
+                                                &registration.device_token,
+                                                row.auth_generation,
+                                                delivered_env,
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                did = %registration.did,
+                                                device_id = %registration.id,
+                                                env = delivered_env,
+                                                error = %err,
+                                                "Failed to persist learned APNs environment"
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            Err(err) if is_invalid_token(&err) => {
-                                tracing::info!(
-                                    did = %registration.did,
-                                    device_id = %registration.id,
-                                    "Deactivating invalid APNs token"
-                                );
-                                if let Err(update_err) = self
-                                    .registry
-                                    .deactivate_invalid_token_if_current(
-                                        &registration.did,
-                                        registration.id,
-                                        &registration.device_token,
-                                        row.auth_generation,
-                                        "apns_unregistered",
-                                    )
-                                    .await
-                                {
-                                    tracing::error!(error = %update_err, "Failed to deactivate invalid APNs token");
+                                Err(err) if is_invalid_token(&err) => {
+                                    tracing::info!(
+                                        did = %registration.did,
+                                        device_id = %registration.id,
+                                        "Deactivating invalid APNs token"
+                                    );
+                                    if let Err(update_err) = self
+                                        .registry
+                                        .deactivate_invalid_token_if_current(
+                                            &registration.did,
+                                            registration.id,
+                                            &registration.device_token,
+                                            row.auth_generation,
+                                            "apns_unregistered",
+                                        )
+                                        .await
+                                    {
+                                        tracing::error!(error = %update_err, "Failed to deactivate invalid APNs token");
+                                    }
                                 }
-                            }
-                            Err(err) if is_auth_revocation_error(&err) => {
-                                tracing::info!(
-                                    recipient = %row.recipient_did,
-                                    error = %err,
-                                    "Auth revoked during delivery; skipping remaining events for account"
-                                );
-                                revoked_dids.insert(row.recipient_did.clone());
-                                is_revoked = true;
-                                break;
-                            }
-                            Err(err) if is_definite_retryable_rejection(&err) => {
-                                transient_error = Some(err);
-                            }
-                            Err(err) => {
-                                tracing::warn!(id = row.id, %delivery_id, error = %err, "APNs outcome held for inspection");
-                                has_held_delivery = true;
+                                Err(err) if is_auth_revocation_error(&err) => {
+                                    tracing::info!(
+                                        recipient = %row.recipient_did,
+                                        error = %err,
+                                        "Auth revoked during delivery; skipping remaining events for account"
+                                    );
+                                    revoked_dids.insert(row.recipient_did.clone());
+                                    is_revoked = true;
+                                    break;
+                                }
+                                Err(err) if is_definite_retryable_rejection(&err) => {
+                                    transient_error = Some(err);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(id = row.id, %delivery_id, error = %err, "APNs outcome held for inspection");
+                                    has_held_delivery = true;
+                                }
                             }
                         }
                     }
@@ -1143,7 +1266,7 @@ impl PushServices {
 
     async fn run_worker_loop(self: Arc<Self>, state: Arc<AppState>) {
         state.wait_for_session_index_readiness().await;
-        if self.apns.is_none() {
+        if self.apns.is_none() && self.fcm.is_none() {
             return;
         }
 

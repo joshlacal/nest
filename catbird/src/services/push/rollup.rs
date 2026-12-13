@@ -386,8 +386,14 @@ mod tests {
         }
         assert_eq!(state.actor_count, 40);
         assert_eq!(state.seen_event_cids.len(), MAX_SEEN_EVENT_CIDS);
-        assert_eq!(state.seen_event_cids.first().map(String::as_str), Some("cid-8"));
-        assert_eq!(state.seen_event_cids.last().map(String::as_str), Some("cid-39"));
+        assert_eq!(
+            state.seen_event_cids.first().map(String::as_str),
+            Some("cid-8")
+        );
+        assert_eq!(
+            state.seen_event_cids.last().map(String::as_str),
+            Some("cid-39")
+        );
 
         // Older than 6 hours resets cleanly to 1.
         let expired = advance_rollup(

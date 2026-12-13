@@ -682,6 +682,7 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
     let live_transport = Arc::new(
         catbird::services::push::gateway::LivePushGatewayTransport::from_config(
             &config.push.apns,
+            &config.push.fcm,
             reqwest::Client::new(),
         )
         .unwrap(),

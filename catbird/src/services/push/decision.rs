@@ -550,7 +550,10 @@ fn build_notification(
         "reply" | "mention" | "quote"
     );
     if is_speech {
-        if let Some(avatar_url) = extras.actor_avatar_url.and_then(super::alert_image::allowed) {
+        if let Some(avatar_url) = extras
+            .actor_avatar_url
+            .and_then(super::alert_image::allowed)
+        {
             custom_data.insert("actorAvatarUrl".to_string(), avatar_url);
         }
     }
@@ -933,7 +936,9 @@ mod tests {
                 subject_text: Some("can you change your language from russian..."),
                 image: None,
                 picture_allowed: true,
-                actor_avatar_url: Some("https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/cid@jpeg"),
+                actor_avatar_url: Some(
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/cid@jpeg",
+                ),
                 ..Default::default()
             },
         );
@@ -945,11 +950,17 @@ mod tests {
         );
         assert_eq!(like.interruption_level, Some("passive"));
         assert!(!like.mutable_content);
-        assert_eq!(like.custom_data.get("recipientDid").map(String::as_str), Some("did:plc:recipient"));
+        assert_eq!(
+            like.custom_data.get("recipientDid").map(String::as_str),
+            Some("did:plc:recipient")
+        );
         assert!(!like.custom_data.contains_key("actorAvatarUrl"));
         let acct = acct_hash16(&like_row.recipient_did);
         let subj_hash = uri_hash24(like_row.subject_uri.as_deref().unwrap());
-        assert_eq!(like.thread_id.as_deref(), Some(format!("likes:{acct}:{subj_hash}").as_str()));
+        assert_eq!(
+            like.thread_id.as_deref(),
+            Some(format!("likes:{acct}:{subj_hash}").as_str())
+        );
         let like_collapse = like.collapse_id.as_deref().unwrap();
         assert_eq!(like_collapse, format!("like:{acct}:{subj_hash}"));
         assert!(like_collapse.len() <= 64);
@@ -967,12 +978,21 @@ mod tests {
         );
         assert_eq!(via_like.subtitle.as_deref(), Some("Your repost"));
         assert_eq!(via_like.interruption_level, Some("passive"));
-        assert!(via_like.thread_id.as_deref().unwrap().starts_with("via_likes:"));
-        assert!(via_like.collapse_id.as_deref().unwrap().starts_with("vlike:"));
+        assert!(via_like
+            .thread_id
+            .as_deref()
+            .unwrap()
+            .starts_with("via_likes:"));
+        assert!(via_like
+            .collapse_id
+            .as_deref()
+            .unwrap()
+            .starts_with("vlike:"));
         assert!(via_like.collapse_id.as_deref().unwrap().len() <= 64);
 
         let mut via_repost_row = queue_row("via_repost");
-        via_repost_row.subject_uri = Some("at://did:plc:other/app.bsky.feed.post/3jxyz".to_string());
+        via_repost_row.subject_uri =
+            Some("at://did:plc:other/app.bsky.feed.post/3jxyz".to_string());
         let via_repost = build_notification(
             &via_repost_row,
             &PushPreferencesDocument::default(),
@@ -984,20 +1004,31 @@ mod tests {
         );
         assert_eq!(via_repost.subtitle.as_deref(), Some("Your repost"));
         assert_eq!(via_repost.interruption_level, Some("passive"));
-        assert!(via_repost.thread_id.as_deref().unwrap().starts_with("via_reposts:"));
-        assert!(via_repost.collapse_id.as_deref().unwrap().starts_with("vrepost:"));
+        assert!(via_repost
+            .thread_id
+            .as_deref()
+            .unwrap()
+            .starts_with("via_reposts:"));
+        assert!(via_repost
+            .collapse_id
+            .as_deref()
+            .unwrap()
+            .starts_with("vrepost:"));
         assert!(via_repost.collapse_id.as_deref().unwrap().len() <= 64);
 
         let mut reply_row = queue_row("reply");
         reply_row.event_path = "app.bsky.feed.post/3r1".to_string();
         reply_row.subject_uri = Some("at://did:plc:alice123/app.bsky.feed.post/3r1".to_string());
-        reply_row.thread_root_uri = Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        reply_row.thread_root_uri =
+            Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
         let reply = build_notification(
             &reply_row,
             &PushPreferencesDocument::default(),
             Some("Robin"),
             AlertExtras {
-                actor_avatar_url: Some("https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/cid@jpeg"),
+                actor_avatar_url: Some(
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/cid@jpeg",
+                ),
                 ..Default::default()
             },
         );
@@ -1026,7 +1057,11 @@ mod tests {
         assert_eq!(mention.interruption_level, Some("active"));
         assert!(mention.mutable_content);
         assert!(mention.collapse_id.is_none());
-        assert!(mention.thread_id.as_deref().unwrap().starts_with("mentions:"));
+        assert!(mention
+            .thread_id
+            .as_deref()
+            .unwrap()
+            .starts_with("mentions:"));
         assert!(!mention.custom_data.contains_key("actorAvatarUrl"));
 
         let mut quote_row_val = queue_row("quote");

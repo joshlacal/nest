@@ -371,7 +371,12 @@ impl ActorModerationResolver {
 
     fn decode_cached(
         row: &sqlx::postgres::PgRow,
-    ) -> Result<(ModerationVerdict, Option<String>, Option<String>, OffsetDateTime)> {
+    ) -> Result<(
+        ModerationVerdict,
+        Option<String>,
+        Option<String>,
+        OffsetDateTime,
+    )> {
         let verdict: ModerationVerdict = serde_json::from_value(row.try_get("verdict")?)?;
         let avatar_url = row
             .try_get::<Option<String>, _>("avatar_url")?

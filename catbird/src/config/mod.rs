@@ -270,6 +270,9 @@ pub struct PushConfig {
     /// APNs delivery configuration
     #[serde(default)]
     pub apns: ApnsConfig,
+    /// FCM HTTP v1 delivery configuration
+    #[serde(default)]
+    pub fcm: FcmConfig,
     /// Enable the chat poll background service
     #[serde(default)]
     pub chat_poll_enabled: bool,
@@ -314,6 +317,7 @@ impl Default for PushConfig {
             max_fanout_per_notification: default_max_fanout_per_notification(),
             send_timeout_seconds: default_push_send_timeout_seconds(),
             apns: Default::default(),
+            fcm: Default::default(),
             chat_poll_enabled: false,
             phase2_writers: default_phase2_writers(),
             wake_envelope: default_push_wake_envelope(),
@@ -364,6 +368,63 @@ impl Default for ApnsConfig {
 
 fn default_apns_enabled() -> bool {
     true
+}
+
+fn default_fcm_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Deserialize)]
+pub struct FcmConfig {
+    #[serde(default = "default_fcm_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub service_account_json: Option<String>,
+    #[serde(default)]
+    pub service_account_path: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub token_uri: Option<String>,
+    #[serde(default)]
+    pub endpoint_override: Option<String>,
+}
+
+impl Default for FcmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_fcm_enabled(),
+            project_id: None,
+            service_account_json: None,
+            service_account_path: None,
+            bearer_token: None,
+            token_uri: None,
+            endpoint_override: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for FcmConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FcmConfig")
+            .field("enabled", &self.enabled)
+            .field("project_id", &self.project_id)
+            .field(
+                "service_account_json",
+                &self.service_account_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("service_account_path", &self.service_account_path)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("token_uri", &self.token_uri)
+            .field("endpoint_override", &self.endpoint_override)
+            .finish()
+    }
 }
 
 fn default_push_verdict_ttl_seconds() -> u64 {
