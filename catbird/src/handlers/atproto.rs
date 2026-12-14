@@ -80,9 +80,12 @@ fn direct_browser_nonce_compatibility_preserves_binding_when_present() {
 }
 
 /// The wider sign-in request for an account whose server implements Spaces: the sign-in
-/// scopes plus the configured Spaces ones, raw spellings kept byte-exact. `None` for Catmos
-/// (which keeps its own configured set), when the feature is off, and for every server the
-/// probe does not positively identify. See [`crate::services::spaces_probe`].
+/// scopes plus the configured Spaces ones, raw spellings kept byte-exact. For Catmos
+/// (`catmos-web`), bundles the encrypted-chat/Partridge Spaces scopes declared in
+/// `catmos_oauth_upgrade_scopes` (omitting Circle scopes) so fresh logins on Spaces servers
+/// need no second consent screen. Returns `None` when the feature is off (`spaces_sign_in_scopes`
+/// empty), when the profile's declared maximum scopes omit the Spaces set, or for any server
+/// the probe does not positively identify. See [`crate::services::spaces_probe`].
 async fn spaces_sign_in_request(
     state: &AppState,
     is_catmos: bool,
@@ -90,19 +93,27 @@ async fn spaces_sign_in_request(
     identifier: &str,
     raw_requested_scopes: &[String],
 ) -> Result<Option<(Vec<String>, Vec<crate::services::gateway_scope::Scope>)>, AppError> {
-    let extra = &state.config.oauth.spaces_sign_in_scopes;
-    if is_catmos || extra.is_empty() {
+    if state.config.oauth.spaces_sign_in_scopes.is_empty() {
+        return Ok(None);
+    }
+    let extra = if is_catmos {
+        crate::config::catmos_spaces_sign_in_scopes(&state.catmos_oauth_upgrade_scopes)
+    } else {
+        state.config.oauth.spaces_sign_in_scopes.clone()
+    };
+    if extra.is_empty() {
         return Ok(None);
     }
     let supported = oauth_client.account_supports_spaces(identifier).await;
     tracing::info!(
         spaces_supported = supported,
+        is_catmos = is_catmos,
         "Sign-in scope selection by server Spaces support"
     );
     if !supported {
         return Ok(None);
     }
-    let raw = crate::config::derive_max_scopes(raw_requested_scopes, extra);
+    let raw = crate::config::derive_max_scopes(raw_requested_scopes, &extra);
     let parsed = crate::config::OAuthConfig::parse_and_validate_scopes(&raw)
         .map_err(|e| AppError::Internal(format!("Invalid Spaces sign-in OAuth scopes: {e}")))?;
     Ok(Some((raw, parsed)))
@@ -2051,7 +2062,7 @@ fn is_allowed_mls_service_auth_lxm(lxm: Option<&str>) -> bool {
                 && petrel_core::Nsid::parse(nsid).is_ok()
                 && (nsid.starts_with("blue.catbird.chat.")
                     || nsid.starts_with("blue.catbird.mlsChat.")
-                    || nsid.starts_with("blue.catbird.labyrinth.")
+                    || nsid.starts_with("blue.catbird.partridge.")
                     || nsid.starts_with("com.atproto.space."))
         }
     }
@@ -2128,7 +2139,7 @@ async fn resolve_user_declared_mls_did(state: &AppState, user_did: &str) -> Opti
 
 /// Allows `getServiceAuth` as `GET` for:
 /// 1. Video upload (`VIDEO_SERVICE_AUTH_LXMS` -> `did:web:video.bsky.app`, `com.atproto.repo.uploadBlob` -> session PDS)
-/// 2. MLS / Labyrinth / Space calls targeting either the configured Catbird `mls-ds` DID
+/// 2. MLS / Partridge / Space calls targeting either the configured Catbird `mls-ds` DID
 ///    or the user's DID-document `#atproto_mls` service DID (`Spec §6.7, §8.2`).
 async fn validate_client_service_auth_request(
     state: &AppState,
@@ -2224,7 +2235,7 @@ async fn validate_client_service_auth_request(
         }
     }
 
-    // MLS / Labyrinth / Space audience check (bare DID or `<did>#atproto_mls`).
+    // MLS / Partridge / Space audience check (bare DID or `<did>#atproto_mls`).
     let aud_bare = match aud.split_once('#') {
         Some((did_part, "atproto_mls")) => did_part,
         Some(_) => return Err(refuse()),
@@ -2287,7 +2298,7 @@ fn validate_proxy_lexicon(lexicon: &str) -> AppResult<()> {
 // on anything that someone could just go into pdsls and delete". The account owner can delete
 // or overwrite any record in their repo with any PDS client, so a gateway-side create-only rule
 // (formerly `Y-6` / `B4` for `blue.catbird.chat.device`, `blue.catbird.chat.deviceRevocation`
-// and `blue.catbird.labyrinth.mailboxKeys`) added no security and broke flows such as the
+// and `blue.catbird.partridge.mailboxKeys`) added no security and broke flows such as the
 // "Start fresh" backup reset. Record immutability is a client-verification property: peers pin
 // and check device and key history; the gateway does not enforce it.
 
@@ -2341,7 +2352,6 @@ fn forwards_proxy_response_header(name: &str) -> bool {
             | "cache-control"
             | "etag"
             | "last-modified"
-            | "atproto-space-mac"
             | "atproto-space-commit"
             | "atproto-space-record"
             | "signature-input"
@@ -3923,7 +3933,6 @@ mod space_response_header_tests {
     #[test]
     fn forwards_http_signature_mac_headers_only() {
         for name in [
-            "atproto-space-mac",
             "atproto-space-commit",
             "atproto-space-record",
             "signature-input",
@@ -3932,6 +3941,7 @@ mod space_response_header_tests {
         ] {
             assert!(forwards_proxy_response_header(name), "{name}");
         }
+        assert!(!forwards_proxy_response_header("atproto-space-mac"));
         assert!(!forwards_proxy_response_header("x-untrusted-space-header"));
     }
 }

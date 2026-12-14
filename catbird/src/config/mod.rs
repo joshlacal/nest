@@ -863,7 +863,7 @@ pub fn default_initial_scopes() -> Vec<String> {
 }
 
 /// Default optional progressive scopes (identity, account management,
-/// Circle Spaces, MLS Clean-Slate Labyrinth/device/blob scopes, and Web Tile publishing).
+/// Circle Spaces, MLS Clean-Slate Partridge/device/blob scopes, and Web Tile publishing).
 /// App-password management and account deletion are excluded by design.
 pub fn default_optional_scopes() -> Vec<String> {
     vec![
@@ -873,49 +873,67 @@ pub fn default_optional_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
     ]
 }
 
 /// Default scopes added at sign-in for a server that implements Spaces: what encrypted chat
-/// needs to enrol a device and keep its Labyrinth mailbox and conversation archives, and the
+/// needs to enrol a device and keep its Partridge mailbox and conversation archives, and the
 /// two Circle space scopes, so that turning on chat or Circles later needs no second consent
-/// screen. `atproto` is left out because every sign-in already requests it. The mailbox scope
-/// is the current one (with invite-link secrets); the pre-invite-link spelling stays
-/// requestable on upgrade only.
+/// screen. `atproto` is left out because every sign-in already requests it.
 pub fn default_spaces_sign_in_scopes() -> Vec<String> {
     vec![
         crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
     ]
 }
 
-/// Encrypted-chat scopes a catmos-web session may be upgraded to when
-/// `CATMOS_OAUTH_MAX_SCOPES` is not set. They are never asked for at sign-in,
-/// only on the just-in-time upgrade, and only after the client has checked that
-/// the account's server supports Spaces.
+/// Encrypted-chat scopes a catmos-web session declares in `CATMOS_OAUTH_MAX_SCOPES` when
+/// unset, and bundles upfront at sign-in when the account's server implements Spaces (so fresh
+/// catmos-web sign-ins on Spaces PDSes need no second consent screen). Servers that do not
+/// implement Spaces still receive only `CATMOS_OAUTH_SCOPES`.
 pub fn default_catmos_upgrade_scopes() -> Vec<String> {
     vec![
         crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS.to_string(),
-        crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
     ]
+}
+
+/// Returns the Spaces/Partridge scopes catmos-web should bundle upfront at sign-in on a
+/// Spaces-capable server: `default_catmos_upgrade_scopes()` if every scope in that set is
+/// declared in `catmos_upgrade_scopes`, otherwise empty (matching `resolve_spaces_sign_in_scopes`
+/// so a narrower `CATMOS_OAUTH_MAX_SCOPES` override never asks for undeclared scopes).
+pub fn catmos_spaces_sign_in_scopes(catmos_upgrade_scopes: &[String]) -> Vec<String> {
+    let Ok(declared) = OAuthConfig::parse_and_normalize_scopes(catmos_upgrade_scopes) else {
+        return Vec::new();
+    };
+    let defaults = default_catmos_upgrade_scopes();
+    let all_declared = defaults.iter().all(|scope| {
+        OAuthConfig::parse_and_normalize_scopes(std::slice::from_ref(scope))
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .is_some_and(|norm| declared.contains(&norm))
+    });
+    if all_declared {
+        defaults
+    } else {
+        Vec::new()
+    }
 }
 
 /// Builds the catmos-web upgrade maximum: the sign-in scopes, then either the
@@ -1843,7 +1861,7 @@ pub(crate) mod tests {
             ]
         );
         let expected_conv_normalized = crate::services::gateway_scope::Scope::parse(
-            crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE,
+            crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE,
         )
         .unwrap()
         .to_string_normalized()
@@ -1858,12 +1876,10 @@ pub(crate) mod tests {
             crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
             crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
             crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
-            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
+            crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE.to_string(),
             crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
             crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
-            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS
-                .to_string(),
+            crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
             expected_conv_normalized,
             crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
         ];
@@ -1895,7 +1911,7 @@ pub(crate) mod tests {
             .is_scope_allowed(crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE)
             .unwrap());
         assert!(config
-            .is_scope_allowed(crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE)
+            .is_scope_allowed(crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE)
             .unwrap());
     }
 
@@ -1955,13 +1971,11 @@ pub(crate) mod tests {
                 crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string(),
                 crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
                 crate::models::oauth_upgrade::BLOB_ALL_SCOPE.to_string(),
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS
-                    .to_string(),
-                crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
             ]
         );
@@ -2009,16 +2023,16 @@ pub(crate) mod tests {
             .any(|m| m == crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE));
         assert!(max
             .iter()
-            .any(|m| m == crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE));
-        assert!(crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE
-            .contains("collection=blue.catbird.labyrinth.inviteLinkSecret"));
+            .any(|m| m == crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE));
+        assert!(crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE
+            .contains("collection=blue.catbird.partridge.inviteLinkSecret"));
         assert_eq!(
             crate::services::gateway_scope::Scope::parse(
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE
             )
             .expect("mailbox scope must parse")
             .to_string_normalized(),
-            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE
+            crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE
         );
         // Live-safe default: initial sign-in stays legacy, and granular sign-in stays Space-free.
         assert_eq!(default_initial_scopes(), legacy_initial_scopes());
@@ -2635,7 +2649,7 @@ pub(crate) mod tests {
         // Raw spellings must survive byte-exact for PAR.
         assert!(upgrade
             .iter()
-            .any(|s| s == crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE));
+            .any(|s| s == crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE));
         // Every default upgrade scope is one the upgrade endpoint allows.
         for scope in default_catmos_upgrade_scopes() {
             assert!(
@@ -2643,6 +2657,11 @@ pub(crate) mod tests {
                 "{scope} not allowlisted"
             );
         }
+        assert_eq!(
+            catmos_spaces_sign_in_scopes(&upgrade),
+            default_catmos_upgrade_scopes()
+        );
+        assert!(catmos_spaces_sign_in_scopes(&signin).is_empty());
     }
 
     #[test]

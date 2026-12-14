@@ -308,7 +308,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
                             StatusCode::OK,
                             [
                                 ("content-type", "application/octet-stream"),
-                                ("atproto-space-mac", "mac-proof-v1"),
+                                ("atproto-space-mac", "retired-oct29-mac"),
                                 ("atproto-space-commit", "commit-proof-v1"),
                                 ("atproto-space-record", "record-proof-v1"),
                                 (
@@ -518,7 +518,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
         "actorDeviceId": device_id.to_string(),
         "targetDid": "did:plc:z72i7hdynmk6r22z27h6tvur",
         "nsid": "com.atproto.space.getBlob",
-        "query": "space=at%3Aspace%2Fdid%3Aplc%3Az72i7hdynmk6r22z27h6tvur%2Fblue.catbird.labyrinth.conversation%2Fc-0&cid=bafkreia",
+        "query": "space=at%3Aspace%2Fdid%3Aplc%3Az72i7hdynmk6r22z27h6tvur%2Fblue.catbird.partridge.conversation%2Fc-0&cid=bafkreia",
         "credential": "eyJhbGciOiJFUzI1NiJ9.e30.c2ln",
         "spaceAudience": "did:plc:z72i7hdynmk6r22z27h6tvur",
         "signatureInput": "sig1=(\"@method\" \"@target-uri\");created=1700000000",
@@ -537,8 +537,11 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
         let t0 = Instant::now();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            !resp.headers().contains_key("atproto-space-mac"),
+            "nest must not forward retired Oct-29 atproto-space-mac header"
+        );
         for hdr in [
-            "atproto-space-mac",
             "atproto-space-commit",
             "atproto-space-record",
             "signature-input",

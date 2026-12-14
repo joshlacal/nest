@@ -37,7 +37,7 @@ const ENVELOPE_FIELDS: [&str; 9] = [
     "authorEpochHead",
     "attachments",
 ];
-const SENDER_TYPE: &str = "blue.catbird.labyrinth.mek#labyrinthSender";
+const SENDER_TYPE: &str = "blue.catbird.partridge.mek#partridgeSender";
 
 /// Bound the work before decoding anything: `recipients` must be a bucket-sized list of
 /// `{"$bytes": <base64>}` entries, each the length of one Hawk wrap.
@@ -156,7 +156,7 @@ pub(super) fn validate_key_record(
         .and_then(|t| t.as_str());
     if sender_type != Some(SENDER_TYPE) {
         return Err(InvalidRecord::MalformedRecord(
-            "circle.key sender must carry $type labyrinthSender".into(),
+            "circle.key sender must carry $type partridgeSender".into(),
         ));
     }
     let sender_did = candidate
@@ -361,7 +361,7 @@ mod tests {
             "senderEpochHead": b64(32),
         });
         if with_type {
-            s["$type"] = json!("blue.catbird.labyrinth.mek#labyrinthSender");
+            s["$type"] = json!("blue.catbird.partridge.mek#partridgeSender");
         }
         s
     }

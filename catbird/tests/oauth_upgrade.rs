@@ -2627,11 +2627,18 @@ async fn mount_spaces_probe(mock: &MockServer, status: u16, body: Value) {
         .await;
 }
 
-async fn login_par_scopes(mock: &MockServer, server: &TestServer) -> Vec<BTreeSet<String>> {
+async fn login_par_scopes_for(
+    mock: &MockServer,
+    server: &TestServer,
+    client_param: Option<&str>,
+) -> Vec<BTreeSet<String>> {
     let encoded_did = urlencoding::encode(FIXED_TEST_DID);
+    let client_suffix = client_param
+        .map(|c| format!("&client={c}"))
+        .unwrap_or_default();
     let login_resp = server
         .get(&format!(
-            "/auth/login?identifier={encoded_did}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
+            "/auth/login?identifier={encoded_did}{client_suffix}&redirect_to=https://catbird.blue/oauth/callback&browser_nonce={BROWSER_NONCE}"
         ))
         .await;
     let requests = mock.received_requests().await.expect("received requests");
@@ -2655,6 +2662,10 @@ async fn login_par_scopes(mock: &MockServer, server: &TestServer) -> Vec<BTreeSe
                 .collect::<BTreeSet<_>>()
         })
         .collect()
+}
+
+async fn login_par_scopes(mock: &MockServer, server: &TestServer) -> Vec<BTreeSet<String>> {
+    login_par_scopes_for(mock, server, None).await
 }
 
 fn legacy_core_scopes() -> BTreeSet<String> {
@@ -2681,7 +2692,128 @@ async fn test_login_on_spaces_server_adds_encrypted_chat_scopes_byte_exact() {
     );
     assert!(pars[0]
         .iter()
-        .any(|s| s == catbird::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE));
+        .any(|s| s == catbird::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE));
+}
+
+fn attach_default_catmos_client(
+    base_state: &Arc<AppState>,
+    mock: &MockServer,
+) -> (Arc<AppState>, TestServer) {
+    let base_store = base_state
+        .auth_store
+        .as_ref()
+        .expect("auth_store")
+        .as_ref()
+        .clone();
+    let catmos_store = base_store.with_oauth_profile("catmos");
+    let catmos_signin = scope_names(&["atproto", "transition:generic"]);
+    let catmos_upgrade = catbird::config::parse_catmos_upgrade_scopes(&catmos_signin, None)
+        .expect("default catmos upgrade scopes");
+    let catmos_scopes_vec =
+        catbird::config::OAuthConfig::parse_and_validate_scopes(&catmos_signin).unwrap();
+    let catmos_client = GatewayOAuth::with_transport(
+        catmos_store,
+        base_state.key_store.as_ref().expect("test client key"),
+        "https://catmos.catbird.blue/client-metadata.json",
+        "https://api.catbird.blue/auth/callback",
+        &catmos_upgrade.join(" "),
+        petrel_fixture::transport(mock),
+        url::Url::parse(PLC).unwrap(),
+    )
+    .unwrap();
+    let mut state_clone: AppState = (**base_state).clone();
+    state_clone.catmos_oauth_client = Some(Arc::new(catmos_client));
+    state_clone.catmos_oauth_scopes = catmos_scopes_vec;
+    state_clone.catmos_oauth_upgrade_scopes = catmos_upgrade;
+    let state = Arc::new(state_clone);
+    let app = create_router(state.clone()).with_state(state.clone());
+    let server = TestServer::new(app).expect("create TestServer");
+    (state, server)
+}
+
+#[tokio::test]
+async fn test_catmos_login_on_spaces_server_bundles_partridge_scopes_upfront_without_circle_scopes()
+{
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    let (base_state, _server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let (_state, server) = attach_default_catmos_client(&base_state, &mock);
+
+    let pars = login_par_scopes_for(&mock, &server, Some("catmos-web")).await;
+    assert_eq!(pars.len(), 1, "one PAR for a Spaces server on catmos-web");
+    let mut expected: BTreeSet<String> = scope_names(&["atproto", "transition:generic"])
+        .into_iter()
+        .collect();
+    expected.extend(catbird::config::default_catmos_upgrade_scopes());
+    assert_eq!(
+        pars[0], expected,
+        "catmos-web fresh login on Spaces PDS must bundle Partridge/chat scopes upfront"
+    );
+    assert!(
+        !pars[0].contains(catbird::models::oauth_upgrade::CIRCLE_SPACE_SCOPE),
+        "catmos-web must not ask for Circle space scopes"
+    );
+    assert!(
+        !pars[0].contains(catbird::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE),
+        "catmos-web must not ask for encrypted Circle space scopes"
+    );
+}
+
+#[tokio::test]
+async fn test_catmos_login_on_non_spaces_server_keeps_narrow_scopes_only() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 401, json!({"error": "AuthMissing"})).await;
+    let (base_state, _server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let (_state, server) = attach_default_catmos_client(&base_state, &mock);
+
+    let pars = login_par_scopes_for(&mock, &server, Some("catmos-web")).await;
+    let expected: BTreeSet<String> = scope_names(&["atproto", "transition:generic"])
+        .into_iter()
+        .collect();
+    assert_eq!(pars, vec![expected]);
+}
+
+#[tokio::test]
+async fn test_catmos_login_spaces_scopes_rejected_with_invalid_scope_retries_without_them() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .and(|req: &WiremockRequest| {
+            url::form_urlencoded::parse(&req.body)
+                .any(|(k, v)| k == "scope" && v.contains("space:"))
+        })
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("DPoP-Nonce", "mock-par-nonce-1")
+                .set_body_json(json!({
+                    "error": "invalid_scope",
+                    "error_description": "scope not declared in client metadata"
+                })),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let (base_state, _server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let (_state, server) = attach_default_catmos_client(&base_state, &mock);
+
+    let pars = login_par_scopes_for(&mock, &server, Some("catmos-web")).await;
+    assert_eq!(
+        pars.len(),
+        2,
+        "Spaces attempt, then one narrow catmos retry"
+    );
+    assert!(pars[0].iter().any(|s| s.starts_with("space:")));
+    let expected_retry: BTreeSet<String> = scope_names(&["atproto", "transition:generic"])
+        .into_iter()
+        .collect();
+    assert_eq!(pars[1], expected_retry);
 }
 
 #[tokio::test]

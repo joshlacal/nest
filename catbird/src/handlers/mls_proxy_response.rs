@@ -25,7 +25,6 @@ pub(super) fn build_response(
                 | "etag"
                 | "last-modified"
                 | "retry-after"
-                | "atproto-space-mac"
                 | "atproto-space-commit"
                 | "atproto-space-record"
                 | "signature-input"

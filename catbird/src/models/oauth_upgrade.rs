@@ -11,7 +11,7 @@ pub const MAX_ADDITIONAL_SCOPES: usize = 16;
 
 /// Maximum length of an individual scope string.
 /// Non-allowlisted scopes remain capped at 512 bytes; longer allowlisted parameterized `space:`
-/// scopes (such as `LABYRINTH_MAILBOX_SPACE_SCOPE`, ~582 chars) pass through via explicit
+/// scopes (such as `PARTRIDGE_MAILBOX_SPACE_SCOPE`, ~582 chars) pass through via explicit
 /// `ALLOWLISTED_UPGRADE_SCOPES` membership.
 pub const MAX_SCOPE_LEN: usize = 512;
 
@@ -28,8 +28,8 @@ pub const CIRCLE_ENCRYPTED_SPACE_SCOPE: &str = "space:blue.catbird.circle.encryp
 /// Wildcard blob upload/fetch scope required for encrypted media & Space avatars.
 pub const BLOB_ALL_SCOPE: &str = "blob:*/*";
 
-/// Repository write/read scope for Labyrinth `mailboxKeys` records.
-pub const LABYRINTH_MAILBOX_KEYS_REPO_SCOPE: &str = "repo:blue.catbird.labyrinth.mailboxKeys";
+/// Repository write/read scope for Partridge `mailboxKeys` records.
+pub const PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE: &str = "repo:blue.catbird.partridge.mailboxKeys";
 
 /// Create-only repository scope for MLS `device` key-material records (`blue.catbird.chat.device`).
 pub const MLS_CHAT_DEVICE_REPO_SCOPE: &str = "repo:blue.catbird.chat.device?action=create";
@@ -38,20 +38,13 @@ pub const MLS_CHAT_DEVICE_REPO_SCOPE: &str = "repo:blue.catbird.chat.device?acti
 pub const MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE: &str =
     "repo:blue.catbird.chat.deviceRevocation?action=create";
 
-/// Labyrinth personal mailbox Space scope: record read/create/update/delete on the exact
+/// Partridge personal mailbox Space scope: record read/create/update/delete on the exact
 /// mailbox collections plus Space create/delete management (self authority).
-pub const LABYRINTH_MAILBOX_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
+pub const PARTRIDGE_MAILBOX_SPACE_SCOPE: &str = "space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete";
 
-/// The mailbox scope as it was before `inviteLinkSecret` was added (the form every client
-/// built before 2026-12-02 sends to `/auth/upgrade`). It stays requestable so those clients can
-/// still upgrade a session for encrypted history backup; a session that holds only this form
-/// cannot store invite-link secrets, and newer clients ask for `LABYRINTH_MAILBOX_SPACE_SCOPE`.
-/// Remove it once no supported client release sends it.
-pub const LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
-
-/// Labyrinth conversation Space scope: record read/create/update/delete on the exact
+/// Partridge conversation Space scope: record read/create/update/delete on the exact
 /// conversation collections across any Space authority (`authority=*`).
-pub const LABYRINTH_CONVERSATION_SPACE_SCOPE: &str = "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek";
+pub const PARTRIDGE_CONVERSATION_SPACE_SCOPE: &str = "space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek";
 
 /// Create-only repository scope for Web Tile (`ing.dasl.masl`) publishing.
 pub const WEB_TILE_MASL_REPO_SCOPE: &str = "repo:ing.dasl.masl?action=create";
@@ -76,12 +69,11 @@ pub const ALLOWLISTED_UPGRADE_SCOPES: &[&str] = &[
     CIRCLE_SPACE_SCOPE,
     CIRCLE_ENCRYPTED_SPACE_SCOPE,
     BLOB_ALL_SCOPE,
-    LABYRINTH_MAILBOX_KEYS_REPO_SCOPE,
+    PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE,
     MLS_CHAT_DEVICE_REPO_SCOPE,
     MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
-    LABYRINTH_MAILBOX_SPACE_SCOPE,
-    LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
-    LABYRINTH_CONVERSATION_SPACE_SCOPE,
+    PARTRIDGE_MAILBOX_SPACE_SCOPE,
+    PARTRIDGE_CONVERSATION_SPACE_SCOPE,
     WEB_TILE_MASL_REPO_SCOPE,
 ];
 
@@ -229,37 +221,31 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_start_request_accepts_exact_labyrinth_space_scopes_only() {
+    fn upgrade_start_request_accepts_exact_partridge_space_scopes_only() {
         let nonce = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF".to_string();
-        assert!(LABYRINTH_MAILBOX_SPACE_SCOPE
-            .contains("collection=blue.catbird.labyrinth.inviteLinkSecret"));
+        assert!(PARTRIDGE_MAILBOX_SPACE_SCOPE
+            .contains("collection=blue.catbird.partridge.inviteLinkSecret"));
         let req = UpgradeStartRequest {
             additional_scopes: vec![
-                LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
-                LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
+                PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
+                PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
             ],
             browser_nonce: nonce.clone(),
         };
         assert!(req.is_structurally_valid());
         assert!(req.has_only_allowlisted_scopes());
 
-        // Clients built before the invite-link scope change still send the previous form.
-        assert_eq!(
-            LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
-            LABYRINTH_MAILBOX_SPACE_SCOPE
-                .replace("&collection=blue.catbird.labyrinth.inviteLinkSecret", "")
-        );
-        let req = UpgradeStartRequest {
-            additional_scopes: vec![
-                LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS.to_string(),
-                LABYRINTH_CONVERSATION_SPACE_SCOPE.to_string(),
-            ],
-            browser_nonce: nonce.clone(),
-        };
-        assert!(req.is_structurally_valid());
-        assert!(req.has_only_allowlisted_scopes());
-
+        let without_invite_links = PARTRIDGE_MAILBOX_SPACE_SCOPE
+            .replace("&collection=blue.catbird.partridge.inviteLinkSecret", "");
+        let legacy_mailbox = PARTRIDGE_MAILBOX_SPACE_SCOPE.replace("partridge", "labyrinth");
+        let legacy_conv = PARTRIDGE_CONVERSATION_SPACE_SCOPE.replace("partridge", "labyrinth");
         for retired in [
+            without_invite_links.as_str(),
+            legacy_mailbox.as_str(),
+            legacy_conv.as_str(),
+            "repo:blue.catbird.labyrinth.mailboxKeys",
+            "space:blue.catbird.partridge.mailbox?manage=create&manage=delete",
+            "space:blue.catbird.partridge.conversation?authority=*",
             "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
             "space:blue.catbird.labyrinth.conversation?authority=*",
         ] {
@@ -367,16 +353,16 @@ mod tests {
         };
         assert!(!over_512.is_structurally_valid());
 
-        assert!(LABYRINTH_MAILBOX_SPACE_SCOPE.len() > MAX_SCOPE_LEN);
+        assert!(PARTRIDGE_MAILBOX_SPACE_SCOPE.len() > MAX_SCOPE_LEN);
         let arbitrary_mailbox_len = UpgradeStartRequest {
-            additional_scopes: vec!["s".repeat(LABYRINTH_MAILBOX_SPACE_SCOPE.len())],
+            additional_scopes: vec!["s".repeat(PARTRIDGE_MAILBOX_SPACE_SCOPE.len())],
             browser_nonce: nonce.clone(),
         };
         assert!(!arbitrary_mailbox_len.is_structurally_valid());
 
         let allowlisted_mailbox = UpgradeStartRequest {
             additional_scopes: vec![
-                LABYRINTH_MAILBOX_SPACE_SCOPE.to_string(),
+                PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
                 CIRCLE_ENCRYPTED_SPACE_SCOPE.to_string(),
                 MLS_CHAT_DEVICE_REPO_SCOPE.to_string(),
                 MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),

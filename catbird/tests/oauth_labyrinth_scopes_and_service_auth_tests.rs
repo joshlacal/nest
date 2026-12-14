@@ -1,15 +1,16 @@
 //! Plan 05 Task 2 (`W9`) Integration Tests:
 //! 1. `/.well-known/oauth-client-metadata` & `ALLOWLISTED_UPGRADE_SCOPES` contain all 6 required
-//!    Labyrinth / MLS / blob scopes (`Spec §6.7, §6.8`).
-//! 2. PAR (`start_auth_with_raw_scopes`) sends the exact Labyrinth `space:` scope strings
+//!    Partridge / MLS / blob scopes (`Spec §6.7, §6.8`).
+//! 2. PAR (`start_auth_with_raw_scopes`) sends the exact Partridge `space:` scope strings
 //!    (explicit `action=` + `collection=`) on the wire, `OAuthUpgradeService::complete_callback`
 //!    accepts `Swan` / `atproto#5187` `resolveSpaceSelfAuthority` grants of them, and a session
-//!    holding only the retired Labyrinth scopes cannot complete an upgrade without the new ones.
+//!    holding only retired scopes cannot complete an upgrade without the new ones.
 //! 3. `proxy_xrpc` rejects `atproto-proxy: <did>#atproto_mls` with `403 Forbidden` while keeping
 //!    `400 Bad Request` for malformed/untrusted non-MLS `atproto-proxy` headers.
 //! 4. `GET /xrpc/com.atproto.server.getServiceAuth` permits `aud` matching the user's DID-resolved
-//!    `#atproto_mls` service DID (e.g. `did:web:my-ds.example.org`), while rejecting arbitrary
-//!    unassociated `aud` DIDs.
+//!    `#atproto_mls` service DID (e.g. `did:web:my-ds.example.org`) for `blue.catbird.chat.*` and
+//!    `blue.catbird.partridge.*`, while rejecting arbitrary unassociated `aud` DIDs and retired
+//!    `blue.catbird.labyrinth.*` lexicons.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -54,18 +55,24 @@ use catbird::{
 const REQUIRED_CLEAN_SLATE_SCOPES: &[&str] = &[
     "atproto",
     "blob:*/*",
-    "repo:blue.catbird.labyrinth.mailboxKeys",
+    "repo:blue.catbird.partridge.mailboxKeys",
     "repo:blue.catbird.chat.device?action=create",
     "repo:blue.catbird.chat.deviceRevocation?action=create",
-    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
-    "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
+    "space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete",
+    "space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek",
 ];
 
-const PRE_INVITE_MAILBOX_SCOPE: &str = "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete";
+const RETIRED_SPACE_SCOPES: &[&str] = &[
+    "space:blue.catbird.partridge.mailbox?manage=create&manage=delete",
+    "space:blue.catbird.partridge.conversation?authority=*",
+];
 
-const RETIRED_LABYRINTH_SPACE_SCOPES: &[&str] = &[
+const RETIRED_LEGACY_LABYRINTH_SCOPES: &[&str] = &[
+    "repo:blue.catbird.labyrinth.mailboxKeys",
     "space:blue.catbird.labyrinth.mailbox?manage=create&manage=delete",
     "space:blue.catbird.labyrinth.conversation?authority=*",
+    "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.circleOwnerState&collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch&collection=blue.catbird.labyrinth.epochMember&collection=blue.catbird.labyrinth.inviteLinkSecret&collection=blue.catbird.labyrinth.otcSession&collection=blue.catbird.labyrinth.ownerBatch&collection=blue.catbird.labyrinth.readState&collection=blue.catbird.labyrinth.virtualDevice&manage=create&manage=delete",
+    "space:blue.catbird.labyrinth.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.labyrinth.attachmentManifest&collection=blue.catbird.labyrinth.authorRedaction&collection=blue.catbird.labyrinth.batch&collection=blue.catbird.labyrinth.mek",
 ];
 
 fn test_dpop_data() -> SessionDpopData {
@@ -113,7 +120,7 @@ async fn base_test_state(config: AppConfig) -> Arc<AppState> {
 }
 
 #[tokio::test]
-async fn well_known_oauth_client_metadata_and_allowlist_contain_all_labyrinth_and_blob_scopes() {
+async fn well_known_oauth_client_metadata_and_allowlist_contain_all_partridge_and_blob_scopes() {
     let config = AppConfig::test_default();
     let state = base_test_state(config).await;
     let router = create_router(state.clone()).with_state(state);
@@ -167,22 +174,14 @@ async fn well_known_oauth_client_metadata_and_allowlist_contain_all_labyrinth_an
         );
     }
 
-    // Clients built before the invite-link change still upgrade with the previous mailbox
-    // scope, so it stays declared and requestable next to the current one.
-    assert_eq!(
-        PRE_INVITE_MAILBOX_SCOPE,
-        catbird::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS
-    );
-    assert!(
-        tokens.contains(&PRE_INVITE_MAILBOX_SCOPE),
-        "oauth-client-metadata scope missing the pre-invite-link mailbox scope; got: {scope_str}"
-    );
-    assert!(ALLOWLISTED_UPGRADE_SCOPES.contains(&PRE_INVITE_MAILBOX_SCOPE));
-
-    for retired in RETIRED_LABYRINTH_SPACE_SCOPES.iter().chain([
-        &"repo:blue.catbird.chat.device",
-        &"repo:blue.catbird.chat.deviceRevocation",
-    ]) {
+    for retired in RETIRED_SPACE_SCOPES
+        .iter()
+        .chain(RETIRED_LEGACY_LABYRINTH_SCOPES.iter())
+        .chain([
+            &"repo:blue.catbird.chat.device",
+            &"repo:blue.catbird.chat.deviceRevocation",
+        ])
+    {
         assert!(
             !tokens.contains(retired),
             "oauth-client-metadata must not declare retired scope '{retired}'"
@@ -195,7 +194,7 @@ async fn well_known_oauth_client_metadata_and_allowlist_contain_all_labyrinth_an
 }
 
 #[tokio::test]
-async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_upgrade() {
+async fn par_requests_exact_partridge_space_scopes_and_old_scope_sessions_must_upgrade() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 
     let mock_as = MockServer::start().await;
@@ -318,13 +317,14 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
             "PAR wire scope must contain exact raw token '{expected}'; got: {wire_scope}"
         );
     }
-    // The pre-invite-link mailbox form is still registered for older clients, but it must
-    // not ride along when a client asks for the current form only.
-    for retired in RETIRED_LABYRINTH_SPACE_SCOPES.iter().chain([
-        &PRE_INVITE_MAILBOX_SCOPE,
-        &"repo:blue.catbird.chat.device",
-        &"repo:blue.catbird.chat.deviceRevocation",
-    ]) {
+    for retired in RETIRED_SPACE_SCOPES
+        .iter()
+        .chain(RETIRED_LEGACY_LABYRINTH_SCOPES.iter())
+        .chain([
+            &"repo:blue.catbird.chat.device",
+            &"repo:blue.catbird.chat.deviceRevocation",
+        ])
+    {
         assert!(
             !wire_tokens.contains(retired),
             "PAR wire scope must not request retired scope '{retired}'; got: {wire_scope}"
@@ -386,7 +386,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
 
     let mailbox_idx = raw_requested
         .iter()
-        .position(|s| s.starts_with("space:blue.catbird.labyrinth.mailbox?"))
+        .position(|s| s.starts_with("space:blue.catbird.partridge.mailbox?"))
         .expect("mailbox space scope index");
     let mut swan_grants = raw_requested.clone();
     swan_grants[mailbox_idx] = swan_grants[mailbox_idx].replacen(
@@ -401,7 +401,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
             swan_grants.clone(),
         )
         .await
-        .expect("complete_callback must accept Swan self-authority-resolved Labyrinth grants");
+        .expect("complete_callback must accept Swan self-authority-resolved Partridge grants");
     assert_eq!(cb.exchange_code.len(), 43);
 
     // A later unrelated upgrade must carry the registered spelling for an existing
@@ -437,12 +437,12 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
         "resolved grant spelling must not replace the registered PAR spelling"
     );
 
-    // A session holding only the retired Labyrinth scopes is missing the new ones: an upgrade
+    // A session holding only retired Space scopes is missing the current ones: an upgrade
     // whose grants stay at the retired scopes must be rejected, never accepted as equivalent.
     let old_scope_session_id = Uuid::new_v4().to_string();
     let old_scopes: Vec<String> = REQUIRED_CLEAN_SLATE_SCOPES[..mailbox_idx]
         .iter()
-        .chain(RETIRED_LABYRINTH_SPACE_SCOPES)
+        .chain(RETIRED_SPACE_SCOPES)
         .map(|s| (*s).to_string())
         .collect();
     auth_store
@@ -461,12 +461,10 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
         .await
         .expect("old-scope session must be able to start an upgrade to the new scopes");
     assert!(
-        RETIRED_LABYRINTH_SPACE_SCOPES
+        RETIRED_SPACE_SCOPES.iter().all(|retired| !old_scope_start
+            .requested_scopes
             .iter()
-            .all(|retired| !old_scope_start
-                .requested_scopes
-                .iter()
-                .any(|scope| scope == retired)),
+            .any(|scope| scope == retired)),
         "retired grants must be removed before PAR: {:?}",
         old_scope_start.requested_scopes
     );
@@ -503,11 +501,9 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
         .and_then(|form| form.get("scope").cloned())
         .expect("migrated PAR scope");
     assert!(
-        RETIRED_LABYRINTH_SPACE_SCOPES
-            .iter()
-            .all(|retired| !migrated_wire
-                .split_whitespace()
-                .any(|scope| scope == *retired)),
+        RETIRED_SPACE_SCOPES.iter().all(|retired| !migrated_wire
+            .split_whitespace()
+            .any(|scope| scope == *retired)),
         "retired grants reached PAR: {migrated_wire}"
     );
     let err = upgrade_service
@@ -517,7 +513,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
             old_scopes.clone(),
         )
         .await
-        .expect_err("retired Labyrinth grants must not satisfy the new scopes");
+        .expect_err("retired Partridge grants must not satisfy the new scopes");
     // The retired mailbox grant states `manage` and no `action`. Read the way the reference
     // server writes scopes it carries the default actions, so the refusal now comes from
     // the "granted beyond the requested target" check (it names no collections, the
@@ -526,7 +522,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
     assert!(
         matches!(&err, UpgradeError::ScopeDowngrade(msg)
             if msg.contains(REQUIRED_CLEAN_SLATE_SCOPES[mailbox_idx])
-                || msg.contains("unexpected scope 'space:blue.catbird.labyrinth.mailbox?")),
+                || msg.contains("unexpected scope 'space:blue.catbird.partridge.mailbox?")),
         "expected the retired mailbox grant to be refused, got: {err}"
     );
 
@@ -536,7 +532,7 @@ async fn par_requests_exact_labyrinth_space_scopes_and_old_scope_sessions_must_u
     let custom_current = vec![
         "atproto".to_string(),
         "account:email?action=manage".to_string(),
-        RETIRED_LABYRINTH_SPACE_SCOPES[0].to_string(),
+        RETIRED_SPACE_SCOPES[0].to_string(),
     ];
     auth_store
         .upsert_session(session(&custom_session_id, &custom_current))
@@ -735,8 +731,37 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
     };
     let dpop = test_dpop_data();
 
-    // 1. User's custom #atproto_mls DID (`did:web:my-ds.example.org`) succeeds with 200!
-    let ok_resp = catbird::handlers::atproto::proxy_xrpc(
+    // 1. User's custom #atproto_mls DID (`did:web:my-ds.example.org`) succeeds with 200
+    //    for both `blue.catbird.chat.*` and `blue.catbird.partridge.*`!
+    for lxm in [
+        "blue.catbird.chat.submitFrame",
+        "blue.catbird.partridge.publishEpochHead",
+    ] {
+        let ok_resp = catbird::handlers::atproto::proxy_xrpc(
+            State(state.clone()),
+            Extension(session.clone()),
+            None,
+            Some(Extension(dpop.clone())),
+            Method::GET,
+            Path("com.atproto.server.getServiceAuth".to_string()),
+            RawQuery(Some(format!("aud=did:web:my-ds.example.org&lxm={lxm}"))),
+            HeaderMap::new(),
+            Body::empty(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("getServiceAuth for user's declared #atproto_mls DID ({lxm}) must succeed: {e}")
+        });
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let json_val: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json_val["token"], "custom-mls-ds-jwt-123");
+    }
+
+    // 2. Retired `blue.catbird.labyrinth.*` lxm fails with 400!
+    let legacy_err = catbird::handlers::atproto::proxy_xrpc(
         State(state.clone()),
         Extension(session.clone()),
         None,
@@ -744,21 +769,16 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
         Method::GET,
         Path("com.atproto.server.getServiceAuth".to_string()),
         RawQuery(Some(
-            "aud=did:web:my-ds.example.org&lxm=blue.catbird.chat.submitFrame".into(),
+            "aud=did:web:my-ds.example.org&lxm=blue.catbird.labyrinth.publishEpochHead".into(),
         )),
         HeaderMap::new(),
         Body::empty(),
     )
     .await
-    .expect("getServiceAuth for user's declared #atproto_mls DID must succeed");
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-    let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 16 * 1024)
-        .await
-        .unwrap();
-    let json_val: Value = serde_json::from_slice(&body_bytes).unwrap();
-    assert_eq!(json_val["token"], "custom-mls-ds-jwt-123");
+    .expect_err("retired blue.catbird.labyrinth.* lxm must be rejected");
+    assert_eq!(legacy_err.into_response().status(), StatusCode::BAD_REQUEST);
 
-    // 2. Arbitrary unassociated audience DID (`did:web:unassociated.example.org`) fails with 400!
+    // 3. Arbitrary unassociated audience DID (`did:web:unassociated.example.org`) fails with 400!
     let err = catbird::handlers::atproto::proxy_xrpc(
         State(state),
         Extension(session),
