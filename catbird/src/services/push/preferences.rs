@@ -2,7 +2,10 @@ use anyhow::Result;
 use serde_json::Value;
 use sqlx::{Pool, Postgres, Row};
 
-use super::types::{PushPreferencesDocument, PutPreferencesInput};
+use super::{
+    moderation_verdict::ModerationVerdict,
+    types::{AutomatedAccountFilter, PushPreferencesDocument, PutPreferencesInput},
+};
 
 pub const RESTORE_METADATA_KEY: &str = "_catbirdRestore";
 
@@ -19,6 +22,13 @@ pub(super) enum EventReadiness {
     Ready,
     BeforeConsent,
     NotFollowing,
+    Hold(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ActorFilterReadiness {
+    Ready,
+    Filtered(&'static str),
     Hold(&'static str),
 }
 
@@ -80,6 +90,90 @@ impl DeliveryPolicy {
     pub fn requires_thread_evidence(&self, notification_type: &str) -> bool {
         self.consent_source_time.is_some()
             && !matches!(notification_type, "follow" | "chat_message")
+    }
+
+    fn filters_social_actor(
+        &self,
+        notification_type: &str,
+        recipient_did: &str,
+        actor_did: &str,
+    ) -> bool {
+        recipient_did != actor_did
+            && matches!(
+                notification_type,
+                "follow"
+                    | "like"
+                    | "repost"
+                    | "via_like"
+                    | "via_repost"
+                    | "mention"
+                    | "reply"
+                    | "quote"
+                    | "activity_post"
+                    | "activity_reply"
+            )
+            && (self.preferences.filter_automated_accounts != AutomatedAccountFilter::Off
+                || self.preferences.filter_suspected_spam)
+    }
+
+    pub fn requires_actor_filter_evidence(
+        &self,
+        notification_type: &str,
+        recipient_did: &str,
+        actor_did: &str,
+    ) -> bool {
+        self.filters_social_actor(notification_type, recipient_did, actor_did)
+    }
+
+    pub fn requires_actor_filter_following(
+        &self,
+        notification_type: &str,
+        recipient_did: &str,
+        actor_did: &str,
+    ) -> bool {
+        self.filters_social_actor(notification_type, recipient_did, actor_did)
+            && (self.preferences.filter_automated_accounts == AutomatedAccountFilter::NotFollowing
+                || self.preferences.filter_suspected_spam)
+    }
+
+    pub fn actor_filter_readiness(
+        &self,
+        notification_type: &str,
+        recipient_did: &str,
+        actor_did: &str,
+        verdict: Option<&ModerationVerdict>,
+        now: i64,
+    ) -> ActorFilterReadiness {
+        if !self.filters_social_actor(notification_type, recipient_did, actor_did) {
+            return ActorFilterReadiness::Ready;
+        }
+        let Some(verdict) = verdict.filter(|verdict| verdict.actor_filter_evidence_current(now))
+        else {
+            return ActorFilterReadiness::Hold("actor_filter_evidence_required");
+        };
+
+        let following =
+            if self.requires_actor_filter_following(notification_type, recipient_did, actor_did) {
+                let Some(following) = verdict.following else {
+                    return ActorFilterReadiness::Hold("following_relationship_evidence_required");
+                };
+                following
+            } else {
+                false
+            };
+
+        if verdict.declared_bot
+            && (self.preferences.filter_automated_accounts == AutomatedAccountFilter::All
+                || (self.preferences.filter_automated_accounts
+                    == AutomatedAccountFilter::NotFollowing
+                    && !following))
+        {
+            return ActorFilterReadiness::Filtered("automated_account_filtered");
+        }
+        if self.preferences.filter_suspected_spam && !following && verdict.suspected_spam {
+            return ActorFilterReadiness::Filtered("suspected_spam_filtered");
+        }
+        ActorFilterReadiness::Ready
     }
 
     pub fn suppression_readiness(
@@ -245,40 +339,45 @@ impl PushPreferences {
                     )
             });
         let prefs = serde_json::from_value(payload)?;
+        let category_updates = input
+            .as_ref()
+            .is_some_and(PutPreferencesInput::has_category_updates);
         let (prefs, write) = match input {
             Some(input) => (input.apply_to(prefs), true),
             None => (prefs, false),
         };
         if write {
             Self::put_in_transaction(&mut tx, did, &prefs).await?;
-            if let Some(metadata) = local_setup.as_mut() {
-                let generation: Option<i64> = sqlx::query_scalar("SELECT auth_generation FROM push_accounts WHERE account_did=$1 AND auth_revoked_at IS NULL AND auth_generation>0")
+            if category_updates {
+                if let Some(metadata) = local_setup.as_mut() {
+                    let generation: Option<i64> = sqlx::query_scalar("SELECT auth_generation FROM push_accounts WHERE account_did=$1 AND auth_revoked_at IS NULL AND auth_generation>0")
                     .bind(did).fetch_optional(&mut *tx).await?;
-                let generation = generation
-                    .ok_or_else(|| anyhow::anyhow!("Catbird notification session changed"))?;
-                // Queue timestamps have second precision. Rounding upward
-                // excludes same-second events which may predate this choice.
-                // Preserve the cutoff for the retained account lifetime, across
-                // legitimate second-session activation, handover and upgrade.
-                if metadata["localConsent"] != "Configured"
-                    || metadata["consentSourceTime"]
-                        .as_i64()
-                        .is_none_or(|value| value <= 0)
-                {
-                    let cutoff: i64 = sqlx::query_scalar(
-                        "SELECT CEIL(EXTRACT(EPOCH FROM clock_timestamp()))::bigint",
-                    )
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    metadata["consentSourceTime"] = serde_json::json!(cutoff);
+                    let generation = generation
+                        .ok_or_else(|| anyhow::anyhow!("Catbird notification session changed"))?;
+                    // Queue timestamps have second precision. Rounding upward
+                    // excludes same-second events which may predate this choice.
+                    // Preserve the cutoff for the retained account lifetime, across
+                    // legitimate second-session activation, handover and upgrade.
+                    if metadata["localConsent"] != "Configured"
+                        || metadata["consentSourceTime"]
+                            .as_i64()
+                            .is_none_or(|value| value <= 0)
+                    {
+                        let cutoff: i64 = sqlx::query_scalar(
+                            "SELECT CEIL(EXTRACT(EPOCH FROM clock_timestamp()))::bigint",
+                        )
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        metadata["consentSourceTime"] = serde_json::json!(cutoff);
+                    }
+                    metadata["localConsent"] = serde_json::json!("Configured");
+                    metadata["authGeneration"] = serde_json::json!(generation);
+                    // Whole-account readiness is not asserted: event-specific proof
+                    // gates remain. Clients cannot supply this reserved metadata.
+                    metadata["automaticPushReady"] = serde_json::json!(false);
+                    sqlx::query("UPDATE push_preferences SET preferences_json=jsonb_set(preferences_json,'{_catbirdRestore}',$2::jsonb) WHERE account_did=$1")
+                        .bind(did).bind(metadata.clone()).execute(&mut *tx).await?;
                 }
-                metadata["localConsent"] = serde_json::json!("Configured");
-                metadata["authGeneration"] = serde_json::json!(generation);
-                // Whole-account readiness is not asserted: event-specific proof
-                // gates remain. Clients cannot supply this reserved metadata.
-                metadata["automaticPushReady"] = serde_json::json!(false);
-                sqlx::query("UPDATE push_preferences SET preferences_json=jsonb_set(preferences_json,'{_catbirdRestore}',$2::jsonb) WHERE account_did=$1")
-                    .bind(did).bind(metadata.clone()).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;
@@ -377,6 +476,101 @@ impl PushPreferences {
 mod readiness_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn actor_filters_apply_only_to_social_nonself_actors_with_fresh_evidence() {
+        let mut payload = serde_json::to_value(PushPreferencesDocument::default()).unwrap();
+        payload["filterAutomatedAccounts"] = json!("notFollowing");
+        payload["filterSuspectedSpam"] = json!(true);
+        let policy = delivery_policy(&payload, 1).unwrap();
+        let evidence = ModerationVerdict {
+            following: Some(false),
+            actor_filter_evidence: true,
+            declared_bot: true,
+            suspected_spam: true,
+            ..ModerationVerdict::default()
+        };
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "reply",
+                "did:plc:recipient",
+                "did:plc:actor",
+                Some(&evidence),
+                100,
+            ),
+            ActorFilterReadiness::Filtered("automated_account_filtered")
+        );
+        let followed = ModerationVerdict {
+            following: Some(true),
+            ..evidence
+        };
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "reply",
+                "did:plc:recipient",
+                "did:plc:actor",
+                Some(&followed),
+                100,
+            ),
+            ActorFilterReadiness::Ready
+        );
+        for notification_type in ["chat_message", "mls_message", "circle_activity"] {
+            assert_eq!(
+                policy.actor_filter_readiness(
+                    notification_type,
+                    "did:plc:recipient",
+                    "did:plc:actor",
+                    None,
+                    100,
+                ),
+                ActorFilterReadiness::Ready
+            );
+        }
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "reply",
+                "did:plc:recipient",
+                "did:plc:recipient",
+                None,
+                100,
+            ),
+            ActorFilterReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn actor_filter_all_includes_followed_bots_and_expiry_holds_pre_send() {
+        let mut payload = serde_json::to_value(PushPreferencesDocument::default()).unwrap();
+        payload["filterAutomatedAccounts"] = json!("all");
+        let policy = delivery_policy(&payload, 1).unwrap();
+        let evidence = ModerationVerdict {
+            following: Some(true),
+            actor_filter_evidence: true,
+            declared_bot: true,
+            actor_filter_refresh_at: Some(100),
+            ..ModerationVerdict::default()
+        };
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "mention",
+                "did:plc:recipient",
+                "did:plc:actor",
+                Some(&evidence),
+                99,
+            ),
+            ActorFilterReadiness::Filtered("automated_account_filtered")
+        );
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "mention",
+                "did:plc:recipient",
+                "did:plc:actor",
+                Some(&evidence),
+                100,
+            ),
+            ActorFilterReadiness::Hold("actor_filter_evidence_required")
+        );
+    }
 
     #[test]
     fn local_readiness_requires_server_consent_cutoff_and_preserves_event_holds() {

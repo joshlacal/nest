@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -27,6 +27,12 @@ pub struct ModerationVerdict {
     /// None is an old/unqualified cache entry. The provider field is an AT-URI;
     /// this minimal projection records only the verified relationship result.
     pub following: Option<bool>,
+    /// True only for verdicts fetched after Catbird actor-label evidence was added.
+    pub actor_filter_evidence: bool,
+    pub declared_bot: bool,
+    pub suspected_spam: bool,
+    /// Earliest relevant label expiry. Evidence must be refreshed at this time.
+    pub actor_filter_refresh_at: Option<i64>,
 }
 
 fn valid_follow_record_uri(uri: &str) -> bool {
@@ -175,6 +181,7 @@ impl ModerationVerdict {
             muted_only_reposts,
             muted_only_quoteposts,
             following: Some(following),
+            ..Self::default()
         })
     }
 
@@ -203,6 +210,13 @@ impl ModerationVerdict {
     /// port. `via_repost` counts as a repost notification: it is the same actor
     /// reposting, just surfaced through another repost, so a repost-scoped mute
     /// covers it. There is no `via_quote` type to pair with quoteposts.
+    pub fn actor_filter_evidence_current(&self, now: i64) -> bool {
+        self.actor_filter_evidence
+            && self
+                .actor_filter_refresh_at
+                .is_none_or(|refresh_at| now < refresh_at)
+    }
+
     pub fn suppresses(&self, notification_type: &str) -> bool {
         if self.suppresses_all() {
             return true;
@@ -254,6 +268,10 @@ impl ActorModerationResolver {
         }
     }
 
+    pub(super) fn is_fresh(&self, age: Duration) -> bool {
+        age >= Duration::ZERO && age < self.ttl
+    }
+
     /// Resolve moderation state of `actor_did` as seen by `recipient_did`.
     ///
     /// 1. Cached row younger than `ttl` -> return it, `Freshness::Cached`.
@@ -271,7 +289,7 @@ impl ActorModerationResolver {
         recipient_did: &str,
         actor_did: &str,
     ) -> Result<ActorModeration> {
-        self.resolve_for_notification(state, recipient_did, actor_did, false)
+        self.resolve_for_notification(state, recipient_did, actor_did, false, false)
             .await
     }
 
@@ -281,6 +299,7 @@ impl ActorModerationResolver {
         recipient_did: &str,
         actor_did: &str,
         require_following: bool,
+        require_actor_filter_evidence: bool,
     ) -> Result<ActorModeration> {
         let cached_row = sqlx::query(
             r#"
@@ -316,10 +335,12 @@ impl ActorModerationResolver {
 
         if let Some((verdict, display_label, avatar_url, fetched_at)) = &cached {
             let age = OffsetDateTime::now_utc() - *fetched_at;
-            if age >= Duration::ZERO
-                && age < self.ttl
+            if self.is_fresh(age)
                 && (!require_following
                     || (verdict.following.is_some() && age < Duration::seconds(30)))
+                && (!require_actor_filter_evidence
+                    || verdict
+                        .actor_filter_evidence_current(OffsetDateTime::now_utc().unix_timestamp()))
             {
                 return Ok(ActorModeration {
                     verdict: *verdict,
@@ -348,6 +369,7 @@ impl ActorModerationResolver {
                 match cached {
                     Some((verdict, display_label, avatar_url, fetched_at))
                         if !require_following
+                            && !require_actor_filter_evidence
                             && OffsetDateTime::now_utc() - fetched_at <= STALE_VERDICT_CEILING =>
                     {
                         tracing::warn!(
@@ -496,6 +518,13 @@ impl ActorModerationResolver {
 
         let client = crate::services::AtProtoClient::new(state.clone());
         let query = format!("actor={}", urlencoding::encode(actor_did));
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static("atproto-accept-labelers"),
+            reqwest::header::HeaderValue::from_static(
+                "did:plc:ar7c4by46qjdydhdevvrndac;redact, did:web:intel.catbird.blue",
+            ),
+        );
         let response = client
             .proxy_request(
                 &session,
@@ -504,7 +533,7 @@ impl ActorModerationResolver {
                 Some(&query),
                 None,
                 None,
-                None,
+                Some(&headers),
                 "push-moderation",
                 Some(&dpop),
             )
@@ -539,7 +568,17 @@ impl ActorModerationResolver {
         };
         let mut verdict = ModerationVerdict::try_from_viewer_json(Some(viewer))
             .map_err(|err| anyhow!("app.bsky.actor.getProfile returned malformed viewer state for {recipient_did}: {err}"))?;
-        if profile.get("did").and_then(Value::as_str) != Some(actor_did) {
+        if profile.get("did").and_then(Value::as_str) == Some(actor_did) {
+            let evidence = actor_filter_evidence_from_profile(
+                &profile,
+                actor_did,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )?;
+            verdict.actor_filter_evidence = true;
+            verdict.declared_bot = evidence.declared_bot;
+            verdict.suspected_spam = evidence.suspected_spam;
+            verdict.actor_filter_refresh_at = evidence.refresh_at;
+        } else {
             // Existing moderation behavior remains independent, but a following
             // proof must identify the exact actor requested by this event.
             verdict.following = None;
@@ -626,6 +665,110 @@ impl ActorModerationResolver {
             freshness: Freshness::Live,
         })
     }
+}
+
+const CATBIRD_INTEL_LABELER_DID: &str = "did:web:intel.catbird.blue";
+const TRUSTED_CATBIRD_LABELER_DIDS: [&str; 3] = [
+    "did:web:labeler.catbird.blue",
+    CATBIRD_INTEL_LABELER_DID,
+    "did:web:catbird.blue",
+];
+const CATBIRD_SPAM_LABEL_VALUES: [&str; 7] = [
+    "automated-funnel",
+    "spam",
+    "cloaked-reply",
+    "mention-spam",
+    "solicitation-funnel",
+    "compromised-account",
+    "catbird-spam",
+];
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ActorFilterEvidence {
+    declared_bot: bool,
+    suspected_spam: bool,
+    refresh_at: Option<i64>,
+}
+
+fn actor_filter_evidence_from_profile(
+    profile: &Value,
+    actor_did: &str,
+    now: i64,
+) -> Result<ActorFilterEvidence> {
+    let labels = match profile.get("labels") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(labels)) => labels.as_slice(),
+        Some(_) => return Err(anyhow!("profile labels must be an array")),
+    };
+    let profile_uri = format!("at://{actor_did}/app.bsky.actor.profile/self");
+    let mut relevant = Vec::new();
+    let mut refresh_at = None;
+
+    for label in labels {
+        let Some(label) = label.as_object() else {
+            continue;
+        };
+        let (Some(src), Some(uri), Some(raw_value)) = (
+            label.get("src").and_then(Value::as_str),
+            label.get("uri").and_then(Value::as_str),
+            label.get("val").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if uri != actor_did && uri != profile_uri {
+            continue;
+        }
+        let negated = match label.get("neg") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => continue,
+        };
+        let expires_at = match label.get("exp") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => {
+                let Ok(value) = chrono::DateTime::parse_from_rfc3339(value) else {
+                    continue;
+                };
+                Some(value.timestamp())
+            }
+            Some(_) => continue,
+        };
+        if expires_at.is_some_and(|expires_at| expires_at <= now) {
+            continue;
+        }
+
+        let is_declared_bot = src == actor_did && raw_value == "bot";
+        let is_suspected_spam = TRUSTED_CATBIRD_LABELER_DIDS.contains(&src)
+            && CATBIRD_SPAM_LABEL_VALUES.contains(&raw_value);
+        if !is_declared_bot && !is_suspected_spam {
+            continue;
+        }
+        if let Some(expires_at) = expires_at {
+            refresh_at =
+                Some(refresh_at.map_or(expires_at, |current: i64| current.min(expires_at)));
+        }
+        relevant.push((
+            (src, uri, raw_value),
+            negated,
+            is_declared_bot,
+            is_suspected_spam,
+        ));
+    }
+
+    let negated: HashSet<_> = relevant
+        .iter()
+        .filter(|(_, negated, _, _)| *negated)
+        .map(|(key, _, _, _)| *key)
+        .collect();
+    Ok(ActorFilterEvidence {
+        declared_bot: relevant
+            .iter()
+            .any(|(key, is_negated, is_bot, _)| !is_negated && *is_bot && !negated.contains(key)),
+        suspected_spam: relevant
+            .iter()
+            .any(|(key, is_negated, _, is_spam)| !is_negated && *is_spam && !negated.contains(key)),
+        refresh_at,
+    })
 }
 
 fn profile_has_labels(profile: &serde_json::Value) -> bool {
@@ -885,6 +1028,51 @@ mod tests {
 
         let profile_empty = json!({});
         assert_eq!(actor_label_from_profile_json(&profile_empty), None);
+    }
+
+    #[test]
+    fn actor_filter_labels_require_exact_identity_trust_target_and_active_positive() {
+        let actor = "did:web:bot.example";
+        let now = 1_700_000_000;
+        let profile = json!({
+            "labels": [
+                {"src":actor,"uri":actor,"val":"bot"},
+                {"src":"did:web:intel.catbird.blue","uri":format!("at://{actor}/app.bsky.actor.profile/self"),"val":"automated-funnel"},
+                {"src":"did:web:intel.catbird.blue","uri":actor,"val":"spam","exp":"2027-01-15T08:00:00Z"},
+                {"src":"did:web:intel.catbird.blue","uri":actor,"val":"spam","neg":true,"exp":"2027-01-15T08:00:00Z"},
+                {"src":"did:web:evil.example","uri":actor,"val":"catbird-spam"},
+                {"src":actor,"uri":"did:web:other.example","val":"bot"}
+            ]
+        });
+        let evidence = actor_filter_evidence_from_profile(&profile, actor, now).unwrap();
+        assert!(evidence.declared_bot);
+        assert!(evidence.suspected_spam, "automated-funnel remains active");
+        assert!(evidence.refresh_at.is_some());
+
+        let negated = json!({"labels":[
+            {"src":actor,"uri":actor,"val":"bot"},
+            {"src":actor,"uri":actor,"val":"bot","neg":true}
+        ]});
+        assert!(
+            !actor_filter_evidence_from_profile(&negated, actor, now)
+                .unwrap()
+                .declared_bot
+        );
+    }
+
+    #[test]
+    fn actor_filter_labels_ignore_expired_or_inexact_bot_claims() {
+        let actor = "did:web:bot.example";
+        let profile = json!({"labels":[
+            {"src":actor,"uri":actor,"val":"bot","exp":"2020-01-01T00:00:00Z"},
+            {"src":"did:web:other.example","uri":actor,"val":"bot"},
+            {"src":actor,"uri":actor,"val":"Bot"},
+            {"src":"did:web:intel.catbird.blue","uri":"at://did:web:other.example/app.bsky.actor.profile/self","val":"spam"}
+        ]});
+        assert_eq!(
+            actor_filter_evidence_from_profile(&profile, actor, 1_800_000_000).unwrap(),
+            ActorFilterEvidence::default()
+        );
     }
 
     #[test]

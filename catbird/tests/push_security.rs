@@ -2485,6 +2485,70 @@ async fn explicit_catbird_consent_delivers_independently_and_rejects_old_source_
     );
     assert!(fake.sends.lock().await.is_empty());
 
+    // A change on another device must affect an already-claimed delivery, not just new events.
+    sqlx::query("UPDATE actor_moderation_verdict SET verdict=$3, fetched_at=NOW() WHERE recipient_did=$1 AND actor_did=$2")
+        .bind(did).bind(actor)
+        .bind(json!({"actor_filter_evidence":true,"following":false,"declared_bot":true,"suspected_spam":true}))
+        .execute(&pool).await.unwrap();
+    enqueue(&pool, did, actor, generation, "filter-changed", cutoff).await;
+    let claimed = services.queue.claim_ready(1).await.unwrap().pop().unwrap();
+    assert!(matches!(
+        services
+            .decision
+            .evaluate(&state, &services, &claimed)
+            .await
+            .unwrap(),
+        QueueDisposition::Deliver(_)
+    ));
+    choose(
+        &services,
+        &store,
+        &session,
+        json!({"filterAutomatedAccounts":"notFollowing"}),
+    )
+    .await;
+    assert_eq!(
+        services
+            .verify_pre_send_fence(
+                did,
+                actor,
+                &registration.token,
+                "follow",
+                None,
+                Some((claimed.id, claimed.lease_token.unwrap(), generation)),
+                Some(generation)
+            )
+            .await
+            .unwrap(),
+        PreSendFenceOutcome::ModerationSuppressed
+    );
+    sqlx::query("UPDATE push_event_queue SET leased_until=NOW()-INTERVAL '1 second' WHERE id=$1")
+        .bind(claimed.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(services.process_queue_batch(&state).await.unwrap(), 1);
+    choose(
+        &services,
+        &store,
+        &session,
+        json!({"filterAutomatedAccounts":"off","filterSuspectedSpam":true}),
+    )
+    .await;
+    enqueue(&pool, did, actor, generation, "spam-filtered", cutoff).await;
+    assert_eq!(services.process_queue_batch(&state).await.unwrap(), 1);
+    assert!(
+        fake.sends.lock().await.is_empty(),
+        "Neither filter may send an alert"
+    );
+    choose(
+        &services,
+        &store,
+        &session,
+        json!({"filterSuspectedSpam":false}),
+    )
+    .await;
+
     enqueue(
         &pool,
         did,
@@ -2606,6 +2670,9 @@ async fn explicit_catbird_consent_delivers_independently_and_rejects_old_source_
         "provider-on must not enable independently disabled Catbird push"
     );
 
+    // The legacy-cache case below starts without the relationship proof used for the bot filter.
+    sqlx::query("UPDATE actor_moderation_verdict SET verdict='{}'::jsonb WHERE recipient_did=$1 AND actor_did=$2")
+        .bind(did).bind(actor).execute(&pool).await.unwrap();
     choose(
         &services,
         &store,

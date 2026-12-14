@@ -2,6 +2,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutomatedAccountFilter {
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "notFollowing")]
+    NotFollowing,
+    #[serde(rename = "all")]
+    All,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatPreference {
     #[serde(default = "default_include")]
@@ -64,6 +75,10 @@ pub struct PushPreferencesDocument {
     pub unverified: Preference,
     #[serde(default)]
     pub verified: Preference,
+    #[serde(default, rename = "filterAutomatedAccounts")]
+    pub filter_automated_accounts: AutomatedAccountFilter,
+    #[serde(default, rename = "filterSuspectedSpam")]
+    pub filter_suspected_spam: bool,
 }
 
 impl Default for PushPreferencesDocument {
@@ -82,6 +97,8 @@ impl Default for PushPreferencesDocument {
             subscribed_post: Preference::default(),
             unverified: Preference::default(),
             verified: Preference::default(),
+            filter_automated_accounts: AutomatedAccountFilter::Off,
+            filter_suspected_spam: false,
         }
     }
 }
@@ -146,6 +163,8 @@ impl PushPreferencesDocument {
             "subscribedPost": self.subscribed_post,
             "unverified": self.unverified,
             "verified": self.verified,
+            "filterAutomatedAccounts": self.filter_automated_accounts,
+            "filterSuspectedSpam": self.filter_suspected_spam,
         })
     }
 }
@@ -187,26 +206,18 @@ pub struct PutPreferencesInput {
     pub subscribed_post: Option<PreferencePatch>,
     pub unverified: Option<PreferencePatch>,
     pub verified: Option<PreferencePatch>,
+    #[serde(rename = "filterAutomatedAccounts")]
+    pub filter_automated_accounts: Option<AutomatedAccountFilter>,
+    #[serde(rename = "filterSuspectedSpam")]
+    pub filter_suspected_spam: Option<bool>,
 }
 impl PutPreferencesInput {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !(self.chat.is_some()
-            || self.follow.is_some()
-            || self.like.is_some()
-            || self.like_via_repost.is_some()
-            || self.mention.is_some()
-            || self.quote.is_some()
-            || self.reply.is_some()
-            || self.repost.is_some()
-            || self.repost_via_repost.is_some()
-            || self.starterpack_joined.is_some()
-            || self.subscribed_post.is_some()
-            || self.unverified.is_some()
-            || self.verified.is_some())
+        if !self.has_category_updates()
+            && self.filter_automated_accounts.is_none()
+            && self.filter_suspected_spam.is_none()
         {
-            return Err(
-                "Supply at least one Catbird notification category with an explicit push choice",
-            );
+            return Err("Supply a Catbird notification category or activity filter");
         }
         let includes = [
             self.chat
@@ -246,6 +257,23 @@ impl PutPreferencesInput {
         }
         Ok(())
     }
+
+    pub fn has_category_updates(&self) -> bool {
+        self.chat.is_some()
+            || self.follow.is_some()
+            || self.like.is_some()
+            || self.like_via_repost.is_some()
+            || self.mention.is_some()
+            || self.quote.is_some()
+            || self.reply.is_some()
+            || self.repost.is_some()
+            || self.repost_via_repost.is_some()
+            || self.starterpack_joined.is_some()
+            || self.subscribed_post.is_some()
+            || self.unverified.is_some()
+            || self.verified.is_some()
+    }
+
     pub fn apply_to(self, mut prefs: PushPreferencesDocument) -> PushPreferencesDocument {
         if let Some(value) = self.chat {
             prefs.chat.push = value.push;
@@ -348,6 +376,12 @@ impl PutPreferencesInput {
             if let Some(list) = value.list {
                 prefs.verified.list = list;
             }
+        }
+        if let Some(value) = self.filter_automated_accounts {
+            prefs.filter_automated_accounts = value;
+        }
+        if let Some(value) = self.filter_suspected_spam {
+            prefs.filter_suspected_spam = value;
         }
         prefs
     }
@@ -527,4 +561,48 @@ pub enum PushAccountSignOut {
 pub struct SignOutPushOutcome {
     pub devices_deactivated: u64,
     pub account: PushAccountSignOut,
+}
+
+#[cfg(test)]
+mod preference_filter_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filter_fields_are_backward_compatible_and_use_wire_names() {
+        let old: PushPreferencesDocument = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(old.filter_automated_accounts, AutomatedAccountFilter::Off);
+        assert!(!old.filter_suspected_spam);
+        let wire = old.to_lexicon_json();
+        assert_eq!(wire["filterAutomatedAccounts"], "off");
+        assert_eq!(wire["filterSuspectedSpam"], false);
+    }
+
+    #[test]
+    fn filter_only_patch_is_valid_but_is_not_a_push_consent_choice() {
+        let patch: PutPreferencesInput = serde_json::from_value(json!({
+            "filterAutomatedAccounts": "notFollowing",
+            "filterSuspectedSpam": true
+        }))
+        .unwrap();
+        assert!(patch.validate().is_ok());
+        assert!(!patch.has_category_updates());
+
+        let updated = patch.apply_to(PushPreferencesDocument::default());
+        assert_eq!(
+            updated.filter_automated_accounts,
+            AutomatedAccountFilter::NotFollowing
+        );
+        assert!(updated.filter_suspected_spam);
+    }
+
+    #[test]
+    fn filter_validation_rejects_unknown_modes_and_empty_patches() {
+        assert!(serde_json::from_value::<PutPreferencesInput>(json!({
+            "filterAutomatedAccounts": "followers"
+        }))
+        .is_err());
+        let empty: PutPreferencesInput = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.validate().is_err());
+    }
 }

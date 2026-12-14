@@ -537,14 +537,32 @@ impl PushServices {
                         }
                         let fetched_at: Option<time::OffsetDateTime> =
                             row.try_get("cached_moderation_fetched_at")?;
-                        let following = if fetched_at.is_some_and(|at| {
-                            let age = time::OffsetDateTime::now_utc() - at;
-                            age >= time::Duration::ZERO && age < time::Duration::seconds(30)
-                        }) {
-                            verdict.following
-                        } else {
-                            None
-                        };
+                        let now = time::OffsetDateTime::now_utc();
+                        let age = fetched_at.map(|at| now - at);
+                        let following = verdict.following.filter(|_| {
+                            age.is_some_and(|age| {
+                                age >= time::Duration::ZERO && age < time::Duration::seconds(30)
+                            })
+                        });
+                        let mut actor_filter_verdict = verdict;
+                        actor_filter_verdict.following = following;
+                        actor_filter_verdict.actor_filter_evidence &=
+                            age.is_some_and(|age| self.moderation.is_fresh(age));
+                        match policy.actor_filter_readiness(
+                            notification_type,
+                            recipient_did,
+                            actor_did,
+                            Some(&actor_filter_verdict),
+                            now.unix_timestamp(),
+                        ) {
+                            preferences::ActorFilterReadiness::Ready => {}
+                            preferences::ActorFilterReadiness::Filtered(_) => {
+                                return Ok(PreSendFenceOutcome::ModerationSuppressed)
+                            }
+                            preferences::ActorFilterReadiness::Hold(reason) => {
+                                return Ok(PreSendFenceOutcome::EventEvidencePending(reason))
+                            }
+                        }
                         match policy.suppression_readiness(
                             notification_type,
                             following,
