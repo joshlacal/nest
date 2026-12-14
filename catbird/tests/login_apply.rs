@@ -259,6 +259,37 @@ async fn explicit_local_choices_work_offline_and_metadata_or_omissions_cannot_co
     ] {
         assert!(serde_json::from_value::<PutPreferencesInput>(raw).is_err());
     }
+
+    let filter_only: PutPreferencesInput = serde_json::from_value(json!({
+        "filterAutomatedAccounts":"notFollowing",
+        "filterSuspectedSpam":true
+    }))
+    .unwrap();
+    let filtered = preferences
+        .patch_authenticated(
+            &fixture.store,
+            &fixture.session.did,
+            &fixture.session.id.to_string(),
+            Some(filter_only),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered.filter_automated_accounts,
+        catbird::services::push::types::AutomatedAccountFilter::NotFollowing
+    );
+    assert!(filtered.filter_suspected_spam);
+    let stored_after_filter = stored(&fixture).await;
+    assert_eq!(
+        stored_after_filter["_catbirdRestore"]["localConsent"], "Required",
+        "filter-only patches must never grant push consent"
+    );
+    assert!(preferences
+        .get_for_delivery(&fixture.session.did)
+        .await
+        .unwrap()
+        .is_none());
+
     let input = serde_json::from_value(
         json!({"like":{"push":true},"_catbirdRestore":{"automaticPushReady":true}}),
     )

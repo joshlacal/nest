@@ -96,7 +96,17 @@ impl PushDecisionEngine {
                 state,
                 &row.recipient_did,
                 &row.actor_did,
-                policy.requires_following(&row.notification_type),
+                policy.requires_following(&row.notification_type)
+                    || policy.requires_actor_filter_following(
+                        &row.notification_type,
+                        &row.recipient_did,
+                        &row.actor_did,
+                    ),
+                policy.requires_actor_filter_evidence(
+                    &row.notification_type,
+                    &row.recipient_did,
+                    &row.actor_did,
+                ),
             )
             .await?;
 
@@ -115,6 +125,21 @@ impl PushDecisionEngine {
 
         if moderation.verdict.suppresses(&row.notification_type) {
             return Ok(QueueDisposition::Drop("actor_moderated"));
+        }
+        match policy.actor_filter_readiness(
+            &row.notification_type,
+            &row.recipient_did,
+            &row.actor_did,
+            Some(&moderation.verdict),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        ) {
+            super::preferences::ActorFilterReadiness::Ready => {}
+            super::preferences::ActorFilterReadiness::Filtered(reason) => {
+                return Ok(QueueDisposition::Drop(reason));
+            }
+            super::preferences::ActorFilterReadiness::Hold(reason) => {
+                return Ok(QueueDisposition::Retry(reason));
+            }
         }
 
         let thread_evidence = if policy.requires_thread_evidence(&row.notification_type) {

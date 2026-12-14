@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
 
 use super::push::types::{
-    ChatPreference, FilterablePreference, Preference, PushPreferencesDocument,
+    AutomatedAccountFilter, ChatPreference, FilterablePreference, Preference,
+    PushPreferencesDocument,
 };
 use super::RedisAuthStore;
 use crate::config::AppState;
@@ -123,6 +124,8 @@ fn local_off_preferences() -> PushPreferencesDocument {
         subscribed_post: plain(),
         unverified: plain(),
         verified: plain(),
+        filter_automated_accounts: AutomatedAccountFilter::Off,
+        filter_suspected_spam: false,
     }
 }
 
@@ -307,10 +310,17 @@ mod tests {
     #[test]
     fn local_defaults_are_explicitly_off_for_every_known_category() {
         let preferences = local_off_preferences().to_lexicon_json();
-        for (category, value) in preferences.as_object().unwrap() {
+        for (category, value) in preferences
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, value)| value.is_object())
+        {
             assert_eq!(value["push"], false, "{category}");
         }
         assert_eq!(preferences["like"]["list"], true);
         assert_eq!(preferences["chat"]["include"], "all");
+        assert_eq!(preferences["filterAutomatedAccounts"], "off");
+        assert_eq!(preferences["filterSuspectedSpam"], false);
     }
 }

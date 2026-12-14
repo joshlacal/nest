@@ -388,6 +388,15 @@ async fn intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
+    let intel_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catbird-intel");
+    if !intel_dir.exists() {
+        eprintln!(
+            "skipping intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel: private sibling checkout {} is absent",
+            intel_dir.display()
+        );
+        return;
+    }
+
     let bun_bin = ["/Users/joshlacalamito/.bun/bin/bun", "bun"]
         .into_iter()
         .find(|cand| {
@@ -401,7 +410,6 @@ async fn intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel() {
         })
         .expect("bun runtime available for cross-process E2E verification");
 
-    let intel_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catbird-intel");
     let viewer_did = "did:plc:testinteluser000000000000";
 
     // Spawn a real in-process catbird-intel Bun server with synthetic catalog + strict ES256 verifyServiceAuth

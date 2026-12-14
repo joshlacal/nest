@@ -67,17 +67,37 @@ jobs:
           git -C PetrelCatbird checkout --detach "$overlay"
 
       # The gateway's intel proxy end-to-end test starts a real catbird-intel
-      # Bun server from ../../catbird-intel and verifies its ES256 service auth.
-      - name: Clone catbird-intel for the intel proxy end-to-end test
+      # Bun server from ../../catbird-intel when the private sibling checkout is
+      # available. catbird-intel is private on GitHub, so public CI clones it
+      # only when CATBIRD_INTEL_READ_TOKEN is configured.
+      - name: Check catbird-intel access token
+        id: intel-token
         if: matrix.service == 'catbird'
-        run: git clone --depth 1 https://github.com/joshlacal/catbird-intel.git catbird-intel
+        env:
+          CATBIRD_INTEL_READ_TOKEN: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+        run: |
+          if [ -n "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone catbird-intel for the intel proxy end-to-end test
+        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: joshlacal/catbird-intel
+          path: catbird-intel
+          token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Bun
-        if: matrix.service == 'catbird'
+        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
       - name: Install catbird-intel dependencies
-        if: matrix.service == 'catbird'
+        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
         working-directory: catbird-intel
         run: bun install --frozen-lockfile
 
