@@ -1704,7 +1704,7 @@ mod session_key_and_chat_scope_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2407,7 +2407,7 @@ mod tests {
             .iter()
             .any(|s| s.to_string_normalized() == "transition:chat.bsky"));
     }
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TEST_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct EnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -2416,10 +2416,12 @@ mod tests {
 
     impl EnvGuard {
         fn set(vars: &[(&'static str, &str)]) -> Self {
-            let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             let mut saved = Vec::with_capacity(vars.len());
             for &(k, v) in vars {
                 saved.push((k, std::env::var_os(k)));
+                // SAFETY: `TEST_ENV_MUTEX` is shared across all env-mutating unit tests in this
+                // crate, preventing concurrent `setenv`/`getenv` calls while `_lock` is held.
                 #[allow(unused_unsafe)]
                 unsafe {
                     std::env::set_var(k, v);
@@ -2435,6 +2437,8 @@ mod tests {
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for (k, orig) in &self.vars {
+                // SAFETY: `self._lock` (`TEST_ENV_MUTEX`) is still held during `Drop::drop`
+                // before fields drop, serializing environment restoration across unit tests.
                 #[allow(unused_unsafe)]
                 unsafe {
                     match orig {

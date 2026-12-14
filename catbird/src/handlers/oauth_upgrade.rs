@@ -579,8 +579,6 @@ mod tests {
     use super::*;
     use crate::models::oauth_upgrade::*;
 
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct EnvVarGuard<'a> {
         _lock: std::sync::MutexGuard<'a, ()>,
         key: &'static str,
@@ -589,7 +587,9 @@ mod tests {
 
     impl<'a> EnvVarGuard<'a> {
         fn new(key: &'static str) -> Self {
-            let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = crate::config::tests::TEST_ENV_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let original = std::env::var_os(key);
             Self {
                 _lock: lock,
@@ -599,12 +599,14 @@ mod tests {
         }
 
         fn set(&self, value: &str) {
+            // SAFETY: `self._lock` holds crate-wide `TEST_ENV_MUTEX`, serializing env mutation.
             unsafe {
                 std::env::set_var(self.key, value);
             }
         }
 
         fn remove(&self) {
+            // SAFETY: `self._lock` holds crate-wide `TEST_ENV_MUTEX`, serializing env mutation.
             unsafe {
                 std::env::remove_var(self.key);
             }
@@ -613,6 +615,7 @@ mod tests {
 
     impl<'a> Drop for EnvVarGuard<'a> {
         fn drop(&mut self) {
+            // SAFETY: `self._lock` holds crate-wide `TEST_ENV_MUTEX` throughout `Drop::drop`.
             match &self.original {
                 Some(val) => unsafe { std::env::set_var(self.key, val) },
                 None => unsafe { std::env::remove_var(self.key) },
