@@ -14,10 +14,13 @@
 //!   skew, single-use `(iss, jti)` replay cache). Per-`caller_ds_did` and per-`push_key` token buckets drop
 //!   excess wakes before touching APNs/FCM, and unauthorized DSes never touch a victim's per-`push_key` bucket.
 //! - **Who may wake a key:** each key is bound at registration to one delivery service. That is the
-//!   `#atproto_mls` service in the account's DID document when it has one. Otherwise it is the
-//!   `deliveryService` of the account's public `blue.catbird.chat.declaration/self` record, and only if the
-//!   operator allows that service (`delivery_service_declaration.rs`, `with_declaration_fallback`). The binding
-//!   is stored with the key and is not re-read on delivery.
+//!   `deliveryService` of the account's public `blue.catbird.chat.declaration/self` record when the
+//!   operator allows that service (`delivery_service_declaration.rs`, `with_declaration_fallback`).
+//!   Only when no declaration record exists (`RecordNotFound`) — or when the operator explicitly
+//!   disables declaration reads with an empty allowlist — does registration fall back to the
+//!   deprecated `#atproto_mls` service in the account's DID document. Malformed or unavailable
+//!   declarations fail closed and never fall back to `#atproto_mls`. The binding is stored with
+//!   the key and is not re-read on delivery.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -177,10 +180,13 @@ pub trait PushGatewayTransport: Send + Sync {
 /// Which public statement named the delivery service a push key is bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryServiceSource {
-    /// The `#atproto_mls` service entry in the account's DID document.
+    /// Deprecated fallback: the `#atproto_mls` service entry in the account's
+    /// DID document, used only when no `blue.catbird.chat.declaration/self`
+    /// record exists (or when push declaration reads are disabled via an empty
+    /// allowlist).
     DidDocument,
-    /// The account's `blue.catbird.chat.declaration/self` repo record, used
-    /// only when the DID document has no `#atproto_mls` entry.
+    /// Primary source: the account's `blue.catbird.chat.declaration/self` repo
+    /// record (`deliveryService`).
     ChatDeclaration,
 }
 
@@ -238,18 +244,22 @@ impl std::error::Error for UserDeliveryServiceError {}
 
 #[async_trait::async_trait]
 pub trait MlsDsIdentityResolver: Send + Sync {
-    /// Resolve `account_did`'s DID document and extract the canonical bare DID of its
-    /// `#atproto_mls` (`AtprotoMLSDeliveryService`) service entry.
+    /// Resolve `account_did`'s home MLS delivery service bare DID for
+    /// `getServiceAuth` audience checks.
     ///
-    /// DID document only. `getServiceAuth` audience checks rely on this never
-    /// consulting a repo record.
+    /// Reads the account's `blue.catbird.chat.declaration/self` record first
+    /// (`deliveryService`, validated by `is_supported_delivery_service_did`),
+    /// falling back to the deprecated `#atproto_mls` entry in the account's
+    /// DID document only when the PDS proves no declaration record exists
+    /// (`RecordNotFound`).
     async fn resolve_user_mls_service_did(&self, account_did: &str) -> Result<String>;
 
     /// Resolve the delivery service allowed to wake `account_did`'s push keys.
     ///
-    /// The DID document's `#atproto_mls` entry decides when present. A
-    /// resolver may fall back to the account's public chat declaration when
-    /// that entry is absent; this default does not.
+    /// Reads the account's `blue.catbird.chat.declaration/self` record first
+    /// when the operator allowlist is configured, enforcing that allowlist.
+    /// Falls back to the deprecated DID-document `#atproto_mls` entry only
+    /// when no declaration exists (or when the allowlist is empty).
     async fn resolve_user_push_delivery_service(
         &self,
         account_did: &str,
@@ -271,19 +281,41 @@ pub trait MlsDsIdentityResolver: Send + Sync {
     ) -> Result<SpaceVerifyingKey>;
 }
 
+/// Failure classification for [`HttpMlsDsIdentityResolver::resolve_user_service_auth_did`].
+///
+/// Separates permanent misses/validation errors from transient upstream outages
+/// so callers never poison negative caches on temporary PLC or PDS failures.
+#[derive(Debug)]
+pub(crate) enum ServiceAuthDidError {
+    Permanent(anyhow::Error),
+    Transient(anyhow::Error),
+}
+
+impl From<ServiceAuthDidError> for anyhow::Error {
+    fn from(error: ServiceAuthDidError) -> Self {
+        match error {
+            ServiceAuthDidError::Permanent(e) | ServiceAuthDidError::Transient(e) => e,
+        }
+    }
+}
+
 /// Production HTTP DID resolver with SSRF validation (`SafeDnsResolver` + `validate_pds_url`)
 /// and bounded TTL key caching.
 pub struct HttpMlsDsIdentityResolver {
     http_client: reqwest::Client,
     plc_directory_url: String,
     ds_key_cache: DashMap<String, (SpaceVerifyingKey, Instant)>,
-    /// DID-document `#atproto_mls` answers. `getServiceAuth` reads this cache,
-    /// so a declaration-sourced answer must never be stored here.
+    /// TTL-bounded cache for `getServiceAuth` (`resolve_user_mls_service_did`).
+    /// Strictly separated from `user_push_ds_cache` because `getServiceAuth`
+    /// accepts any supported user-declared DS DID while push-key binding
+    /// enforces `declaration_allowed_services`.
     user_mls_cache: DashMap<String, (String, Instant)>,
-    /// Chat-declaration answers that passed the allowlist.
-    user_declared_ds_cache: DashMap<String, (String, Instant)>,
-    /// Delivery services a chat declaration may select. Empty: the
-    /// declaration is never read.
+    /// TTL-bounded cache for push-key binding (`resolve_user_push_delivery_service`).
+    /// Stores only answers that passed push allowlist / legacy fallback checks.
+    user_push_ds_cache: DashMap<String, (UserDeliveryService, Instant)>,
+    /// Delivery services a chat declaration may select for push-key binding.
+    /// Empty: push-key binding skips reading declarations and only consults
+    /// legacy DID-document `#atproto_mls`.
     declaration_allowed_services: Vec<String>,
     cache_ttl: Duration,
 }
@@ -337,20 +369,79 @@ impl HttpMlsDsIdentityResolver {
             plc_directory_url: plc_directory_url.into(),
             ds_key_cache: DashMap::new(),
             user_mls_cache: DashMap::new(),
-            user_declared_ds_cache: DashMap::new(),
+            user_push_ds_cache: DashMap::new(),
             declaration_allowed_services: Vec::new(),
             cache_ttl: Duration::from_secs(300),
         }
     }
 
-    /// Lets push-key registration fall back to an account's public
-    /// `blue.catbird.chat.declaration/self` record when its DID document has
-    /// no `#atproto_mls` entry, but only for the delivery services listed
-    /// here. A repo record is easier to change than a DID document, so it may
-    /// only select a service the operator already trusts.
+    /// Configures the delivery-service allowlist for push-key binding via an
+    /// account's public `blue.catbird.chat.declaration/self` record (primary
+    /// source; legacy `#atproto_mls` is consulted only when no declaration
+    /// exists). When `allowed_services` is empty, push-key binding skips
+    /// declaration reads altogether.
     pub fn with_declaration_fallback(mut self, allowed_services: Vec<String>) -> Self {
         self.declaration_allowed_services = allowed_services;
         self
+    }
+
+    /// Resolves `account_did`'s home MLS delivery service for `getServiceAuth`
+    /// audience checks: reads `blue.catbird.chat.declaration/self` first
+    /// (accepting any valid `is_supported_delivery_service_did`), falling back
+    /// to deprecated DID-document `#atproto_mls` only on structured
+    /// `RecordNotFound`. Malformed or unavailable declarations fail closed and
+    /// are never cached.
+    pub(crate) async fn resolve_user_service_auth_did(
+        &self,
+        account_did: &str,
+    ) -> std::result::Result<String, ServiceAuthDidError> {
+        if let Some(entry) = self.user_mls_cache.get(account_did) {
+            if entry.value().1.elapsed() < self.cache_ttl {
+                return Ok(entry.value().0.clone());
+            }
+        }
+        let doc_bytes = self
+            .fetch_did_document(account_did)
+            .await
+            .map_err(|e| match e {
+                DidDocumentFetchError::Permanent(e) => ServiceAuthDidError::Permanent(e),
+                DidDocumentFetchError::Transient(e) => ServiceAuthDidError::Transient(e),
+            })?;
+
+        match self
+            .fetch_declared_delivery_service(&doc_bytes, account_did)
+            .await
+        {
+            Ok(Some(declared)) => {
+                self.user_mls_cache
+                    .insert(account_did.to_string(), (declared.clone(), Instant::now()));
+                return Ok(declared);
+            }
+            Ok(None) => {}
+            Err(DeclarationError::Malformed(why)) => {
+                return Err(ServiceAuthDidError::Permanent(anyhow!(
+                    "chat declaration for {account_did} is invalid: {why}"
+                )));
+            }
+            Err(DeclarationError::Unavailable(why)) => {
+                return Err(ServiceAuthDidError::Transient(anyhow!(
+                    "chat declaration lookup for {account_did} unavailable: {why}"
+                )));
+            }
+        }
+
+        let service_did = extract_user_atproto_mls_service_did(&doc_bytes, account_did)
+            .map_err(ServiceAuthDidError::Permanent)?;
+        tracing::warn!(
+            did = %account_did,
+            delivery_service = %service_did,
+            "Resolved user MLS service DID for getServiceAuth from deprecated DID-document #atproto_mls fallback; account should publish blue.catbird.chat.declaration/self"
+        );
+        self.user_mls_cache.insert(
+            account_did.to_string(),
+            (service_did.clone(), Instant::now()),
+        );
+        Ok(service_did)
     }
 
     /// Reads `account_did`'s chat declaration from the PDS its DID document
@@ -658,41 +749,19 @@ pub fn find_user_atproto_mls_service_did(
 #[async_trait::async_trait]
 impl MlsDsIdentityResolver for HttpMlsDsIdentityResolver {
     async fn resolve_user_mls_service_did(&self, account_did: &str) -> Result<String> {
-        if let Some(entry) = self.user_mls_cache.get(account_did) {
-            if entry.value().1.elapsed() < self.cache_ttl {
-                return Ok(entry.value().0.clone());
-            }
-        }
-        let doc_bytes = self.fetch_did_document(account_did).await?;
-        let service_did = extract_user_atproto_mls_service_did(&doc_bytes, account_did)?;
-        self.user_mls_cache.insert(
-            account_did.to_string(),
-            (service_did.clone(), Instant::now()),
-        );
-        Ok(service_did)
+        self.resolve_user_service_auth_did(account_did)
+            .await
+            .map_err(Into::into)
     }
 
     async fn resolve_user_push_delivery_service(
         &self,
         account_did: &str,
     ) -> std::result::Result<UserDeliveryService, UserDeliveryServiceError> {
-        let fresh = |cache: &DashMap<String, (String, Instant)>| {
-            cache
-                .get(account_did)
-                .filter(|entry| entry.value().1.elapsed() < self.cache_ttl)
-                .map(|entry| entry.value().0.clone())
-        };
-        if let Some(did) = fresh(&self.user_mls_cache) {
-            return Ok(UserDeliveryService {
-                did,
-                source: DeliveryServiceSource::DidDocument,
-            });
-        }
-        if let Some(did) = fresh(&self.user_declared_ds_cache) {
-            return Ok(UserDeliveryService {
-                did,
-                source: DeliveryServiceSource::ChatDeclaration,
-            });
+        if let Some(entry) = self.user_push_ds_cache.get(account_did) {
+            if entry.value().1.elapsed() < self.cache_ttl {
+                return Ok(entry.value().0.clone());
+            }
         }
 
         let doc_bytes = self
@@ -707,39 +776,58 @@ impl MlsDsIdentityResolver for HttpMlsDsIdentityResolver {
                 }
             })?;
 
-        // The DID document decides whenever it has an `#atproto_mls` entry,
-        // usable or not: a repo record must never override it.
+        // Primary: `blue.catbird.chat.declaration/self` whenever declaration
+        // resolution is enabled by a non-empty operator allowlist. Malformed,
+        // unavailable, or disallowed declarations fail closed and never fall
+        // back to a stale DID-document `#atproto_mls` entry.
+        if !self.declaration_allowed_services.is_empty() {
+            match self
+                .fetch_declared_delivery_service(&doc_bytes, account_did)
+                .await
+            {
+                Ok(Some(declared)) => {
+                    if !self.declaration_allowed_services.contains(&declared) {
+                        return Err(UserDeliveryServiceError::NotAllowed(declared));
+                    }
+                    let resolved = UserDeliveryService {
+                        did: declared,
+                        source: DeliveryServiceSource::ChatDeclaration,
+                    };
+                    self.user_push_ds_cache
+                        .insert(account_did.to_string(), (resolved.clone(), Instant::now()));
+                    return Ok(resolved);
+                }
+                Ok(None) => {}
+                Err(DeclarationError::Malformed(why)) => {
+                    return Err(UserDeliveryServiceError::Invalid(why));
+                }
+                Err(DeclarationError::Unavailable(why)) => {
+                    return Err(UserDeliveryServiceError::Unavailable(why));
+                }
+            }
+        }
+
+        // Deprecated legacy fallback: only consulted when no declaration exists
+        // (`RecordNotFound`) or when declaration reads are disabled via an
+        // empty allowlist.
         if let Some(did) = find_user_atproto_mls_service_did(&doc_bytes, account_did)
             .map_err(|e| UserDeliveryServiceError::Invalid(format!("{e:#}")))?
         {
-            self.user_mls_cache
-                .insert(account_did.to_string(), (did.clone(), Instant::now()));
-            return Ok(UserDeliveryService {
+            tracing::warn!(
+                did = %account_did,
+                delivery_service = %did,
+                "Resolved user push delivery service from deprecated DID-document #atproto_mls fallback; account should publish blue.catbird.chat.declaration/self"
+            );
+            let resolved = UserDeliveryService {
                 did,
                 source: DeliveryServiceSource::DidDocument,
-            });
+            };
+            self.user_push_ds_cache
+                .insert(account_did.to_string(), (resolved.clone(), Instant::now()));
+            return Ok(resolved);
         }
 
-        if self.declaration_allowed_services.is_empty() {
-            return Err(UserDeliveryServiceError::NotDeclared);
-        }
-        let declared = self
-            .fetch_declared_delivery_service(&doc_bytes, account_did)
-            .await
-            .map_err(|e| match e {
-                DeclarationError::Malformed(why) => UserDeliveryServiceError::Invalid(why),
-                DeclarationError::Unavailable(why) => UserDeliveryServiceError::Unavailable(why),
-            })?
-            .ok_or(UserDeliveryServiceError::NotDeclared)?;
-        if !self.declaration_allowed_services.contains(&declared) {
-            return Err(UserDeliveryServiceError::NotAllowed(declared));
-        }
-        self.user_declared_ds_cache
-            .insert(account_did.to_string(), (declared.clone(), Instant::now()));
-        Ok(UserDeliveryService {
-            did: declared,
-            source: DeliveryServiceSource::ChatDeclaration,
-        })
+        Err(UserDeliveryServiceError::NotDeclared)
     }
 
     async fn resolve_ds_atproto_key(
@@ -1134,15 +1222,15 @@ fn register_key_resolution_error(error: &UserDeliveryServiceError) -> AppError {
     let invalid = |why: &str| AppError::BadRequest(format!("InvalidMlsServiceDid: {why}"));
     match error {
         UserDeliveryServiceError::NotDeclared => invalid(
-            "account has no #atproto_mls service in its DID document \
-             and no usable blue.catbird.chat.declaration record",
+            "account has no usable blue.catbird.chat.declaration/self record \
+             and no legacy #atproto_mls service in its DID document",
         ),
         UserDeliveryServiceError::Invalid(_) => {
             invalid("account's delivery service entry or chat declaration is malformed")
         }
         UserDeliveryServiceError::NotAllowed(_) => invalid(
-            "the delivery service in the account's chat declaration is not accepted by this \
-             gateway; name it in the DID document #atproto_mls service instead",
+            "the delivery service in the account's blue.catbird.chat.declaration record is not \
+             accepted by this push gateway",
         ),
         UserDeliveryServiceError::Unresolvable(_) => {
             invalid("account's DID document cannot be resolved")
@@ -1206,7 +1294,7 @@ impl PushGatewayService {
         if env_services.is_some() || own_delivery_service_did.is_some() {
             tracing::info!(
                 allowed_delivery_services = ?declaration_services,
-                "Push gateway chat-declaration fallback for accounts without #atproto_mls"
+                "Push gateway blue.catbird.chat.declaration delivery-service allowlist"
             );
         }
         let resolver = Arc::new(

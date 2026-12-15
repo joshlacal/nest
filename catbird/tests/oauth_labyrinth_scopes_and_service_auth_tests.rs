@@ -7,9 +7,11 @@
 //!    holding only retired scopes cannot complete an upgrade without the new ones.
 //! 3. `proxy_xrpc` rejects `atproto-proxy: <did>#atproto_mls` with `403 Forbidden` while keeping
 //!    `400 Bad Request` for malformed/untrusted non-MLS `atproto-proxy` headers.
-//! 4. `GET /xrpc/com.atproto.server.getServiceAuth` permits `aud` matching the user's DID-resolved
-//!    `#atproto_mls` service DID (e.g. `did:web:my-ds.example.org`) for `blue.catbird.chat.*` and
-//!    `blue.catbird.partridge.*`, while rejecting arbitrary unassociated `aud` DIDs and retired
+//! 4. `GET /xrpc/com.atproto.server.getServiceAuth` permits `aud` matching the user's home MLS
+//!    delivery service resolved declaration-first from `blue.catbird.chat.declaration/self` (with
+//!    deprecated DID-document `#atproto_mls` fallback only on `RecordNotFound`) for
+//!    `blue.catbird.chat.*`, `blue.catbird.partridge.*`, and `com.atproto.space.*`, while
+//!    rejecting arbitrary unassociated `aud` DIDs, malformed declarations, and retired
 //!    `blue.catbird.labyrinth.*` lexicons.
 
 use std::collections::HashMap;
@@ -34,7 +36,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::{
-    matchers::{method, path},
+    matchers::{method, path, query_param},
     Mock, MockServer, ResponseTemplate,
 };
 
@@ -648,6 +650,20 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
         .mount(&plc_mock)
         .await;
 
+    // Legacy account has no `blue.catbird.chat.declaration/self` record on its PDS;
+    // structured `RecordNotFound` activates the deprecated DID-document `#atproto_mls` fallback.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(query_param("repo", user_did))
+        .and(query_param("collection", "blue.catbird.chat.declaration"))
+        .and(query_param("rkey", "self"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "RecordNotFound",
+            "message": format!("Could not locate record: at://{user_did}/blue.catbird.chat.declaration/self"),
+        })))
+        .mount(&pds_mock)
+        .await;
+
     Mock::given(method("GET"))
         .and(path("/xrpc/com.atproto.server.getServiceAuth"))
         .respond_with(
@@ -795,6 +811,333 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
     .await
     .expect_err("unassociated service-auth aud must be rejected");
     assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn get_service_auth_prefers_chat_declaration_and_supports_declaration_only_plc_accounts() {
+    let plc_mock = MockServer::start().await;
+    let pds_mock = MockServer::start().await;
+
+    let decl_only_did = "did:plc:simjzkp2kphgi6zutwqxhyzm";
+    let migrated_did = "did:plc:6u6rzv6fk3ga37kgs3tybgdk";
+    let malformed_did = "did:plc:eeeeeeeeeeeeeeeeeeeeeeee";
+
+    // 1. Standard `did:plc` user with ONLY `#atproto_pds` (no `#atproto_mls`) declaring an indie DS.
+    Mock::given(method("GET"))
+        .and(path(format!("/{decl_only_did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": decl_only_did,
+            "verificationMethod": [],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds_mock.uri(),
+            }]
+        })))
+        .mount(&plc_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(query_param("repo", decl_only_did))
+        .and(query_param("collection", "blue.catbird.chat.declaration"))
+        .and(query_param("rkey", "self"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{decl_only_did}/blue.catbird.chat.declaration/self"),
+            "value": {
+                "$type": "blue.catbird.chat.declaration",
+                "createdAt": "2026-12-15T00:00:00.000Z",
+                "allowIncoming": "all",
+                "deliveryService": "did:web:my-ds.example.org",
+                "protocolVersion": "2",
+            }
+        })))
+        .mount(&pds_mock)
+        .await;
+
+    // 2. User with BOTH a valid declaration (`did:web:new-ds.example.org`) and a stale
+    //    DID-doc `#atproto_mls` (`did:web:stale-ds.example.org`).
+    Mock::given(method("GET"))
+        .and(path(format!("/{migrated_did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": migrated_did,
+            "verificationMethod": [],
+            "service": [
+                {
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": pds_mock.uri(),
+                },
+                {
+                    "id": "#atproto_mls",
+                    "type": "AtprotoMLSDeliveryService",
+                    "serviceEndpoint": "https://stale-ds.example.org",
+                }
+            ]
+        })))
+        .mount(&plc_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(query_param("repo", migrated_did))
+        .and(query_param("collection", "blue.catbird.chat.declaration"))
+        .and(query_param("rkey", "self"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{migrated_did}/blue.catbird.chat.declaration/self"),
+            "value": {
+                "$type": "blue.catbird.chat.declaration",
+                "createdAt": "2026-12-15T00:00:00.000Z",
+                "allowIncoming": "all",
+                "deliveryService": "did:web:new-ds.example.org",
+                "protocolVersion": "2",
+            }
+        })))
+        .mount(&pds_mock)
+        .await;
+
+    // 3. User with a malformed declaration AND a valid DID-doc `#atproto_mls` — must fail closed.
+    Mock::given(method("GET"))
+        .and(path(format!("/{malformed_did}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": malformed_did,
+            "verificationMethod": [],
+            "service": [
+                {
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": pds_mock.uri(),
+                },
+                {
+                    "id": "#atproto_mls",
+                    "type": "AtprotoMLSDeliveryService",
+                    "serviceEndpoint": "https://stale-ds.example.org",
+                }
+            ]
+        })))
+        .mount(&plc_mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(query_param("repo", malformed_did))
+        .and(query_param("collection", "blue.catbird.chat.declaration"))
+        .and(query_param("rkey", "self"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{malformed_did}/blue.catbird.chat.declaration/self"),
+            "value": {
+                "$type": "blue.catbird.chat.declaration",
+                "createdAt": "2026-12-15T00:00:00.000Z",
+                "allowIncoming": "all",
+                "deliveryService": "https://not-a-did.example.org",
+                "protocolVersion": "2",
+            }
+        })))
+        .mount(&pds_mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.server.getServiceAuth"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(json!({ "token": "declaration-ds-jwt-456" })),
+        )
+        .mount(&pds_mock)
+        .await;
+
+    let db_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://localhost:5432/postgres".to_string());
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db_url)
+        .await
+        .expect("connect to local postgres");
+
+    let mut config = AppConfig::test_default();
+    config.push.service_did = Some("did:web:api.catbird.blue".into());
+    // Push allowlist is restricted to Catbird's own DS; `getServiceAuth` must still
+    // accept the user's indie declared DS without poisoning push allowlist checks.
+    let resolver = Arc::new(
+        HttpMlsDsIdentityResolver::new(
+            catbird::services::build_hardened_raw_http_client().expect("hardened client"),
+            plc_mock.uri(),
+        )
+        .with_declaration_fallback(vec!["did:web:chat.catbird.blue".to_string()]),
+    );
+    let gw_config =
+        PushGatewayConfig::from_push_and_server_config(&config.push, "https://api.catbird.blue")
+            .expect("push gateway config");
+    let live_transport = Arc::new(
+        catbird::services::push::gateway::LivePushGatewayTransport::from_config(
+            &config.push.apns,
+            &config.push.fcm,
+            reqwest::Client::new(),
+        )
+        .unwrap(),
+    );
+    let gateway = Arc::new(PushGatewayService::new(
+        pool.clone(),
+        gw_config,
+        resolver,
+        live_transport,
+    ));
+    let push_services = PushServices::new(pool.clone(), config.push.clone())
+        .unwrap()
+        .with_gateway(gateway);
+
+    let redis = test_redis_manager().await;
+    let state = Arc::new(AppState {
+        config: Arc::new(config),
+        http_client: reqwest::Client::new(),
+        raw_http_client: catbird::services::build_hardened_raw_http_client()
+            .expect("hardened client"),
+        redis,
+        push_db: Some(pool),
+        key_store: None,
+        oauth_client: None,
+        catmos_oauth_client: None,
+        catmos_oauth_scopes: vec![],
+        catmos_oauth_upgrade_scopes: vec![],
+        trusted_proxies: vec![],
+        auth_store: None,
+        push: Some(Arc::new(push_services)),
+        dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
+        session_encryption_key: Some([0x5Au8; 32]),
+        active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
+        session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+    });
+
+    let make_session = |did: &str| CatbirdSession {
+        id: Uuid::new_v4(),
+        did: did.into(),
+        handle: "alice.bsky.social".into(),
+        pds_url: pds_mock.uri(),
+        access_token: "mock-access".into(),
+        refresh_token: "mock-refresh".into(),
+        scopes: vec!["atproto".into()],
+        access_token_expires_at: Utc::now() + chrono::Duration::hours(1),
+        created_at: Utc::now(),
+        last_used_at: Utc::now(),
+        granted_scopes: vec!["atproto".into()],
+    };
+    let dpop = test_dpop_data();
+
+    // A) Declaration-only `did:plc` user succeeds for their indie DS (bare DID and `#atproto_mls`)
+    //    across allowed MLS/Partridge/Space LXMs.
+    let decl_session = make_session(decl_only_did);
+    for (aud, lxm) in [
+        ("did:web:my-ds.example.org", "blue.catbird.chat.submitFrame"),
+        (
+            "did:web:my-ds.example.org%23atproto_mls",
+            "blue.catbird.chat.getConversations",
+        ),
+        (
+            "did:web:my-ds.example.org",
+            "blue.catbird.partridge.publishEpochHead",
+        ),
+        ("did:web:my-ds.example.org", "com.atproto.space.getRecord"),
+    ] {
+        let resp = catbird::handlers::atproto::proxy_xrpc(
+            State(state.clone()),
+            Extension(decl_session.clone()),
+            None,
+            Some(Extension(dpop.clone())),
+            Method::GET,
+            Path("com.atproto.server.getServiceAuth".to_string()),
+            RawQuery(Some(format!("aud={aud}&lxm={lxm}"))),
+            HeaderMap::new(),
+            Body::empty(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("declaration-only getServiceAuth ({aud}, {lxm}) must succeed: {e}")
+        });
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Arbitrary/undeclared audience and non-MLS/retired LXMs remain rejected with 400.
+    for query in [
+        "aud=did:web:unassociated.example.org&lxm=blue.catbird.chat.submitFrame",
+        "aud=did:web:my-ds.example.org&lxm=blue.catbird.labyrinth.publishEpochHead",
+        "aud=did:web:my-ds.example.org&lxm=app.bsky.feed.getTimeline",
+    ] {
+        let err = catbird::handlers::atproto::proxy_xrpc(
+            State(state.clone()),
+            Extension(decl_session.clone()),
+            None,
+            Some(Extension(dpop.clone())),
+            Method::GET,
+            Path("com.atproto.server.getServiceAuth".to_string()),
+            RawQuery(Some(query.into())),
+            HeaderMap::new(),
+            Body::empty(),
+        )
+        .await
+        .expect_err("unauthorized aud or lxm must be rejected");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
+
+    // B) When both declaration and stale DID-doc `#atproto_mls` exist, declaration wins!
+    let migrated_session = make_session(migrated_did);
+    let ok_new = catbird::handlers::atproto::proxy_xrpc(
+        State(state.clone()),
+        Extension(migrated_session.clone()),
+        None,
+        Some(Extension(dpop.clone())),
+        Method::GET,
+        Path("com.atproto.server.getServiceAuth".to_string()),
+        RawQuery(Some(
+            "aud=did:web:new-ds.example.org&lxm=blue.catbird.chat.submitFrame".into(),
+        )),
+        HeaderMap::new(),
+        Body::empty(),
+    )
+    .await
+    .expect("declaration DS must win over stale DID-doc #atproto_mls");
+    assert_eq!(ok_new.status(), StatusCode::OK);
+
+    let err_stale = catbird::handlers::atproto::proxy_xrpc(
+        State(state.clone()),
+        Extension(migrated_session),
+        None,
+        Some(Extension(dpop.clone())),
+        Method::GET,
+        Path("com.atproto.server.getServiceAuth".to_string()),
+        RawQuery(Some(
+            "aud=did:web:stale-ds.example.org&lxm=blue.catbird.chat.submitFrame".into(),
+        )),
+        HeaderMap::new(),
+        Body::empty(),
+    )
+    .await
+    .expect_err("stale DID-doc #atproto_mls must be rejected when declaration supersedes it");
+    assert_eq!(err_stale.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // C) Malformed declaration fails closed — never falls back to DID-doc `#atproto_mls`.
+    let malformed_session = make_session(malformed_did);
+    let err_malformed = catbird::handlers::atproto::proxy_xrpc(
+        State(state),
+        Extension(malformed_session),
+        None,
+        Some(Extension(dpop)),
+        Method::GET,
+        Path("com.atproto.server.getServiceAuth".to_string()),
+        RawQuery(Some(
+            "aud=did:web:stale-ds.example.org&lxm=blue.catbird.chat.submitFrame".into(),
+        )),
+        HeaderMap::new(),
+        Body::empty(),
+    )
+    .await
+    .expect_err("malformed declaration must fail closed without falling back to #atproto_mls");
+    assert_eq!(
+        err_malformed.into_response().status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
