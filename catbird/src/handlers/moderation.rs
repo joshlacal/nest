@@ -472,7 +472,7 @@ pub fn parse_and_validate_create_report_input(
     })
 }
 
-/// Defense-in-depth leak guard: detects private Catbird Circle / Labyrinth / MLS chat identifiers
+/// Defense-in-depth leak guard: detects private Catbird Circle / Partridge / MLS chat identifiers
 /// so a report missing `atproto-proxy: did:web:api.catbird.blue#atproto_labeler` can never leak
 /// private Circle URIs or MLS chat metadata to a third-party labeler.
 pub fn is_private_catbird_moderation_payload(raw_body: &[u8]) -> bool {
@@ -491,7 +491,7 @@ pub fn is_private_catbird_moderation_payload(raw_body: &[u8]) -> bool {
             if t.starts_with("blue.catbird.circle.")
                 || t.starts_with("blue.catbird.chat.")
                 || t.starts_with("blue.catbird.mlsChat.")
-                || t.starts_with("blue.catbird.labyrinth.")
+                || t.starts_with("blue.catbird.partridge.")
             {
                 return true;
             }
@@ -500,7 +500,7 @@ pub fn is_private_catbird_moderation_payload(raw_body: &[u8]) -> bool {
             if uri.contains("/blue.catbird.circle.")
                 || uri.contains("/blue.catbird.chat.")
                 || uri.contains("/blue.catbird.mlsChat.")
-                || uri.contains("/blue.catbird.labyrinth.")
+                || uri.contains("/blue.catbird.partridge.")
                 || uri.contains("?space=")
             {
                 return true;
@@ -1086,6 +1086,16 @@ mod tests {
         .expect_err("private Circle report aimed at Bluesky labeler must be refused");
         assert!(matches!(err, AppError::BadRequest(_)));
         assert!(pds.received_requests().await.unwrap().is_empty());
+
+        let partridge_subject = serde_json::to_vec(&json!({
+            "subject": {
+                "$type": "com.atproto.repo.strongRef",
+                "uri": "at://did:plc:authorbbbb2222cccc333344/blue.catbird.partridge.mailboxKeys/self",
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            }
+        }))
+        .unwrap();
+        assert!(is_private_catbird_moderation_payload(&partridge_subject));
     }
 
     #[tokio::test]

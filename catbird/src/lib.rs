@@ -3,6 +3,7 @@
 //! This module exposes the core components of the Catbird Gateway for use in tests
 //! and other contexts.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![allow(
     clippy::too_many_arguments,
     clippy::doc_markdown,

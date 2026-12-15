@@ -41,12 +41,11 @@ pub const ALLOWED_UPGRADE_SCOPES: &[&str] = &[
     crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE,
     crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE,
     crate::models::oauth_upgrade::BLOB_ALL_SCOPE,
-    crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE,
     crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE,
     crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
-    crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE,
-    crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
-    crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE,
     crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
 ];
 
@@ -358,23 +357,23 @@ pub(crate) fn verify_upgrade_scope_coverage(
 
 fn known_space_lexicon_collections(space_nsid: &str) -> Option<&'static [&'static str]> {
     match space_nsid {
-        "blue.catbird.labyrinth.mailbox" => Some(&[
-            "blue.catbird.labyrinth.attachmentManifest",
-            "blue.catbird.labyrinth.circleOwnerState",
-            "blue.catbird.labyrinth.device",
-            "blue.catbird.labyrinth.epoch",
-            "blue.catbird.labyrinth.epochMember",
-            "blue.catbird.labyrinth.inviteLinkSecret",
-            "blue.catbird.labyrinth.otcSession",
-            "blue.catbird.labyrinth.ownerBatch",
-            "blue.catbird.labyrinth.readState",
-            "blue.catbird.labyrinth.virtualDevice",
+        "blue.catbird.partridge.mailbox" => Some(&[
+            "blue.catbird.partridge.attachmentManifest",
+            "blue.catbird.partridge.circleOwnerState",
+            "blue.catbird.partridge.device",
+            "blue.catbird.partridge.epoch",
+            "blue.catbird.partridge.epochMember",
+            "blue.catbird.partridge.inviteLinkSecret",
+            "blue.catbird.partridge.otcSession",
+            "blue.catbird.partridge.ownerBatch",
+            "blue.catbird.partridge.readState",
+            "blue.catbird.partridge.virtualDevice",
         ]),
-        "blue.catbird.labyrinth.conversation" => Some(&[
-            "blue.catbird.labyrinth.attachmentManifest",
-            "blue.catbird.labyrinth.authorRedaction",
-            "blue.catbird.labyrinth.batch",
-            "blue.catbird.labyrinth.mek",
+        "blue.catbird.partridge.conversation" => Some(&[
+            "blue.catbird.partridge.attachmentManifest",
+            "blue.catbird.partridge.authorRedaction",
+            "blue.catbird.partridge.batch",
+            "blue.catbird.partridge.mek",
         ]),
         "blue.catbird.circle" => Some(&[
             "app.bsky.feed.like",
@@ -3070,11 +3069,11 @@ mod reference_space_default_tests {
 
     const DID: &str = "did:plc:6u6rzv6fk3ga37kgs3tybgdk";
     const COLLECTIONS: &str =
-        "collection=blue.catbird.labyrinth.device&collection=blue.catbird.labyrinth.epoch";
+        "collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch";
 
     fn requested() -> Scope {
         let raw = format!(
-            "space:blue.catbird.labyrinth.mailbox?action=create&action=delete&action=read&action=update&{COLLECTIONS}&manage=create&manage=delete"
+            "space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&{COLLECTIONS}&manage=create&manage=delete"
         );
         Scope::parse(&raw).expect("requested scope")
     }
@@ -3082,7 +3081,7 @@ mod reference_space_default_tests {
     /// What the reference server (and Swan) writes back for `requested()`: the account DID
     /// as authority, and no `action` because the actions are the default set.
     fn server_written(did: &str) -> String {
-        format!("space:blue.catbird.labyrinth.mailbox?authority={did}&{COLLECTIONS}&manage=create&manage=delete")
+        format!("space:blue.catbird.partridge.mailbox?authority={did}&{COLLECTIONS}&manage=create&manage=delete")
     }
 
     #[test]
@@ -3120,7 +3119,7 @@ mod reference_space_default_tests {
 
     #[test]
     fn stated_actions_are_left_as_stated() {
-        let raw = format!("space:blue.catbird.labyrinth.mailbox?action=read_self&authority={DID}&{COLLECTIONS}&manage=create");
+        let raw = format!("space:blue.catbird.partridge.mailbox?action=read_self&authority={DID}&{COLLECTIONS}&manage=create");
         let granted = parse_server_scope(&raw).expect("granted scope");
         assert!(!space_scope_matches_lexicon_expansion(
             &requested(),
@@ -3235,61 +3234,44 @@ mod granular_permission_set_upgrade_tests {
             .expect("verbatim include grants must pass coverage");
     }
 
-    /// Both mailbox spellings are registered while clients built before the invite-link
-    /// change are still in use. Each must plan and verify from every session state, and
-    /// neither may be swapped for the other: clients compare granted scopes by exact string.
+    /// Clean-slate Partridge mailbox scope must include `inviteLinkSecret`; a narrower grant
+    /// omitting `inviteLinkSecret` or using retired `blue.catbird.labyrinth.*` never satisfies it.
     #[test]
-    fn both_mailbox_scope_forms_upgrade_from_every_session_state() {
-        const NEW: &str = crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE;
-        const OLD: &str =
-            crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS;
+    fn partridge_mailbox_scope_upgrades_cleanly_and_rejects_narrower_grants() {
+        const MAILBOX: &str = crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE;
+        let without_invite_links =
+            MAILBOX.replace("&collection=blue.catbird.partridge.inviteLinkSecret", "");
         let max_scopes = crate::config::default_max_scopes();
         let base = crate::config::default_initial_scopes();
 
-        let held_states: [&[&str]; 4] = [&[], &[OLD], &[NEW], &[OLD, NEW]];
-        for held in held_states {
-            for wanted in [OLD, NEW] {
-                let mut current = base.clone();
-                current.extend(held.iter().map(|s| s.to_string()));
-                let planned = plan_upgrade_requested_scopes(
-                    &current,
-                    Some(&current),
-                    &max_scopes,
-                    &[wanted.to_string()],
-                    DID,
-                )
-                .unwrap_or_else(|e| panic!("plan held={held:?} wanted={wanted}: {e:?}"));
+        for held in [&[][..], &[MAILBOX][..]] {
+            let mut current = base.clone();
+            current.extend(held.iter().map(|s| s.to_string()));
+            let planned = plan_upgrade_requested_scopes(
+                &current,
+                Some(&current),
+                &max_scopes,
+                &[MAILBOX.to_string()],
+                DID,
+            )
+            .unwrap_or_else(|e| panic!("plan held={held:?}: {e:?}"));
 
-                // The wanted spelling and every held spelling are requested byte-exact, once.
-                for expected in held.iter().copied().chain([wanted]) {
-                    assert_eq!(
-                        planned.iter().filter(|s| s.as_str() == expected).count(),
-                        1,
-                        "held={held:?} wanted={wanted} planned={planned:?}"
-                    );
-                }
-                // Nothing the caller neither holds nor asked for is added.
-                for other in [OLD, NEW] {
-                    if other != wanted && !held.contains(&other) {
-                        assert!(
-                            !planned.iter().any(|s| s == other),
-                            "held={held:?} wanted={wanted} must not request {other}"
-                        );
-                    }
-                }
+            assert_eq!(
+                planned.iter().filter(|s| s.as_str() == MAILBOX).count(),
+                1,
+                "held={held:?} planned={planned:?}"
+            );
 
-                let parsed_req: Vec<Scope> =
-                    planned.iter().map(|s| Scope::parse(s).unwrap()).collect();
-                verify_upgrade_scope_coverage(&parsed_req, &parse_all(&planned), DID)
-                    .unwrap_or_else(|e| panic!("verify held={held:?} wanted={wanted}: {e:?}"));
-            }
+            let parsed_req: Vec<Scope> = planned.iter().map(|s| Scope::parse(s).unwrap()).collect();
+            verify_upgrade_scope_coverage(&parsed_req, &parse_all(&planned), DID)
+                .unwrap_or_else(|e| panic!("verify held={held:?}: {e:?}"));
         }
 
-        // A grant of the previous form never satisfies a request for the invite-link form.
+        // A grant omitting `inviteLinkSecret` never satisfies the Partridge mailbox scope.
         let mut requested = base.clone();
-        requested.push(NEW.to_string());
+        requested.push(MAILBOX.to_string());
         let mut granted = base.clone();
-        granted.push(OLD.to_string());
+        granted.push(without_invite_links);
         let parsed_req: Vec<Scope> = requested.iter().map(|s| Scope::parse(s).unwrap()).collect();
         assert!(verify_upgrade_scope_coverage(&parsed_req, &parse_all(&granted), DID).is_err());
     }

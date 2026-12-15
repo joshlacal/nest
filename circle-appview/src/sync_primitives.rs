@@ -134,7 +134,11 @@ mod imp {
         mutex: &'a AsyncMutex<T>,
     }
 
+    // SAFETY: Transferring exclusive permit ownership to another thread only allows accessing
+    // `T` on the destination thread (`T: Send`) and releasing `BatchSemaphore` (`Sync`).
     unsafe impl<T: Send> Send for AsyncMutexGuard<'_, T> {}
+    // SAFETY: Shared references `&AsyncMutexGuard<'_, T>` only expose `&T` via `Deref`,
+    // which is sound across threads whenever `T: Sync`.
     unsafe impl<T: Sync> Sync for AsyncMutexGuard<'_, T> {}
 
     impl<T> Deref for AsyncMutexGuard<'_, T> {
@@ -162,7 +166,10 @@ mod imp {
         mutex: Arc<AsyncMutex<T>>,
     }
 
+    // SAFETY: `OwnedMutexGuard<T>` carries exclusive access to `data` (`T: Send`) plus an `Arc`
+    // to `AsyncMutex<T>` (whose `sem` is `Sync` and `data` is `T: Send`).
     unsafe impl<T: Send> Send for OwnedMutexGuard<T> {}
+    // SAFETY: `&OwnedMutexGuard<T>` exposes only `&T` via `Deref`, which is thread-safe when `T: Sync`.
     unsafe impl<T: Sync> Sync for OwnedMutexGuard<T> {}
 
     impl<T> Deref for OwnedMutexGuard<T> {
@@ -233,7 +240,10 @@ mod imp {
         lock: &'a AsyncRwLock<T>,
     }
 
+    // SAFETY: Moving a read guard across threads only exposes `&T` (never `&mut T` or dropping `T`),
+    // which is sound when `T: Sync`, and releases 1 permit on `BatchSemaphore` (`Sync`).
     unsafe impl<T: Sync> Send for AsyncRwLockReadGuard<'_, T> {}
+    // SAFETY: Sharing `&AsyncRwLockReadGuard<'_, T>` across threads only exposes `&T` (`T: Sync`).
     unsafe impl<T: Sync> Sync for AsyncRwLockReadGuard<'_, T> {}
 
     impl<T> Deref for AsyncRwLockReadGuard<'_, T> {
@@ -254,7 +264,11 @@ mod imp {
         lock: &'a AsyncRwLock<T>,
     }
 
+    // SAFETY: Holding all `MAX_RWLOCK_READERS` permits guarantees zero concurrent readers or
+    // writers exist, so moving exclusive `&mut T` access across threads only requires `T: Send`
+    // plus `BatchSemaphore: Sync` on drop.
     unsafe impl<T: Send> Send for AsyncRwLockWriteGuard<'_, T> {}
+    // SAFETY: Sharing `&AsyncRwLockWriteGuard<'_, T>` only exposes `&T` (`T: Sync`).
     unsafe impl<T: Sync> Sync for AsyncRwLockWriteGuard<'_, T> {}
 
     impl<T> Deref for AsyncRwLockWriteGuard<'_, T> {

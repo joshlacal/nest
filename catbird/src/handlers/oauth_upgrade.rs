@@ -267,8 +267,9 @@ pub async fn upgrade_start(
     let oauth_profile = state.session_oauth_profile(&session.did, &session_id).await;
     let registered_max_scopes: Vec<String> =
         if matches!(oauth_profile.trim(), "catmos" | "catmos-web") {
-            // The upgrade ceiling, not the sign-in list: catmos sign-in stays
-            // narrow, while an upgrade may reach the encrypted-chat scopes.
+            // The upgrade ceiling, not the narrow base sign-in list: catmos sign-in stays
+            // narrow on non-Spaces servers, bundles encrypted-chat scopes upfront on Spaces
+            // servers, and upgrades may reach this ceiling.
             state.catmos_oauth_upgrade_scopes.clone()
         } else {
             state.config.oauth.max_scopes.clone()
@@ -579,8 +580,6 @@ mod tests {
     use super::*;
     use crate::models::oauth_upgrade::*;
 
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct EnvVarGuard<'a> {
         _lock: std::sync::MutexGuard<'a, ()>,
         key: &'static str,
@@ -589,7 +588,9 @@ mod tests {
 
     impl<'a> EnvVarGuard<'a> {
         fn new(key: &'static str) -> Self {
-            let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = crate::config::tests::TEST_ENV_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let original = std::env::var_os(key);
             Self {
                 _lock: lock,
@@ -599,12 +600,14 @@ mod tests {
         }
 
         fn set(&self, value: &str) {
+            // SAFETY: `self._lock` holds crate-wide `TEST_ENV_MUTEX`, serializing env mutation.
             unsafe {
                 std::env::set_var(self.key, value);
             }
         }
 
         fn remove(&self) {
+            // SAFETY: `self._lock` holds crate-wide `TEST_ENV_MUTEX`, serializing env mutation.
             unsafe {
                 std::env::remove_var(self.key);
             }
@@ -613,6 +616,7 @@ mod tests {
 
     impl<'a> Drop for EnvVarGuard<'a> {
         fn drop(&mut self) {
+            // SAFETY: `self._lock` holds crate-wide `TEST_ENV_MUTEX` throughout `Drop::drop`.
             match &self.original {
                 Some(val) => unsafe { std::env::set_var(self.key, val) },
                 None => unsafe { std::env::remove_var(self.key) },
@@ -631,12 +635,11 @@ mod tests {
                 crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE,
                 crate::models::oauth_upgrade::CIRCLE_ENCRYPTED_SPACE_SCOPE,
                 crate::models::oauth_upgrade::BLOB_ALL_SCOPE,
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_KEYS_REPO_SCOPE,
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_KEYS_REPO_SCOPE,
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REPO_SCOPE,
                 crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE,
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE,
-                crate::models::oauth_upgrade::LABYRINTH_MAILBOX_SPACE_SCOPE_BEFORE_INVITE_LINKS,
-                crate::models::oauth_upgrade::LABYRINTH_CONVERSATION_SPACE_SCOPE,
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE,
+                crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE,
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
             ]
         );

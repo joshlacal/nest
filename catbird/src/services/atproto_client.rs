@@ -1084,7 +1084,6 @@ pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut Heade
                 | "accept-signature"
                 | "atproto-space-credential"
                 | "atproto-space-audience"
-                | "atproto-space-want-mac"
                 | "signature-input"
                 | "signature"
                 | "x-atproto-bsky-topics"

@@ -92,6 +92,14 @@
         "revoked"
       ]
     },
+    "deviceVerificationTier": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "unattested"
+      ],
+      "description": "Device trust tier. 'verified' is assigned to the first local device, sibling-approved devices (approveDevice), and recovery-promoted devices presenting a valid promotionSig. 'unattested' is assigned to unproven fresh-start genesis devices; unattested devices may participate in new conversations after their deny window but may never auto-enter existing groups via leaf recovery."
+    },
     "packageStatus": {
       "type": "string",
       "enum": [
@@ -174,6 +182,90 @@
         "joinAdd"
       ],
       "description": "add and replace are exact-coordinate recoveries bound to boundCoordinate with min(receivedAt + 300s, not_after) expiry. joinAdd is a generation-scoped initial-join recovery created by open invite-link redemption or admin join-request approval, bound to (conversationId, boundGeneration) with min(receivedAt + 7 days, not_after) expiry, and is not superseded by sibling stateVersion or epoch increments within the same generation."
+    },
+    "siblingLeafApproval": {
+      "type": "object",
+      "description": "Cryptographic admission proof signed by an existing MLS leaf of requesterDid currently in the conversation's ratchet tree (produced during approveDevice or QR device pairing). Signature is 64-byte Ed25519 under approverSigningPublicKey over domain 'CATBIRD-CHAT-SIBLING-LEAF-APPROVAL-V1\\0' binding (requesterDid, requesterDeviceId, requesterSigningPublicKey, requesterAuthGeneration, approverDeviceId, issuedAt).",
+      "required": [
+        "approverDeviceId",
+        "approverKeyId",
+        "approverSigningPublicKey",
+        "requesterDeviceId",
+        "requesterSigningPublicKey",
+        "requesterAuthGeneration",
+        "issuedAt",
+        "signature"
+      ],
+      "properties": {
+        "approverDeviceId": {
+          "type": "ref",
+          "ref": "#deviceId"
+        },
+        "approverKeyId": {
+          "type": "ref",
+          "ref": "#keyId"
+        },
+        "approverSigningPublicKey": {
+          "type": "bytes",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "requesterDeviceId": {
+          "type": "ref",
+          "ref": "#deviceId"
+        },
+        "requesterSigningPublicKey": {
+          "type": "bytes",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "requesterAuthGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "issuedAt": {
+          "type": "ref",
+          "ref": "#canonicalDatetime"
+        },
+        "signature": {
+          "type": "bytes",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      }
+    },
+    "recoveryChainProof": {
+      "type": "object",
+      "description": "Cryptographic admission proof carrying a verified non-genesis Partridge promotionSig signed by requesterDid's Partridge epoch signing key over 'PARTRIDGE-PROMOTE-V1:' || did || ':' || device_id || ':' || caller_signing_key(32) || head(32). Fulfillers verify promotionSig against requesterDid's CARv1-verified blue.catbird.partridge.mailboxKeys epoch chain.",
+      "required": [
+        "epochNumber",
+        "epochHead",
+        "promotionSig"
+      ],
+      "properties": {
+        "epochNumber": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
+        "epochHead": {
+          "type": "bytes",
+          "minLength": 32,
+          "maxLength": 32
+        },
+        "promotionSig": {
+          "type": "bytes",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "mailboxKeysProof": {
+          "type": "bytes",
+          "minLength": 1,
+          "maxLength": 65536,
+          "description": "Optional inline CARv1 repository inclusion proof for blue.catbird.partridge.mailboxKeys."
+        }
+      }
     },
     "leafOrigin": {
       "type": "string",
@@ -619,7 +711,8 @@
         "createdAt",
         "updatedAt",
         "availablePackageCount",
-        "reservedPackageCount"
+        "reservedPackageCount",
+        "verificationTier"
       ],
       "properties": {
         "deviceId": {
@@ -674,6 +767,10 @@
         "dormantAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "verificationTier": {
+          "type": "ref",
+          "ref": "#deviceVerificationTier"
         }
       },
       "description": "availablePackageCount plus reservedPackageCount is at most 1000 live nonterminal KeyPackages for this device."
@@ -725,6 +822,10 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 1000
+        },
+        "verificationTier": {
+          "type": "ref",
+          "ref": "#deviceVerificationTier"
         }
       }
     },
@@ -808,14 +909,14 @@
           "minimum": 0,
           "maximum": 20
         },
-        "labyrinthHead": {
+        "partridgeHead": {
           "type": "ref",
-          "ref": "#labyrinthHead"
+          "ref": "#partridgeHead"
         }
       },
       "description": "Pending participants have leafCount zero and immutable invitationProvenance. A group pending participant is member; the sole direct pending invitee is admin but has no authority until active. The active creator lacks provenance; accepted participants retain it for audit and exact replay."
     },
-    "labyrinthHead": {
+    "partridgeHead": {
       "type": "object",
       "required": [
         "epochNumber",
@@ -838,7 +939,7 @@
           "maxLength": 128
         }
       },
-      "description": "The participant's latest Labyrinth epoch head in the mls-ds head directory (blue.catbird.labyrinth.getEpochHead serves the full record). attestationKeyId is the chat device keyId whose key attested the head. Absent when the participant has published no head."
+      "description": "The participant's latest Partridge epoch head in the mls-ds head directory (blue.catbird.partridge.getEpochHead serves the full record). attestationKeyId is the chat device keyId whose key attested the head. Absent when the participant has published no head."
     },
     "deviceLeaf": {
       "type": "object",
@@ -3798,6 +3899,15 @@
         "signedAt": {
           "type": "ref",
           "ref": "#canonicalDatetime"
+        },
+        "admissionProof": {
+          "type": "union",
+          "refs": [
+            "#siblingLeafApproval",
+            "#recoveryChainProof"
+          ],
+          "closed": true,
+          "description": "Cryptographic admission certificate required when recoveryKind is 'add'. Carries either a siblingLeafApproval signed by an existing same-DID MLS leaf or a recoveryChainProof carrying a verified Partridge promotionSig."
         }
       },
       "description": "The requester must be a registered device of an active current participant; pending participants must first use acceptConversation. At most one request/reservation is open for exact (conversationId,generation,actorDid,actorDeviceId): exact replay is idempotent and a changed concurrent request rejects LeafRecoveryAlreadyOpen. Every coordinate-changing transaction supersedes and releases every open request at its prior coordinate. Relationship block policy is rechecked under lock before reserving. add requires actorDeviceId to be absent from the prior MLS tree. replace requires actorDeviceId to identify its exact existing prior leaf; fulfillment removes and re-adds that same (actorDid, actorDeviceId) using the request-bound package. A poisoned honest client can sign replace outside MLS with a fresh package; poison is not server-visible and structural Commit validation cannot prove decryptability."
@@ -4009,6 +4119,15 @@
           "type": "ref",
           "ref": "#operationId",
           "description": "Present iff this joinAdd recovery was promoted from an approvalRequired join request via resolveJoinRequest(approve)."
+        },
+        "admissionProof": {
+          "type": "union",
+          "refs": [
+            "#siblingLeafApproval",
+            "#recoveryChainProof"
+          ],
+          "closed": true,
+          "description": "Requester's admission certificate copied from signedRequest.body.admissionProof when recoveryKind is 'add'. Fulfillers MUST verify it matches signedRequest.body.admissionProof and verifies cryptographically before committing an Add."
         }
       }
     },
@@ -5711,7 +5830,7 @@
     },
     "sequencerReceipt": {
       "type": "object",
-      "description": "[I13] Sequencer receipt signed by {sequencerDid}#mls-receipt-1 binding live MLS applicationAad.archiveCommitment to Labyrinth history.",
+      "description": "[I13] Sequencer receipt signed by {sequencerDid}#mls-receipt-1 binding live MLS applicationAad.archiveCommitment to Partridge history.",
       "required": [
         "conversationId",
         "generation",
@@ -6412,7 +6531,7 @@
     },
     "accountDeletionActorWrite": {
       "type": "object",
-      "description": "Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon. The signed request with which a device of deletedDid called blue.catbird.labyrinth.deleteAccountData. writeBody is the exact labyrinthWriteBody JSON bytes the device sent, {operationId, actorDeviceId, endpointNsid, payloadSha256, signedAt}, never re-encoded. payloadBytes is the exact HTTP JSON body whose SHA-256 equals writeBody.payloadSha256; readers parse it as an empty object and do not trust only the hash. signature is the device's 64-byte Ed25519 signature over UTF8(CATBIRD-LABYRINTH-WRITE\\0) followed by writeBody. endpointNsid is blue.catbird.labyrinth.deleteAccountData, actorDeviceId names the signing device of deletedDid, and signedAt is the device-signed deletion instant. Every direct, relayed and mirrored copy of the entry carries the same bytes. Historical entries without payloadBytes decode but do not meet the client deletion-proof gate.",
+      "description": "Private Catbird surface (blue.catbird.*), not an ATProto or community-ratified lexicon. The signed request with which a device of deletedDid called blue.catbird.partridge.deleteAccountData. writeBody is the exact partridgeWriteBody JSON bytes the device sent, {operationId, actorDeviceId, endpointNsid, payloadSha256, signedAt}, never re-encoded. payloadBytes is the exact HTTP JSON body whose SHA-256 equals writeBody.payloadSha256; readers parse it as an empty object and do not trust only the hash. signature is the device's 64-byte Ed25519 signature over UTF8(CATBIRD-PARTRIDGE-WRITE\\0) followed by writeBody. endpointNsid is blue.catbird.partridge.deleteAccountData, actorDeviceId names the signing device of deletedDid, and signedAt is the device-signed deletion instant. Every direct, relayed and mirrored copy of the entry carries the same bytes. Historical entries without payloadBytes decode but do not meet the client deletion-proof gate.",
       "required": [
         "writeBody",
         "signature"

@@ -53,7 +53,7 @@ pub fn key_record(owner_did: &str, kv: i64) -> Value {
         "reason": "created",
         "recipients": (0..8).map(|_| b64(WRAP_LEN)).collect::<Vec<_>>(),
         "sender": {
-            "$type": "blue.catbird.labyrinth.mek#labyrinthSender",
+            "$type": "blue.catbird.partridge.mek#partridgeSender",
             "did": owner_did,
             "senderEpoch": {
                 "attestation": {"sig": b64(64), "transportPubkey": b64(32)},
