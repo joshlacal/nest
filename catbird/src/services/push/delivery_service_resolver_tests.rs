@@ -115,8 +115,17 @@ fn from_did_document(did: &str) -> UserDeliveryService {
     }
 }
 
+fn record_not_found() -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!({
+        "error": "RecordNotFound",
+        "message": format!(
+            "Could not locate record: at://{ACCOUNT}/blue.catbird.chat.declaration/self"
+        ),
+    }))
+}
+
 #[tokio::test]
-async fn a_did_document_entry_is_used_and_the_declaration_is_never_read() {
+async fn legacy_did_document_entry_is_used_only_when_no_declaration_exists() {
     let world = World::start().await;
     world
         .serve_did_document(json!([
@@ -124,6 +133,7 @@ async fn a_did_document_entry_is_used_and_the_declaration_is_never_read() {
             mls_service(json!("https://mls.bob-home.org"))
         ]))
         .await;
+    world.serve_get_record(record_not_found()).await;
 
     let resolved = world
         .resolver()
@@ -131,7 +141,11 @@ async fn a_did_document_entry_is_used_and_the_declaration_is_never_read() {
         .await;
 
     assert_eq!(resolved, Ok(from_did_document(OTHER_DS)));
-    assert!(world.pds_requests().await.is_empty());
+    assert_eq!(
+        world.pds_requests().await.len(),
+        1,
+        "declaration must be checked before falling back to legacy #atproto_mls"
+    );
 }
 
 #[tokio::test]
@@ -158,7 +172,7 @@ async fn a_declaration_alone_binds_its_delivery_service() {
 }
 
 #[tokio::test]
-async fn when_both_exist_and_disagree_the_did_document_wins() {
+async fn when_both_exist_and_disagree_the_declaration_wins() {
     let world = World::start().await;
     world
         .serve_did_document(json!([
@@ -166,23 +180,104 @@ async fn when_both_exist_and_disagree_the_did_document_wins() {
             mls_service(json!("did:web:mls.bob-home.org#atproto_mls"))
         ]))
         .await;
-    // The declaration names the allowlisted service; it still must not win.
+    // The declaration names the allowlisted service; it must beat the stale DID-doc entry.
     world.serve_get_record(declaration(CATBIRD_DS)).await;
+
+    let resolver = world.resolver();
+    assert_eq!(
+        resolver.resolve_user_push_delivery_service(ACCOUNT).await,
+        Ok(from_declaration(CATBIRD_DS))
+    );
+    assert_eq!(
+        resolver
+            .resolve_user_mls_service_did(ACCOUNT)
+            .await
+            .unwrap(),
+        CATBIRD_DS
+    );
+}
+
+#[tokio::test]
+async fn a_disallowed_declaration_fails_closed_even_when_did_document_is_allowlisted() {
+    let world = World::start().await;
+    world
+        .serve_did_document(json!([
+            world.pds_service(),
+            mls_service(json!("https://chat.catbird.blue"))
+        ]))
+        .await;
+    // Declaration moved off the allowlist; must NOT silently fall back to the stale DID-doc entry.
+    world.serve_get_record(declaration(OTHER_DS)).await;
 
     let resolved = world
         .resolver()
         .resolve_user_push_delivery_service(ACCOUNT)
         .await;
 
-    assert_eq!(resolved, Ok(from_did_document(OTHER_DS)));
-    assert!(
-        world.pds_requests().await.is_empty(),
-        "a DID-document entry must end the lookup before the PDS is asked"
+    assert_eq!(
+        resolved,
+        Err(UserDeliveryServiceError::NotAllowed(OTHER_DS.to_string()))
     );
 }
 
 #[tokio::test]
-async fn a_malformed_did_document_entry_fails_instead_of_falling_back() {
+async fn a_malformed_declaration_fails_closed_instead_of_falling_back_to_did_document() {
+    let world = World::start().await;
+    world
+        .serve_did_document(json!([
+            world.pds_service(),
+            mls_service(json!("https://chat.catbird.blue"))
+        ]))
+        .await;
+    world
+        .serve_get_record(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{ACCOUNT}/blue.catbird.chat.declaration/self"),
+            "value": {
+                "$type": "blue.catbird.chat.declaration",
+                "createdAt": "2026-09-03T08:40:20.910Z",
+                "allowIncoming": "all",
+                "protocolVersion": "2",
+            },
+        })))
+        .await;
+
+    let resolver = world.resolver();
+    let push_resolved = resolver.resolve_user_push_delivery_service(ACCOUNT).await;
+    assert!(
+        matches!(push_resolved, Err(UserDeliveryServiceError::Invalid(_))),
+        "malformed declaration must fail closed on push lookup: {push_resolved:?}"
+    );
+    let auth_resolved = resolver.resolve_user_mls_service_did(ACCOUNT).await;
+    assert!(
+        auth_resolved.is_err(),
+        "malformed declaration must fail closed on getServiceAuth lookup: {auth_resolved:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_did_document_entry_fails_when_no_declaration_exists() {
+    let world = World::start().await;
+    world
+        .serve_did_document(json!([
+            world.pds_service(),
+            mls_service(json!({ "uri": "https://mls.bob-home.org" }))
+        ]))
+        .await;
+    world.serve_get_record(record_not_found()).await;
+
+    let resolved = world
+        .resolver()
+        .resolve_user_push_delivery_service(ACCOUNT)
+        .await;
+
+    assert!(
+        matches!(resolved, Err(UserDeliveryServiceError::Invalid(_))),
+        "{resolved:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_valid_declaration_wins_even_if_stale_did_document_entry_is_malformed() {
     let world = World::start().await;
     world
         .serve_did_document(json!([
@@ -197,11 +292,7 @@ async fn a_malformed_did_document_entry_fails_instead_of_falling_back() {
         .resolve_user_push_delivery_service(ACCOUNT)
         .await;
 
-    assert!(
-        matches!(resolved, Err(UserDeliveryServiceError::Invalid(_))),
-        "{resolved:?}"
-    );
-    assert!(world.pds_requests().await.is_empty());
+    assert_eq!(resolved, Ok(from_declaration(CATBIRD_DS)));
 }
 
 #[tokio::test]
@@ -623,7 +714,7 @@ async fn with_no_allowlist_the_declaration_is_never_read() {
 }
 
 #[tokio::test]
-async fn an_accepted_declaration_is_cached_and_never_reaches_service_auth() {
+async fn accepted_declaration_is_cached_and_service_auth_cache_is_isolated_from_push_allowlist() {
     let world = World::start().await;
     world.serve_did_document(json!([world.pds_service()])).await;
     world.serve_get_record(declaration(CATBIRD_DS)).await;
@@ -637,12 +728,98 @@ async fn an_accepted_declaration_is_cached_and_never_reaches_service_auth() {
     }
     assert_eq!(world.pds_requests().await.len(), 1);
 
-    // `getServiceAuth` decides token audiences with the DID-document lookup.
-    // A declaration must not widen it, even once one has been accepted for push.
-    let for_service_auth = resolver.resolve_user_mls_service_did(ACCOUNT).await;
+    // `getServiceAuth` also reads the declaration and caches it in its own
+    // isolated cache (1 additional PDS request).
+    for _ in 0..3 {
+        assert_eq!(
+            resolver
+                .resolve_user_mls_service_did(ACCOUNT)
+                .await
+                .unwrap(),
+            CATBIRD_DS
+        );
+    }
+    assert_eq!(world.pds_requests().await.len(), 2);
+
+    // Now test an indie DS off the push allowlist: `getServiceAuth` accepts
+    // it, caches it in `user_mls_cache`, and MUST NOT poison push-key
+    // resolution's allowlist enforcement.
+    let indie_world = World::start().await;
+    indie_world
+        .serve_did_document(json!([indie_world.pds_service()]))
+        .await;
+    indie_world.serve_get_record(declaration(OTHER_DS)).await;
+    let indie_resolver = indie_world.resolver(); // allowlist = [CATBIRD_DS] only
+
+    assert_eq!(
+        indie_resolver
+            .resolve_user_mls_service_did(ACCOUNT)
+            .await
+            .unwrap(),
+        OTHER_DS
+    );
+    assert_eq!(
+        indie_resolver
+            .resolve_user_push_delivery_service(ACCOUNT)
+            .await,
+        Err(UserDeliveryServiceError::NotAllowed(OTHER_DS.to_string())),
+        "getServiceAuth cache must never bypass push gateway allowlist"
+    );
+}
+
+#[tokio::test]
+async fn service_auth_falls_back_to_did_doc_only_on_record_not_found_and_does_not_cache_transient_errors(
+) {
+    // 1. No declaration (RecordNotFound) -> falls back to legacy DID-doc `#atproto_mls`.
+    let legacy_world = World::start().await;
+    legacy_world
+        .serve_did_document(json!([
+            legacy_world.pds_service(),
+            mls_service(json!("https://mls.bob-home.org"))
+        ]))
+        .await;
+    legacy_world.serve_get_record(record_not_found()).await;
+    assert_eq!(
+        legacy_world
+            .resolver()
+            .resolve_user_mls_service_did(ACCOUNT)
+            .await
+            .unwrap(),
+        OTHER_DS
+    );
+
+    // 2. Transient 503 on PDS must fail closed (never fall back to `#atproto_mls`)
+    //    and must not poison the cache once the PDS recovers.
+    let transient_world = World::start().await;
+    transient_world
+        .serve_did_document(json!([
+            transient_world.pds_service(),
+            mls_service(json!("https://mls.bob-home.org"))
+        ]))
+        .await;
+    transient_world
+        .serve_get_record(ResponseTemplate::new(503))
+        .await;
+    let resolver = transient_world.resolver();
     assert!(
-        for_service_auth.is_err(),
-        "the DID-document lookup must stay DID-document only, got {for_service_auth:?}"
+        resolver
+            .resolve_user_mls_service_did(ACCOUNT)
+            .await
+            .is_err(),
+        "transient PDS failure must fail closed rather than falling back to stale #atproto_mls"
+    );
+
+    transient_world.pds.reset().await;
+    transient_world
+        .serve_get_record(declaration(CATBIRD_DS))
+        .await;
+    assert_eq!(
+        resolver
+            .resolve_user_mls_service_did(ACCOUNT)
+            .await
+            .unwrap(),
+        CATBIRD_DS,
+        "transient failure must not poison the cache"
     );
 }
 

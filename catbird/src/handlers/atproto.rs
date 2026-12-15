@@ -2128,19 +2128,33 @@ async fn resolve_user_declared_mls_did(state: &AppState, user_did: &str) -> Opti
         state.raw_http_client.clone(),
         plc_url,
     );
-    use crate::services::push::gateway::MlsDsIdentityResolver as _;
-    let resolved = fallback.resolve_user_mls_service_did(user_did).await.ok();
-    CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cache_key, resolved.clone(), now);
-    resolved
+    match fallback.resolve_user_service_auth_did(user_did).await {
+        Ok(did) => {
+            CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                cache_key,
+                Some(did.clone()),
+                now,
+            );
+            Some(did)
+        }
+        Err(crate::services::push::gateway::ServiceAuthDidError::Permanent(_)) => {
+            CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, None, now);
+            None
+        }
+        // Never cache transient PLC/PDS failures into the negative cache.
+        Err(crate::services::push::gateway::ServiceAuthDidError::Transient(_)) => None,
+    }
 }
 
 /// Allows `getServiceAuth` as `GET` for:
 /// 1. Video upload (`VIDEO_SERVICE_AUTH_LXMS` -> `did:web:video.bsky.app`, `com.atproto.repo.uploadBlob` -> session PDS)
 /// 2. MLS / Partridge / Space calls targeting either the configured Catbird `mls-ds` DID
-///    or the user's DID-document `#atproto_mls` service DID (`Spec §6.7, §8.2`).
+///    or the user's home MLS delivery service DID resolved from their
+///    `blue.catbird.chat.declaration/self` record (with deprecated DID-document `#atproto_mls`
+///    fallback only when no declaration exists; see `docs/DECISIONS.md` 2026-12-15).
 async fn validate_client_service_auth_request(
     state: &AppState,
     session: &CatbirdSession,

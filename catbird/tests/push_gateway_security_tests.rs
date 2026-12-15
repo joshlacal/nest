@@ -1629,6 +1629,105 @@ async fn an_account_with_only_a_chat_declaration_registers_and_is_woken_by_its_d
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(keys_for(&env, pds_down).await, 0);
 
+    // When an account has BOTH a valid `blue.catbird.chat.declaration/self` and a
+    // stale DID-doc `#atproto_mls`, the declaration wins and binds the push key.
+    let migrated = "did:plc:cccccccccccccccccccccccc";
+    let malformed_with_legacy = "did:plc:dddddddddddddddddddddddd";
+    {
+        use wiremock::matchers::{method, path, query_param};
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{migrated}")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": migrated,
+                "service": [
+                    {
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": pds.uri(),
+                    },
+                    {
+                        "id": "#atproto_mls",
+                        "type": "AtprotoMLSDeliveryService",
+                        "serviceEndpoint": "https://mls.bob-home.org",
+                    }
+                ],
+            })))
+            .mount(&plc)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .and(query_param("repo", migrated))
+            .and(query_param("collection", "blue.catbird.chat.declaration"))
+            .and(query_param("rkey", "self"))
+            .respond_with(chat_declaration(migrated, "did:web:chat.catbird.blue"))
+            .mount(&pds)
+            .await;
+
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{malformed_with_legacy}")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": malformed_with_legacy,
+                "service": [
+                    {
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": pds.uri(),
+                    },
+                    {
+                        "id": "#atproto_mls",
+                        "type": "AtprotoMLSDeliveryService",
+                        "serviceEndpoint": "https://chat.catbird.blue",
+                    }
+                ],
+            })))
+            .mount(&plc)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .and(query_param("repo", malformed_with_legacy))
+            .and(query_param("collection", "blue.catbird.chat.declaration"))
+            .and(query_param("rkey", "self"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "uri": format!("at://{malformed_with_legacy}/blue.catbird.chat.declaration/self"),
+                "value": {
+                    "$type": "blue.catbird.chat.declaration",
+                    "createdAt": "2026-11-18T23:34:19.690Z",
+                    "allowIncoming": "all",
+                    "protocolVersion": "2",
+                },
+            })))
+            .mount(&pds)
+            .await;
+    }
+
+    let migrated_key = try_register(&env, migrated)
+        .await
+        .expect("declaration must win over stale DID-doc #atproto_mls");
+    let migrated_bound: String = sqlx::query_scalar(
+        "SELECT allowed_mls_service_did FROM push_gateway_keys WHERE account_did = $1",
+    )
+    .bind(migrated)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(migrated_bound, "did:web:chat.catbird.blue");
+    assert_eq!(wake(&env, &migrated_key).await, StatusCode::ACCEPTED);
+    assert_eq!(env.spy_transport.sent_calls().len(), 3);
+
+    // Malformed declaration must fail closed with 400 InvalidMlsServiceDid instead of
+    // silently falling back to the account's legacy DID-doc `#atproto_mls`.
+    let (bad_status, bad_body) = try_register(&env, malformed_with_legacy)
+        .await
+        .expect_err("malformed declaration must fail closed");
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert!(
+        bad_body["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("InvalidMlsServiceDid: ")),
+        "{bad_body}"
+    );
+    assert_eq!(keys_for(&env, malformed_with_legacy).await, 0);
+
     env.teardown().await;
 }
 

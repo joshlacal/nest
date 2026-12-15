@@ -1,6 +1,6 @@
 //! Strict reader for an account's public `blue.catbird.chat.declaration/self`
-//! record, used to learn which delivery service the account declares when its
-//! DID document has no `#atproto_mls` service entry.
+//! record — the primary source for learning an account's home MLS delivery
+//! service (for both push-key binding and `getServiceAuth` audience checks).
 //!
 //! The rules are the ones `docs/mls-v2/CHAT_PROTOCOL.md` gives for declaration
 //! reads ("Declaration reads first resolve...") and that mls-ds applies to the
