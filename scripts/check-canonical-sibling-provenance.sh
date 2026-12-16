@@ -36,6 +36,13 @@ check_sibling() {
 check_sibling Petrel PETREL_COMMIT
 check_sibling PetrelCatbird PETREL_CATBIRD_COMMIT
 
+# The gateway keeps a schema mirror alongside the generated SDK dependency.
+chat_defs=blue/catbird/chat/blue.catbird.chat.defs.json
+if ! cmp -s "$repo_root/catbird/lexicon/$chat_defs" "$workspace/PetrelCatbird/lexicons/$chat_defs"; then
+  printf 'chat definitions differ from pinned PetrelCatbird. Sync catbird/lexicon/%s from its lexicons directory.\n' "$chat_defs" >&2
+  exit 1
+fi
+
 for service in "${services[@]}"; do
   case "$service" in catbird) key=CATBIRD_LOCK_SHA256 ;; circle-appview) key=CIRCLE_APPVIEW_LOCK_SHA256 ;; esac
   expected=$(value "$key")
