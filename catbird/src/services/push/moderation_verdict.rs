@@ -1,6 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
 use serde_json::Value;
 use sqlx::{Pool, Postgres, Row};
 use time::{Duration, OffsetDateTime};
@@ -31,6 +32,9 @@ pub struct ModerationVerdict {
     pub actor_filter_evidence: bool,
     pub declared_bot: bool,
     pub suspected_spam: bool,
+    /// True when the actor carries an active trusted `follow-spam` label,
+    /// which suppresses follow pushes without suppressing replies/mentions/likes.
+    pub suspected_follow_spam: bool,
     /// Earliest relevant label expiry. Evidence must be refreshed at this time.
     pub actor_filter_refresh_at: Option<i64>,
 }
@@ -215,6 +219,10 @@ impl ModerationVerdict {
             && self
                 .actor_filter_refresh_at
                 .is_none_or(|refresh_at| now < refresh_at)
+    }
+
+    pub fn is_suspected_spam_for(&self, notification_type: &str) -> bool {
+        self.suspected_spam || (notification_type == "follow" && self.suspected_follow_spam)
     }
 
     pub fn suppresses(&self, notification_type: &str) -> bool {
@@ -569,15 +577,33 @@ impl ActorModerationResolver {
         let mut verdict = ModerationVerdict::try_from_viewer_json(Some(viewer))
             .map_err(|err| anyhow!("app.bsky.actor.getProfile returned malformed viewer state for {recipient_did}: {err}"))?;
         if profile.get("did").and_then(Value::as_str) == Some(actor_did) {
-            let evidence = actor_filter_evidence_from_profile(
+            let intel_fetch = fetch_intel_spam_labels(state, recipient_did, actor_did).await;
+            let (intel_labels, intel_failed_open) = match &intel_fetch {
+                IntelSpamLabelsFetch::Ok(labels) => (labels.as_slice(), false),
+                IntelSpamLabelsFetch::Disabled => (&[][..], false),
+                IntelSpamLabelsFetch::FailedOpen => (&[][..], true),
+            };
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            let evidence = actor_filter_evidence_from_profile_and_intel(
                 &profile,
+                intel_labels,
                 actor_did,
-                OffsetDateTime::now_utc().unix_timestamp(),
+                now,
             )?;
             verdict.actor_filter_evidence = true;
             verdict.declared_bot = evidence.declared_bot;
             verdict.suspected_spam = evidence.suspected_spam;
-            verdict.actor_filter_refresh_at = evidence.refresh_at;
+            verdict.suspected_follow_spam = evidence.suspected_follow_spam;
+            verdict.actor_filter_refresh_at = if intel_failed_open {
+                let retry_at = now.saturating_add(INTEL_SPAM_LABELS_FAIL_OPEN_REFRESH_SECS);
+                Some(
+                    evidence
+                        .refresh_at
+                        .map_or(retry_at, |exp| exp.min(retry_at)),
+                )
+            } else {
+                evidence.refresh_at
+            };
         } else {
             // Existing moderation behavior remains independent, but a following
             // proof must identify the exact actor requested by this event.
@@ -673,7 +699,8 @@ const TRUSTED_CATBIRD_LABELER_DIDS: [&str; 3] = [
     CATBIRD_INTEL_LABELER_DID,
     "did:web:catbird.blue",
 ];
-const CATBIRD_SPAM_LABEL_VALUES: [&str; 7] = [
+const FOLLOW_ONLY_SPAM_LABEL_VALUE: &str = "follow-spam";
+const CATBIRD_SPAM_LABEL_VALUES: [&str; 8] = [
     "automated-funnel",
     "spam",
     "cloaked-reply",
@@ -681,12 +708,162 @@ const CATBIRD_SPAM_LABEL_VALUES: [&str; 7] = [
     "solicitation-funnel",
     "compromised-account",
     "catbird-spam",
+    FOLLOW_ONLY_SPAM_LABEL_VALUE,
 ];
+const INTEL_GET_SPAM_LABELS_LEXICON: &str = "blue.catbird.intel.getSpamLabels";
+const INTEL_SPAM_LABELS_MAX_TIMEOUT_MS: u64 = 750;
+const INTEL_SPAM_LABELS_MAX_BODY_BYTES: usize = 64 * 1024;
+const INTEL_SPAM_LABELS_FAIL_OPEN_REFRESH_SECS: i64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IntelSpamLabelsFetch {
+    Disabled,
+    Ok(Vec<Value>),
+    FailedOpen,
+}
+
+async fn fetch_intel_spam_labels(
+    state: &Arc<AppState>,
+    recipient_did: &str,
+    actor_did: &str,
+) -> IntelSpamLabelsFetch {
+    fetch_intel_spam_labels_with_client(
+        &state.http_client,
+        &state.config.intel,
+        recipient_did,
+        actor_did,
+    )
+    .await
+}
+
+async fn fetch_intel_spam_labels_with_client(
+    http_client: &reqwest::Client,
+    intel: &crate::config::IntelConfig,
+    recipient_did: &str,
+    actor_did: &str,
+) -> IntelSpamLabelsFetch {
+    if !intel.enabled {
+        return IntelSpamLabelsFetch::Disabled;
+    }
+
+    let url = format!(
+        "{}/xrpc/{INTEL_GET_SPAM_LABELS_LEXICON}?dids={}",
+        intel.base_url.trim_end_matches('/'),
+        urlencoding::encode(actor_did)
+    );
+    let timeout = std::time::Duration::from_millis(
+        intel.timeout_ms.clamp(1, INTEL_SPAM_LABELS_MAX_TIMEOUT_MS),
+    );
+    let mut request = http_client.get(&url).timeout(timeout);
+    match crate::services::service_auth::mint_internal_bff_token_for_intel(
+        intel,
+        recipient_did,
+        INTEL_GET_SPAM_LABELS_LEXICON,
+    ) {
+        Ok(Some(token)) => {
+            request = request.bearer_auth(token);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                actor = %actor_did,
+                error = %err,
+                "Failed to mint internal BFF token for Catbird Intel spam label lookup; failing open"
+            );
+            return IntelSpamLabelsFetch::FailedOpen;
+        }
+    }
+
+    let fetch_future = async {
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::warn!(
+                    actor = %actor_did,
+                    error = %err,
+                    "Catbird Intel spam label lookup failed; failing open"
+                );
+                return IntelSpamLabelsFetch::FailedOpen;
+            }
+        };
+
+        if !response.status().is_success() {
+            tracing::warn!(
+                actor = %actor_did,
+                status = response.status().as_u16(),
+                "Catbird Intel spam label lookup returned non-success status; failing open"
+            );
+            return IntelSpamLabelsFetch::FailedOpen;
+        }
+
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if body.len().saturating_add(bytes.len()) > INTEL_SPAM_LABELS_MAX_BODY_BYTES {
+                        tracing::warn!(
+                            actor = %actor_did,
+                            limit = INTEL_SPAM_LABELS_MAX_BODY_BYTES,
+                            "Catbird Intel spam label response exceeded size cap; failing open"
+                        );
+                        return IntelSpamLabelsFetch::FailedOpen;
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        actor = %actor_did,
+                        error = %err,
+                        "Failed reading Catbird Intel spam label response body; failing open"
+                    );
+                    return IntelSpamLabelsFetch::FailedOpen;
+                }
+            }
+        }
+
+        let payload: Value = match serde_json::from_slice(&body) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(
+                    actor = %actor_did,
+                    error = %err,
+                    "Failed parsing Catbird Intel spam label response JSON; failing open"
+                );
+                return IntelSpamLabelsFetch::FailedOpen;
+            }
+        };
+
+        match payload.get("labels") {
+            Some(Value::Array(labels)) => IntelSpamLabelsFetch::Ok(labels.clone()),
+            _ => {
+                tracing::warn!(
+                    actor = %actor_did,
+                    "Catbird Intel spam label response missing 'labels' array; failing open"
+                );
+                IntelSpamLabelsFetch::FailedOpen
+            }
+        }
+    };
+
+    match tokio::time::timeout(timeout, fetch_future).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                actor = %actor_did,
+                timeout_ms = timeout.as_millis() as u64,
+                "Catbird Intel spam label lookup timed out; failing open"
+            );
+            IntelSpamLabelsFetch::FailedOpen
+        }
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ActorFilterEvidence {
     declared_bot: bool,
     suspected_spam: bool,
+    suspected_follow_spam: bool,
     refresh_at: Option<i64>,
 }
 
@@ -695,7 +872,16 @@ fn actor_filter_evidence_from_profile(
     actor_did: &str,
     now: i64,
 ) -> Result<ActorFilterEvidence> {
-    let labels = match profile.get("labels") {
+    actor_filter_evidence_from_profile_and_intel(profile, &[], actor_did, now)
+}
+
+fn actor_filter_evidence_from_profile_and_intel(
+    profile: &Value,
+    intel_labels: &[Value],
+    actor_did: &str,
+    now: i64,
+) -> Result<ActorFilterEvidence> {
+    let profile_labels = match profile.get("labels") {
         None | Some(Value::Null) => &[][..],
         Some(Value::Array(labels)) => labels.as_slice(),
         Some(_) => return Err(anyhow!("profile labels must be an array")),
@@ -704,7 +890,11 @@ fn actor_filter_evidence_from_profile(
     let mut relevant = Vec::new();
     let mut refresh_at = None;
 
-    for label in labels {
+    for (label, allow_declared_bot) in profile_labels
+        .iter()
+        .map(|label| (label, true))
+        .chain(intel_labels.iter().map(|label| (label, false)))
+    {
         let Some(label) = label.as_object() else {
             continue;
         };
@@ -737,10 +927,13 @@ fn actor_filter_evidence_from_profile(
             continue;
         }
 
-        let is_declared_bot = src == actor_did && raw_value == "bot";
-        let is_suspected_spam = TRUSTED_CATBIRD_LABELER_DIDS.contains(&src)
+        let is_declared_bot = allow_declared_bot && src == actor_did && raw_value == "bot";
+        let is_trusted_spam_label = TRUSTED_CATBIRD_LABELER_DIDS.contains(&src)
             && CATBIRD_SPAM_LABEL_VALUES.contains(&raw_value);
-        if !is_declared_bot && !is_suspected_spam {
+        let is_follow_only_spam =
+            is_trusted_spam_label && raw_value == FOLLOW_ONLY_SPAM_LABEL_VALUE;
+        let is_general_spam = is_trusted_spam_label && !is_follow_only_spam;
+        if !is_declared_bot && !is_trusted_spam_label {
             continue;
         }
         if let Some(expires_at) = expires_at {
@@ -751,22 +944,30 @@ fn actor_filter_evidence_from_profile(
             (src, uri, raw_value),
             negated,
             is_declared_bot,
-            is_suspected_spam,
+            is_general_spam,
+            is_follow_only_spam,
         ));
     }
 
     let negated: HashSet<_> = relevant
         .iter()
-        .filter(|(_, negated, _, _)| *negated)
-        .map(|(key, _, _, _)| *key)
+        .filter(|(_, negated, _, _, _)| *negated)
+        .map(|(key, _, _, _, _)| *key)
         .collect();
     Ok(ActorFilterEvidence {
-        declared_bot: relevant
-            .iter()
-            .any(|(key, is_negated, is_bot, _)| !is_negated && *is_bot && !negated.contains(key)),
+        declared_bot: relevant.iter().any(|(key, is_negated, is_bot, _, _)| {
+            !is_negated && *is_bot && !negated.contains(key)
+        }),
         suspected_spam: relevant
             .iter()
-            .any(|(key, is_negated, _, is_spam)| !is_negated && *is_spam && !negated.contains(key)),
+            .any(|(key, is_negated, _, is_general_spam, _)| {
+                !is_negated && *is_general_spam && !negated.contains(key)
+            }),
+        suspected_follow_spam: relevant
+            .iter()
+            .any(|(key, is_negated, _, _, is_follow_spam)| {
+                !is_negated && *is_follow_spam && !negated.contains(key)
+            }),
         refresh_at,
     })
 }
@@ -1097,5 +1298,268 @@ mod tests {
             "labels": []
         });
         assert_eq!(actor_avatar_from_profile_json(&off_cdn), None);
+    }
+
+    #[test]
+    fn follow_spam_label_routes_to_follow_only_flag_and_preserves_general_spam() {
+        let actor = "did:plc:followspammer123";
+        let now = 1_700_000_000;
+        let profile = json!({ "did": actor, "labels": [] });
+        let follow_only = vec![json!({
+            "ver": 1,
+            "src": "did:web:intel.catbird.blue",
+            "uri": actor,
+            "val": "follow-spam",
+            "cts": "2026-12-15T00:00:00Z",
+            "exp": "2027-01-15T08:00:00Z"
+        })];
+
+        let evidence =
+            actor_filter_evidence_from_profile_and_intel(&profile, &follow_only, actor, now)
+                .unwrap();
+        assert!(!evidence.declared_bot);
+        assert!(!evidence.suspected_spam);
+        assert!(evidence.suspected_follow_spam);
+        assert!(evidence.refresh_at.is_some());
+
+        let verdict = ModerationVerdict {
+            actor_filter_evidence: true,
+            suspected_spam: evidence.suspected_spam,
+            suspected_follow_spam: evidence.suspected_follow_spam,
+            actor_filter_refresh_at: evidence.refresh_at,
+            ..ModerationVerdict::default()
+        };
+        assert!(verdict.is_suspected_spam_for("follow"));
+        assert!(!verdict.is_suspected_spam_for("reply"));
+        assert!(!verdict.is_suspected_spam_for("mention"));
+        assert!(!verdict.is_suspected_spam_for("like"));
+
+        // Combining follow-spam with another Catbird spam label suppresses all types.
+        let combined = vec![
+            follow_only[0].clone(),
+            json!({
+                "ver": 1,
+                "src": "did:web:intel.catbird.blue",
+                "uri": actor,
+                "val": "solicitation-funnel",
+                "cts": "2026-12-15T00:00:00Z"
+            }),
+        ];
+        let combined_evidence =
+            actor_filter_evidence_from_profile_and_intel(&profile, &combined, actor, now).unwrap();
+        assert!(combined_evidence.suspected_spam);
+        assert!(combined_evidence.suspected_follow_spam);
+
+        let combined_verdict = ModerationVerdict {
+            actor_filter_evidence: true,
+            suspected_spam: combined_evidence.suspected_spam,
+            suspected_follow_spam: combined_evidence.suspected_follow_spam,
+            ..ModerationVerdict::default()
+        };
+        assert!(combined_verdict.is_suspected_spam_for("follow"));
+        assert!(combined_verdict.is_suspected_spam_for("reply"));
+    }
+
+    #[test]
+    fn intel_labels_merge_with_profile_and_cannot_forge_declared_bot() {
+        let actor = "did:plc:mergedactor123";
+        let now = 1_700_000_000;
+        let profile = json!({
+            "did": actor,
+            "labels": [
+                { "src": actor, "uri": actor, "val": "bot" }
+            ]
+        });
+        let intel = vec![
+            json!({
+                "ver": 1,
+                "src": "did:web:intel.catbird.blue",
+                "uri": actor,
+                "val": "automated-funnel",
+                "cts": "2026-12-15T00:00:00Z",
+                "exp": "2027-02-01T00:00:00Z"
+            }),
+            // Untrusted source or other DID must be ignored.
+            json!({
+                "ver": 1,
+                "src": "did:web:evil.example",
+                "uri": actor,
+                "val": "follow-spam"
+            }),
+            json!({
+                "ver": 1,
+                "src": "did:web:intel.catbird.blue",
+                "uri": "did:plc:someoneelse",
+                "val": "follow-spam"
+            }),
+        ];
+        let evidence =
+            actor_filter_evidence_from_profile_and_intel(&profile, &intel, actor, now).unwrap();
+        assert!(evidence.declared_bot);
+        assert!(evidence.suspected_spam);
+        assert!(!evidence.suspected_follow_spam);
+        assert!(evidence.refresh_at.is_some());
+
+        // Intel labels alone must never set declared_bot.
+        let empty_profile = json!({ "did": actor, "labels": [] });
+        let forged_bot = vec![json!({
+            "src": actor,
+            "uri": actor,
+            "val": "bot"
+        })];
+        let forged =
+            actor_filter_evidence_from_profile_and_intel(&empty_profile, &forged_bot, actor, now)
+                .unwrap();
+        assert!(!forged.declared_bot);
+        assert!(!forged.suspected_spam);
+        assert!(!forged.suspected_follow_spam);
+    }
+
+    #[test]
+    fn legacy_cached_verdict_defaults_suspected_follow_spam_to_false() {
+        let legacy = json!({
+            "actor_filter_evidence": true,
+            "suspected_spam": false
+        });
+        let verdict: ModerationVerdict = serde_json::from_value(legacy).unwrap();
+        assert!(!verdict.suspected_follow_spam);
+        assert!(!verdict.is_suspected_spam_for("follow"));
+    }
+
+    #[tokio::test]
+    async fn fetch_intel_spam_labels_uses_bff_auth_and_fails_open() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let http_client = crate::services::build_hardened_http_client().unwrap();
+        let recipient = "did:plc:recipient123";
+        let actor = "did:plc:spammer456";
+
+        // 1. Disabled config performs no network calls.
+        let disabled_cfg = crate::config::IntelConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            fetch_intel_spam_labels_with_client(&http_client, &disabled_cfg, recipient, actor)
+                .await,
+            IntelSpamLabelsFetch::Disabled
+        );
+
+        // 2. Happy path with BFF secret sends signed `bff.` bearer token and parses labels.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+            .and(query_param("dids", actor))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "labels": [
+                    {
+                        "ver": 1,
+                        "src": "did:web:intel.catbird.blue",
+                        "uri": actor,
+                        "val": "follow-spam",
+                        "cts": "2026-12-15T00:00:00Z",
+                        "exp": "2027-01-01T00:00:00Z"
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = crate::config::IntelConfig {
+            enabled: true,
+            base_url: server.uri(),
+            service_did: "did:web:intel.catbird.blue#catbird_intel".to_string(),
+            timeout_ms: 25_000,
+            internal_bff_secret: Some("ab".repeat(32)),
+        };
+        let fetched =
+            fetch_intel_spam_labels_with_client(&http_client, &cfg, recipient, actor).await;
+        match fetched {
+            IntelSpamLabelsFetch::Ok(labels) => {
+                assert_eq!(labels.len(), 1);
+                assert_eq!(labels[0]["val"], "follow-spam");
+            }
+            other => panic!("expected Ok(labels), got {other:?}"),
+        }
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let auth = reqs[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .expect("authorization header must be attached when internal_bff_secret is set");
+        let token = auth.strip_prefix("Bearer ").expect("Bearer prefix");
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "bff");
+        let payload: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(payload["iss"], recipient);
+        assert_eq!(payload["aud"], "did:web:intel.catbird.blue#catbird_intel");
+        assert_eq!(payload["lxm"], "blue.catbird.intel.getSpamLabels");
+
+        // 3. HTTP 500 fails open.
+        let err_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&err_server)
+            .await;
+        let err_cfg = crate::config::IntelConfig {
+            base_url: err_server.uri(),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            fetch_intel_spam_labels_with_client(&http_client, &err_cfg, recipient, actor).await,
+            IntelSpamLabelsFetch::FailedOpen
+        );
+
+        // 4. Slow upstream times out cleanly and fails open.
+        let slow_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_json(json!({ "labels": [] })),
+            )
+            .mount(&slow_server)
+            .await;
+        let slow_cfg = crate::config::IntelConfig {
+            base_url: slow_server.uri(),
+            timeout_ms: 50,
+            ..cfg.clone()
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            fetch_intel_spam_labels_with_client(&http_client, &slow_cfg, recipient, actor).await,
+            IntelSpamLabelsFetch::FailedOpen
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "timeout must bound slow upstream promptly"
+        );
+
+        // 5. Malformed JSON fails open.
+        let bad_json_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+            .mount(&bad_json_server)
+            .await;
+        let bad_json_cfg = crate::config::IntelConfig {
+            base_url: bad_json_server.uri(),
+            ..cfg
+        };
+        assert_eq!(
+            fetch_intel_spam_labels_with_client(&http_client, &bad_json_cfg, recipient, actor)
+                .await,
+            IntelSpamLabelsFetch::FailedOpen
+        );
     }
 }

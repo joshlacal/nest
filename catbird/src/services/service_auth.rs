@@ -43,6 +43,7 @@ pub const INTEL_ENDPOINTS: &[&str] = &[
     "blue.catbird.intel.getTopicClusters",
     "blue.catbird.intel.getClusterTrends",
     "blue.catbird.intel.getClusterTrendFeed",
+    "blue.catbird.intel.getSpamLabels",
     "blue.catbird.onboarding.getCatalog",
     "blue.catbird.onboarding.getSceneCards",
     "blue.catbird.onboarding.getCalibrationSwipes",
@@ -387,9 +388,34 @@ fn mint_internal_bff_token(
     lexicon: &str,
     key: &[u8],
 ) -> AppResult<String> {
+    mint_internal_bff_token_for_did(session.did.as_str(), audience, lexicon, key)
+}
+
+pub(crate) fn mint_internal_bff_token_for_intel(
+    config: &crate::config::IntelConfig,
+    issuer_did: &str,
+    lexicon: &str,
+) -> AppResult<Option<String>> {
+    let Some(key) = config
+        .internal_bff_secret
+        .as_deref()
+        .and_then(internal_bff_key)
+    else {
+        return Ok(None);
+    };
+    mint_internal_bff_token_for_did(issuer_did, &config.service_did, lexicon, key.as_ref())
+        .map(Some)
+}
+
+fn mint_internal_bff_token_for_did(
+    issuer_did: &str,
+    audience: &str,
+    lexicon: &str,
+    key: &[u8],
+) -> AppResult<String> {
     let now = Utc::now().timestamp();
     let payload = serde_json::to_vec(&serde_json::json!({
-        "iss": session.did.as_str(),
+        "iss": issuer_did,
         "aud": audience,
         "lxm": lexicon,
         "iat": now,
