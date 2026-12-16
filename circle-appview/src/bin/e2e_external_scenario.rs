@@ -1223,18 +1223,7 @@ impl ScenarioRunner {
             self.config.nest_url.trim_end_matches('/')
         );
 
-        let control_post_record: Post = Post {
-            created_at: now_datetime(),
-            embed: None,
-            entities: None,
-            facets: None,
-            labels: None,
-            langs: None,
-            reply: None,
-            tags: None,
-            text: control_text.clone(),
-            extra_data: None,
-        };
+        let control_post_record = Post::new(control_text.clone(), now_datetime());
         let control_create_input: CreateRecord = CreateRecord {
             collection: Nsid::parse("app.bsky.feed.post").unwrap(),
             record: record_data(&control_post_record)?,
@@ -1850,8 +1839,7 @@ impl ScenarioRunner {
         // Step 5: Alice writes private post using permissioned applyWrites
         // -------------------------------------------------------------
         eprintln!("[e2e_scenario] STEP_06_WRITE_POST_START");
-        let post_record: Post = Post {
-            created_at: now_datetime(),
+        let post_record = Post {
             embed: Some(PostEmbed::Images(Box::new(Images {
                 images: vec![Image {
                     alt: "private family photo".into(),
@@ -1861,14 +1849,7 @@ impl ScenarioRunner {
                 }],
                 extra_data: None,
             }))),
-            entities: None,
-            facets: None,
-            labels: None,
-            langs: None,
-            reply: None,
-            tags: None,
-            text: post_text.clone(),
-            extra_data: None,
+            ..Post::new(post_text.clone(), now_datetime())
         };
 
         let alice_rev0 = self
@@ -1893,13 +1874,7 @@ impl ScenarioRunner {
         // Step 6: Bob writes permissioned reply using applyWrites
         // -------------------------------------------------------------
         eprintln!("[e2e_scenario] STEP_07_WRITE_REPLY_START");
-        let reply_record: Post = Post {
-            created_at: now_datetime(),
-            embed: None,
-            entities: None,
-            facets: None,
-            labels: None,
-            langs: None,
+        let reply_record = Post {
             reply: Some(Box::new(ReplyRef {
                 parent: StrongRef {
                     cid: Cid::parse(post_cid.as_str()).unwrap(),
@@ -1913,9 +1888,7 @@ impl ScenarioRunner {
                 },
                 extra_data: None,
             })),
-            tags: None,
-            text: reply_text.clone(),
-            extra_data: None,
+            ..Post::new(reply_text.clone(), now_datetime())
         };
 
         let bob_rev0 = self
@@ -2209,18 +2182,7 @@ impl ScenarioRunner {
         // Step 9: Deliberate Semantic Rejection (Bob top-level post while active)
         // -------------------------------------------------------------
         eprintln!("[e2e_scenario] STEP_10_SEMANTIC_REJECTION_START");
-        let rejected_post_record: Post = Post {
-            created_at: now_datetime(),
-            embed: None,
-            entities: None,
-            facets: None,
-            labels: None,
-            langs: None,
-            reply: None, // Top-level post by non-owner member Bob
-            tags: None,
-            text: rejected_text.clone(),
-            extra_data: None,
-        };
+        let rejected_post_record = Post::new(rejected_text.clone(), now_datetime());
 
         // PDS accepts the valid record into Bob's space repo
         let (rejected_post_uri, rejected_post_cid) = self
@@ -2387,13 +2349,7 @@ impl ScenarioRunner {
         }
 
         // Dave permissioned reply write attempt -> require exact 401/403
-        let dave_reply_record: Post = Post {
-            created_at: now_datetime(),
-            embed: None,
-            entities: None,
-            facets: None,
-            labels: None,
-            langs: None,
+        let dave_reply_record = Post {
             reply: Some(Box::new(ReplyRef {
                 parent: StrongRef {
                     cid: Cid::parse(post_cid.as_str()).unwrap(),
@@ -2407,9 +2363,7 @@ impl ScenarioRunner {
                 },
                 extra_data: None,
             })),
-            tags: None,
-            text: "unauthorized dave intrusion reply".into(),
-            extra_data: None,
+            ..Post::new("unauthorized dave intrusion reply".into(), now_datetime())
         };
         self.expect_apply_create_denied(
             &self.config.dave,
@@ -2767,13 +2721,7 @@ impl ScenarioRunner {
         }
 
         // Bob permissioned writes are rejected with exact 401/403
-        let bob_reply_record: Post = Post {
-            created_at: now_datetime(),
-            embed: None,
-            entities: None,
-            facets: None,
-            labels: None,
-            langs: None,
+        let bob_reply_record = Post {
             reply: Some(Box::new(ReplyRef {
                 parent: StrongRef {
                     cid: Cid::parse(post_cid.as_str()).unwrap(),
@@ -2787,9 +2735,10 @@ impl ScenarioRunner {
                 },
                 extra_data: None,
             })),
-            tags: None,
-            text: "unauthorized bob post-revocation reply".into(),
-            extra_data: None,
+            ..Post::new(
+                "unauthorized bob post-revocation reply".into(),
+                now_datetime(),
+            )
         };
         self.expect_apply_create_denied(
             &self.config.bob,
