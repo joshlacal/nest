@@ -555,6 +555,30 @@ impl ChatPollScheduler {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Remove an orphaned `chat_poll_state` row only when the account currently
+    /// has no active (non-revoked) `push_accounts` row. Serialized with the
+    /// per-account lock so a concurrent sign-in / push registration cannot be
+    /// undone between check and delete.
+    pub async fn unenroll_account_if_no_active_push_account(&self, did: &str) -> Result<bool> {
+        let mut tx = self.db_pool.begin().await?;
+        crate::services::push::lock::acquire_account_lock(&mut tx, did).await?;
+        let deleted = sqlx::query(
+            r#"
+            DELETE FROM chat_poll_state
+            WHERE account_did = $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM push_accounts
+                  WHERE account_did = $1 AND auth_revoked_at IS NULL
+              )
+            "#,
+        )
+        .bind(did)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
     // MARK: - Mute Management
 
     /// Returns `true` if the conversation is muted for the given DID.

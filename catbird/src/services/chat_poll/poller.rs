@@ -81,9 +81,23 @@ pub async fn poll_account(
         return Ok(());
     }
 
-    // Resolve session + DPoP data for this account and capture auth_generation before network
-    let (session_id, pds_url, auth_generation) =
-        lookup_push_account(db_pool, &row.account_did).await?;
+    // Resolve session + DPoP data for this account and capture auth_generation before network.
+    // Accounts that logged out, had auth revoked, or never registered a push account can
+    // still have an orphaned `chat_poll_state` row; unenroll them atomically instead of
+    // spinning with a WARN every 30s.
+    let Some((session_id, pds_url, auth_generation)) =
+        lookup_push_account(db_pool, &row.account_did).await?
+    else {
+        let unenrolled = scheduler
+            .unenroll_account_if_no_active_push_account(&row.account_did)
+            .await?;
+        tracing::debug!(
+            did = %row.account_did,
+            unenrolled,
+            "Skipping chat poll: no active push account for DID"
+        );
+        return Ok(());
+    };
     let (session, dpop) = match resolve_background_session(
         state,
         &row.account_did,
@@ -876,14 +890,19 @@ fn batch_read_maxima(logs: &[LogEntry]) -> HashMap<String, String> {
 }
 
 /// Look up session_id, pds_url, and auth_generation from push_accounts for a given DID.
-async fn lookup_push_account(db_pool: &Pool<Postgres>, did: &str) -> Result<(String, String, i64)> {
-    let row = sqlx::query_as::<_, (String, String, i64)>(
+async fn lookup_push_account(
+    db_pool: &Pool<Postgres>,
+    did: &str,
+) -> Result<Option<(String, String, i64)>> {
+    let Some(row) = sqlx::query_as::<_, (String, String, i64)>(
         "SELECT COALESCE(session_fingerprint, encode(sha256(session_id::bytea), 'hex')) AS session_id, pds_url, auth_generation FROM push_accounts WHERE account_did = $1 AND auth_revoked_at IS NULL",
     )
     .bind(did)
     .fetch_optional(db_pool)
     .await?
-    .ok_or_else(|| anyhow!("No active push account for DID {}", did))?;
+    else {
+        return Ok(None);
+    };
     if row.2 <= 0 {
         return Err(anyhow!(
             "Invalid non-positive auth_generation for DID {}",
@@ -891,7 +910,7 @@ async fn lookup_push_account(db_pool: &Pool<Postgres>, did: &str) -> Result<(Str
         ));
     }
 
-    Ok(row)
+    Ok(Some(row))
 }
 
 /// Compatibility insertion for callers outside the poller. The poller calls

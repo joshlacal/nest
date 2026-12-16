@@ -118,6 +118,7 @@ fn intel_service_ref_and_endpoints_are_registered() {
     assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getTopicClusters"));
     assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getClusterTrends"));
     assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getClusterTrendFeed"));
+    assert!(INTEL_ENDPOINTS.contains(&"blue.catbird.intel.getSpamLabels"));
 }
 
 #[tokio::test]
@@ -1188,4 +1189,170 @@ async fn intel_proxy_accepts_catbird_intel_atproto_proxy_header() {
     .await
     .expect("Atproto-Proxy #catbird_intel header should be accepted on Intel endpoints");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn intel_proxy_forwards_get_spam_labels_with_repeated_dids_and_rejects_post() {
+    let pds = MockServer::start().await;
+    let intel = MockServer::start().await;
+    let lexicon = "blue.catbird.intel.getSpamLabels";
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.server.getServiceAuth"))
+        .and(query_param("aud", INTEL_APPVIEW_SERVICE_REF))
+        .and(query_param("lxm", lexicon))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "token": "intel-jwt-spam-labels-1" })),
+        )
+        .expect(1)
+        .mount(&pds)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+        .and(header("authorization", "Bearer intel-jwt-spam-labels-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "labels": [
+                {
+                    "ver": 1,
+                    "src": "did:web:intel.catbird.blue",
+                    "uri": "did:plc:spammer1",
+                    "val": "follow-spam",
+                    "cts": "2026-12-15T00:00:00Z",
+                    "exp": "2026-12-22T00:00:00Z"
+                },
+                {
+                    "ver": 1,
+                    "src": "did:web:intel.catbird.blue",
+                    "uri": "did:plc:spammer2",
+                    "val": "automated-funnel",
+                    "cts": "2026-12-15T00:00:00Z",
+                    "exp": "2026-12-29T00:00:00Z"
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&intel)
+        .await;
+
+    let (state, session, dpop_data) = build_intel_test_fixture(pds.uri(), intel.uri(), true).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "atproto-proxy",
+        axum::http::HeaderValue::from_static("did:web:intel.catbird.blue#catbird_intel"),
+    );
+
+    let raw_q = "dids=did%3Aplc%3Aspammer1&dids=did%3Aplc%3Aspammer2";
+    let response = catbird::handlers::atproto::proxy_xrpc(
+        axum::extract::State(state.clone()),
+        axum::Extension(session.clone()),
+        None,
+        Some(axum::Extension(dpop_data.clone())),
+        Method::GET,
+        axum::extract::Path(lexicon.to_string()),
+        axum::extract::RawQuery(Some(raw_q.to_string())),
+        headers,
+        axum::body::Body::empty(),
+    )
+    .await
+    .expect("Intel GET getSpamLabels proxy succeeds");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(json["labels"].as_array().unwrap().len(), 2);
+    assert_eq!(json["labels"][0]["val"], "follow-spam");
+    assert_eq!(json["labels"][1]["val"], "automated-funnel");
+
+    let reqs = intel.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let dids: Vec<String> = reqs[0]
+        .url
+        .query_pairs()
+        .filter(|(k, _)| k == "dids")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    assert_eq!(dids, vec!["did:plc:spammer1", "did:plc:spammer2"]);
+
+    // POST must be rejected as MethodNotAllowed before touching PDS or Intel.
+    let post_result = catbird::handlers::atproto::proxy_xrpc(
+        axum::extract::State(state),
+        axum::Extension(session),
+        None,
+        Some(axum::Extension(dpop_data)),
+        Method::POST,
+        axum::extract::Path(lexicon.to_string()),
+        axum::extract::RawQuery(None),
+        HeaderMap::new(),
+        axum::body::Body::from(r#"{"dids":["did:plc:spammer1"]}"#),
+    )
+    .await;
+    assert!(matches!(
+        post_result,
+        Err(AppError::AtprotoResponse {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            ref error,
+            ..
+        }) if error == "MethodNotAllowed"
+    ));
+}
+
+#[tokio::test]
+async fn intel_proxy_get_spam_labels_falls_back_to_internal_bff_token_on_scope_rejection() {
+    let pds = MockServer::start().await;
+    let intel = MockServer::start().await;
+    let lexicon = "blue.catbird.intel.getSpamLabels";
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.server.getServiceAuth"))
+        .and(query_param("aud", INTEL_APPVIEW_SERVICE_REF))
+        .and(query_param("lxm", lexicon))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "InsufficientScope",
+            "message": "missing intel rpc scope"
+        })))
+        .expect(1)
+        .mount(&pds)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "labels": [] })))
+        .expect(1)
+        .mount(&intel)
+        .await;
+
+    let (state, session, dpop_data) =
+        build_intel_test_fixture_with_secret(pds.uri(), intel.uri(), true, Some("cc".repeat(32)))
+            .await;
+
+    let response = catbird::handlers::atproto::proxy_xrpc(
+        axum::extract::State(state),
+        axum::Extension(session),
+        None,
+        Some(axum::Extension(dpop_data)),
+        Method::GET,
+        axum::extract::Path(lexicon.to_string()),
+        axum::extract::RawQuery(Some("dids=did%3Aplc%3Aabc".to_string())),
+        HeaderMap::new(),
+        axum::body::Body::empty(),
+    )
+    .await
+    .expect("getSpamLabels should fall back to internal BFF HMAC token on PDS scope rejection");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let reqs = intel.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let auth = reqs[0]
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(
+        auth.starts_with("Bearer bff."),
+        "expected internal BFF token fallback, got {auth}"
+    );
 }

@@ -170,7 +170,10 @@ impl DeliveryPolicy {
         {
             return ActorFilterReadiness::Filtered("automated_account_filtered");
         }
-        if self.preferences.filter_suspected_spam && !following && verdict.suspected_spam {
+        if self.preferences.filter_suspected_spam
+            && !following
+            && verdict.is_suspected_spam_for(notification_type)
+        {
             return ActorFilterReadiness::Filtered("suspected_spam_filtered");
         }
         ActorFilterReadiness::Ready
@@ -532,6 +535,57 @@ mod readiness_tests {
                 "did:plc:recipient",
                 "did:plc:recipient",
                 None,
+                100,
+            ),
+            ActorFilterReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn follow_spam_filters_follow_notifications_only() {
+        let mut payload = serde_json::to_value(PushPreferencesDocument::default()).unwrap();
+        payload["filterSuspectedSpam"] = json!(true);
+        let policy = delivery_policy(&payload, 1).unwrap();
+        let follow_only = ModerationVerdict {
+            following: Some(false),
+            actor_filter_evidence: true,
+            suspected_spam: false,
+            suspected_follow_spam: true,
+            ..ModerationVerdict::default()
+        };
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "follow",
+                "did:plc:recipient",
+                "did:plc:actor",
+                Some(&follow_only),
+                100,
+            ),
+            ActorFilterReadiness::Filtered("suspected_spam_filtered")
+        );
+        for notification_type in ["reply", "mention", "like", "repost", "quote"] {
+            assert_eq!(
+                policy.actor_filter_readiness(
+                    notification_type,
+                    "did:plc:recipient",
+                    "did:plc:actor",
+                    Some(&follow_only),
+                    100,
+                ),
+                ActorFilterReadiness::Ready,
+                "follow-spam must not suppress {notification_type}"
+            );
+        }
+        let followed = ModerationVerdict {
+            following: Some(true),
+            ..follow_only
+        };
+        assert_eq!(
+            policy.actor_filter_readiness(
+                "follow",
+                "did:plc:recipient",
+                "did:plc:actor",
+                Some(&followed),
                 100,
             ),
             ActorFilterReadiness::Ready
