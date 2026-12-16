@@ -1,38 +1,47 @@
-# Run the Nest gateway
+# Run the Nest gateway (`catbird/`)
 
-Nest is an optional confidential OAuth client for Catbird. The app holds a Nest session identifier. Nest stores the upstream tokens in Redis or Valkey, refreshes them and signs requests to the user’s personal data server (PDS).
+`catbird/` is Catbird's confidential AT Protocol OAuth 2.1 BFF gateway (Client Assertion Backend / CAB + DPoP) and unified APNs / FCM HTTP v1 push notification service. Clients hold an opaque Nest session identifier; `catbird` stores AES-256-GCM encrypted upstream tokens in Redis or Valkey, refreshes tokens automatically, signs upstream PDS requests with DPoP over hybrid post-quantum TLS (`X25519MLKEM768`), forwards per-call `x-atproto-bsky-topics` headers (up to 2 KiB), proxies `blue.catbird.chat.*` and `blue.catbird.intel.*` XRPC calls, and ingests first-party `#atproto_labeler` moderation reports. Production code enforces `#![cfg_attr(not(test), forbid(unsafe_code))]`.
 
 ## Start a development instance
 
-1. Place Petrel and PetrelCatbird beside the Nest checkout. Both services in this repository use the Rust packages in those siblings. CI pins their revisions and uses Rust 1.97.1. [Sibling revisions](../scripts/canonical-sibling-provenance.conf) · [CI workflow](../.github/workflows/nest-ci.yml)
-2. Start a development Redis or Valkey instance. The checked-in defaults use `redis://127.0.0.1:6379`. For a different address, set `CATBIRD__REDIS__URL`.
-3. From the repository root, run `cd catbird`. For a fresh checkout, copy `.env.example` to `.env`. Set `SESSION_ENCRYPTION_KEY` to a persistent, randomly generated 32-byte key. For example, `openssl rand -base64 32` produces an accepted value. Replacing this key invalidates existing sessions.
-4. To enable sign-in, set `CATBIRD__OAUTH__PRIVATE_KEY_PATH` to a P-256 private key in PKCS#8 PEM format. Set `CATBIRD__OAUTH__CLIENT_ID`, `CATBIRD__OAUTH__REDIRECT_URI` and `CATBIRD__SERVER__BASE_URL` to match your client metadata and gateway origin. The process can listen without a signing key, but cannot serve OAuth sign-ins.
-5. Start the gateway:
+1. Place `Petrel` and `PetrelCatbird` beside the `nest` checkout at the commits pinned in [`../scripts/canonical-sibling-provenance.conf`](../scripts/canonical-sibling-provenance.conf) (Rust toolchain `1.97.1` in [`../.github/workflows/nest-ci.yml`](../.github/workflows/nest-ci.yml)). Optional live `catbird-intel` proxy integration tests also use a sibling `../../catbird-intel` Bun checkout when present (gated in CI via `CATBIRD_INTEL_READ_TOKEN`).
+2. Start a local Redis or Valkey instance (`redis://127.0.0.1:6379` by default, or set `CATBIRD__REDIS__URL`).
+3. From `catbird/`, copy `.env.example` to `.env` and set `SESSION_ENCRYPTION_KEY` to a persistent random 32-byte key (e.g., `openssl rand -base64 32`). Rotating this key invalidates existing sessions.
+4. For OAuth sign-in, point `CATBIRD__OAUTH__PRIVATE_KEY_PATH` at a PKCS#8 PEM P-256 private key and set `CATBIRD__OAUTH__CLIENT_ID`, `CATBIRD__OAUTH__REDIRECT_URI`, and `CATBIRD__SERVER__BASE_URL` to match your OAuth client metadata and gateway origin.
+5. For push workers and moderation intake, configure `CATBIRD__PUSH__DATABASE_URL` (PostgreSQL 16) plus APNs and/or service-account FCM HTTP v1 credentials (see `config/default.toml` and `.env.example`).
+6. Start the gateway:
 
    ```sh
    cargo run --locked --bin catbird
    ```
 
-With the default host and port, `curl -fsS http://127.0.0.1:3000/live` returns `alive`. Use `curl -fsS http://127.0.0.1:3000/ready` to check the Redis connection and session index reconciliation. It returns `ready` once both checks pass.
+`curl -fsS http://127.0.0.1:3000/live` returns `alive`. `curl -fsS http://127.0.0.1:3000/ready` verifies Redis connectivity and session-index reconciliation before returning `ready`.
 
-Configuration loads from `config/default.toml`, then optional `config/local.toml`, then environment overrides. The gateway loads a local `.env` file. Push delivery has its own PostgreSQL and provider settings. [Default configuration](config/default.toml) · [Environment example](.env.example)
+Helper binaries in `src/bin/`:
+- `cargo run --locked --bin session_migrate`: one-off Redis/Valkey session-store migration utility.
+- `cargo run --locked --bin account_data`: operator account-data inspection and retention utility.
 
-## Use the gateway
+## HTTP Surfaces
 
-| Task | Endpoint | Result |
+| Task | Endpoint | Behavior |
 | --- | --- | --- |
-| Start login | `GET` or `POST /auth/login` | Starts authorization at the account’s PDS. |
-| Finish login | `GET /auth/callback`, `POST /auth/exchange` | Completes authorization. Clients using the exchange flow redeem the one-use code for a Nest session. |
-| Inspect or end a session | `GET /auth/session`, `POST /auth/logout` | Reads the current session or signs it out. |
-| Request more permissions | `POST /auth/upgrade`, `/auth/upgrade/exchange`, `/auth/upgrade/commit` | Activates a session with the approved scopes after commit. |
-| Call an XRPC method | `GET` or `POST /xrpc/<method>` | Routes the named query or procedure. Send the Nest session as a bearer token or the `catbird_session` cookie. |
-| Register a device for encrypted chat wakes | `POST /xrpc/blue.catbird.push.registerKey` | Returns an opaque push key for the device to register with its delivery service. |
-| Send a wake from a delivery service | `POST /xrpc/blue.catbird.push.deliver` | Accepts a signed delivery-service request. Nest handles the native provider token and provider payload. |
-| Read client metadata or signing keys | `GET /.well-known/oauth-client-metadata`, `GET /.well-known/jwks.json` | Returns the gateway’s OAuth client description or public keys. |
+| Start login | `GET` or `POST /auth/login` | Initiates PAR at the account's PDS (bundling Partridge & Circle `space:` scopes upfront on Spaces-capable PDSes). |
+| Finish login | `GET /auth/callback`, `POST /auth/exchange` | Deduplicates repeated browser callbacks and exchanges the one-use code for a Nest session. |
+| Inspect or end session | `GET /auth/session`, `POST /auth/logout` | Reads active session metadata or revokes the session and its bound MLS push wake keys. |
+| Upgrade OAuth scopes | `POST /auth/upgrade`, `/auth/upgrade/exchange`, `/auth/upgrade/commit` | Requests allowlisted scopes (`blue.catbird.partridge.*`, Circle scopes); retries supersede unfinished flows (`#70`). |
+| Proxy XRPC calls | `GET` or `POST /xrpc/<method>` | DPoP-proxies to the user's PDS (forwarding `atproto-proxy` and `x-atproto-bsky-topics` ≤ 2 KiB), routes the 44 `blue.catbird.chat.*` endpoints to the declared home `mls-ds` (`#75`), routes `blue.catbird.intel.*` / `blue.catbird.onboarding.*` to `catbird-intel`, and handles `#atproto_labeler` moderation report intake. |
+| Social & DM push preferences | `/xrpc/app.bsky.notification.*` (`handlers/push.rs`) | Manages APNs/FCM device tokens, activity subscriptions, engagement rollups, and `filterAutomatedAccounts` / `filterSuspectedSpam` filters (`#72`, `#73`). |
+| Register MLS push wake key | `POST /xrpc/blue.catbird.push.registerKey` | Binds an encrypted APNs/FCM token to the session and the user's declared `blue.catbird.chat.declaration/self` home DS, returning an opaque `pushKey`. |
+| Deliver MLS push wake | `POST /xrpc/blue.catbird.push.deliver` | Verifies the calling DS's `#atproto` JWT and dispatches a padded `SealedWake` v2 notification via APNs or FCM HTTP v1. |
+| OAuth client metadata & JWKS | `GET /.well-known/oauth-client-metadata`, `GET /.well-known/jwks.json` | Publishes confidential OAuth client metadata and public signing keys. |
 
-The [architecture guide](../NEST_ARCHITECTURE.md) describes chat routing and Circle ownership. For permission strings, push bindings and database-backed test prerequisites, see the [maintainer guide](../AGENTS.md).
+## Verify a change
 
-## Check a change
+```sh
+../scripts/check-canonical-sibling-provenance.sh catbird
+cargo fmt -- --check
+cargo clippy --locked
+cargo test --locked
+```
 
-From `catbird/`, run `cargo fmt --check`, `cargo clippy --locked` and `cargo test --locked`. The maintainer guide lists the separate paired-service and database tests. Use a disposable database for those tests.
+See [../NEST_ARCHITECTURE.md](../NEST_ARCHITECTURE.md) for end-to-end routing and [../AGENTS.md](../AGENTS.md) for disposable PostgreSQL/Redis integration commands and `circle-appview/` boundaries.
