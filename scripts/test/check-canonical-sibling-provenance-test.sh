@@ -11,6 +11,10 @@ for service in catbird circle-appview; do
   cp "$repo/$service/"Cargo.{toml,lock} "$fixture/nest/$service/"
   touch "$fixture/nest/$service/src/main.rs"
 done
+chat_defs=blue/catbird/chat/blue.catbird.chat.defs.json
+mirror="$fixture/nest/catbird/lexicon/$chat_defs"
+mkdir -p "$(dirname "$mirror")"
+cp "$repo/catbird/lexicon/$chat_defs" "$mirror"
 ln -s "$repo/../Petrel" "$fixture/Petrel"
 ln -s "$repo/../PetrelCatbird" "$fixture/PetrelCatbird"
 manifest="$fixture/nest/scripts/canonical-sibling-provenance.conf"
@@ -25,6 +29,9 @@ expect_failure() {
   fi
   grep -Fq "$reason" "$fixture/stderr" || { cat "$fixture/stderr" >&2; exit 1; }
 }
+printf '\n' >>"$mirror"
+expect_failure 'chat definitions differ from pinned PetrelCatbird' catbird
+cp "$repo/catbird/lexicon/$chat_defs" "$mirror"
 expect_failure 'usage:' --manifest /tmp/untrusted
 for pair in 'PETREL_COMMIT Petrel' 'PETREL_CATBIRD_COMMIT PetrelCatbird'; do
   read -r key name <<< "$pair"
