@@ -1,215 +1,133 @@
-# nest - BFF Gateway
+# `nest` Contributor & Agent Guide (`catbird/` & `circle-appview/`)
 
 ## Overview
 
-Nest is a Rust-based Backend-for-Frontend (BFF) gateway for the Catbird iOS app. It acts as a **Confidential OAuth Client** for AT Protocol, managing authentication, DPoP signatures, and session storage server-side. The client holds a Nest session identifier in a bearer header or cookie. Nest holds the upstream tokens.
+`nest` contains two independent Rust/Axum services sharing pinned `Petrel` and `PetrelCatbird` sibling crates (`scripts/canonical-sibling-provenance.conf`):
 
-Petrel supports three auth modes. Nest enables the third:
-1. **Legacy**: Direct password auth to PDS
-2. **Public**: Direct OAuth to PDS
-3. **Confidential**: Proxied OAuth via Nest (this project)
+1. **`catbird/` (Confidential OAuth BFF Gateway & Unified Push Service):** Acts as a confidential AT Protocol OAuth 2.1 client (Client Assertion Backend / CAB + DPoP) for Catbird iOS, macOS, Android, and `catmos-web`. Clients hold an opaque Nest session identifier (`Authorization: Bearer` or `catbird_session` cookie); `catbird` holds encrypted upstream tokens in Redis/Valkey, signs PDS requests with DPoP over hybrid post-quantum TLS (`X25519MLKEM768` via `rustls-pq`), routes `blue.catbird.chat.*` and `blue.catbird.intel.*` XRPC calls, ingests first-party `#atproto_labeler` moderation reports, and delivers all APNs and FCM HTTP v1 push notifications. Enforces `#![cfg_attr(not(test), forbid(unsafe_code))]` (`catbird/src/lib.rs`).
+2. **`circle-appview/` (Encrypted Circles AppView):** Standalone AppView (`did:web:circles.catbird.blue#atproto_circles`) with its own OAuth client identity that indexes encrypted private Circles backed by AT Protocol Spaces (`at:space/` URIs, protocol revision `1f510f8e36a973f6fd055da349b586918805ae66`). Uses `MemberRefreshCoordinator` for coalesced member refreshes and reused HTTP clients (`#69`), plus `SpaceLockManager` (`sync_primitives.rs`) verified under `Shuttle` randomized concurrency proofs (`--features shuttle`). See [`circle-appview/README.md`](circle-appview/README.md).
 
-## Build & Run
+### VCS & Confidentiality Rules
 
-```bash
-# Build
-cd nest/catbird && cargo build
+- **Jujutsu (`jj`) only:** `jj` is the sole VCS writer; never run mutating `git` commands. Always finish commits with `jj new`.
+- **Confidentiality gate (`D10_CONFIDENTIALITY`):** Never write internal review-ID tokens in docs, comments, or tests; use public identifiers (`CB-44`–`CB-48`, `I1`–`I16`, `D-1`–`D-10`, `O1`–`O13`).
 
-# Run (requires .env or env vars)
-cd nest/catbird && cargo run --locked --bin catbird
-
-# Test
-cd nest/catbird && cargo test
-
-# Format + lint
-cd nest/catbird && cargo fmt && cargo clippy
-
-# Before a release build, check out the Petrel and PetrelCatbird siblings at
-# the revisions in scripts/canonical-sibling-provenance.conf. Fetch locked
-# dependencies once in each service, then verify both resolved graphs.
-nest/scripts/check-canonical-sibling-provenance.sh
-```
-
-### Ignored tests
-
-`#[ignore]` marks tests that need a resource `cargo test` cannot provide by
-itself. Do not add new ones; a new test that needs a database uses the existing
-disposable fixtures. Run the database-backed set with a throwaway loopback
-Postgres (any port but 5432) and Redis (any port but 6379):
+## Build, Lint & Test
 
 ```bash
-LITE_PUSH_DISPOSABLE=1 DATABASE_URL=postgres://postgres@127.0.0.1:<pg-port>/postgres \
-  REDIS_URL=redis://127.0.0.1:<redis-port> cargo test -- --include-ignored
+# Verify pinned Petrel and PetrelCatbird sibling commits before building or releasing
+./scripts/check-canonical-sibling-provenance.sh
+
+# 1. catbird/ BFF gateway
+(cd catbird && cargo fmt -- --check && cargo clippy --locked && cargo test --locked)
+(cd catbird && cargo run --locked --bin catbird)
+
+# 2. circle-appview/ encrypted Circles AppView
+(cd circle-appview && cargo fmt -- --check && cargo clippy --locked && cargo test --locked)
+(cd circle-appview && cargo test --locked --features shuttle --test shuttle_access_and_nonce)
 ```
 
-Ignored tests added with the sealed wake envelope and session-scoped wake keys,
-and the exact dependency each needs:
+### CI & `CATBIRD_INTEL_READ_TOKEN` Gating (`.github/workflows/nest-ci.yml`)
 
-| Test | Needs |
-|------|-------|
-| `services::push::request_events::paired_harness::live_ds_worker_to_nest` | A running mls-ds worker process started by `mls-ds/e2e-tests`, plus `CATBIRD_REQUEST_PUSH_PAIRED_DIR` and `CATBIRD_REQUEST_PUSH_TEST_DB`. Fails standalone by design. |
-| `services::push::request_events::c32_paired_harness::live_ds_worker_to_nest_c32` | Same paired mls-ds process and variables as above. |
-| `tests/c26_paired_nest.rs` `live_c26_nest_proxy_worker` | A delivery-service URL and fixture paths written to its stdin by the mls-ds e2e scenario `c26_maximum_device_limits`, which launches it as a companion process. |
-| `tests/push_session_signout.rs` `signing_out_a_session_revokes_only_its_wake_keys` | Disposable Postgres and Redis (command above). |
-| `tests/push_session_signout.rs` `wake_keys_follow_an_upgraded_session_and_are_revoked_with_it` | Disposable Postgres and Redis. |
-| `tests/push_session_signout.rs` `cleanup_retired_session_revokes_leaving_session_wake_keys_and_preserves_other_sessions` | Disposable Postgres and Redis. |
+`nest-ci.yml` tests `catbird` and `circle-appview` in parallel on Rust `1.97.1` with PostgreSQL 16 (`127.0.0.1:5440`) and disposable Redis (`127.0.0.1:6390`, plus host `127.0.0.1:6379` for isolated OAuth upgrade spawns):
 
-## Environment Variables
+- `catbird/tests/intel_xrpc_proxy_tests.rs` exercises the live `catbird-intel` proxy against a real Bun `catbird-intel` server when `../../catbird-intel` is checked out beside `nest`.
+- Because `joshlacal/catbird-intel` is a private repository, CI checks `secrets.CATBIRD_INTEL_READ_TOKEN` (`#73`): when present, CI clones `catbird-intel`, installs Bun `2.2.0`, and runs `bun install --frozen-lockfile`; when absent (e.g., public fork runs), the optional checkout steps are skipped cleanly without failing `cargo test`.
 
-Use `CATBIRD__REDIS__URL` for Redis or Valkey and `SESSION_ENCRYPTION_KEY` for session encryption. OAuth sign-in uses a P-256 private signing key, the client metadata identifier and the registered redirect URI. See the [gateway setup guide](catbird/README.md) for the exact settings and readiness check.
+### Ignored Tests (`catbird/`)
 
-## Architecture
+`#[ignore]` marks tests requiring external processes or dedicated disposable stores. Do not add new `#[ignore]` tests when the disposable Postgres/Redis harness suffices:
 
-```
-Catbird iOS --[Session Cookie]--> Nest Gateway --[DPoP + Access Token]--> User PDS
+```bash
+cd catbird
+LITE_PUSH_DISPOSABLE=1 \
+  DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres \
+  REDIS_URL=redis://127.0.0.1:6390 \
+  CATBIRD_REQUEST_PUSH_TEST_DB=postgres://postgres@127.0.0.1:5440/postgres \
+  cargo test --locked --test push_session_signout -- --include-ignored
 ```
 
-### Request Flow
-1. iOS sends request with session cookie
-2. Nest validates cookie against Redis
-3. Nest retrieves/refreshes ATProto access token from Redis
-4. Nest signs request with DPoP and forwards to PDS
-5. Nest returns the upstream response with permitted headers, streaming larger responses where supported.
+| Test | Dependency |
+|------|------------|
+| `services::push::request_events::paired_harness::live_ds_worker_to_nest` | Paired `mls-ds` worker process launched from `mls-ds/e2e-tests` with `CATBIRD_REQUEST_PUSH_PAIRED_DIR` and `CATBIRD_REQUEST_PUSH_TEST_DB`. |
+| `services::push::request_events::c32_paired_harness::live_ds_worker_to_nest_c32` | Same paired `mls-ds` harness (`C32` scenario). |
+| `tests/c26_paired_nest.rs` (`live_c26_nest_proxy_worker`) | Companion process driven over stdin by `mls-ds` `c26_maximum_device_limits`. |
+| `tests/push_session_signout.rs` (3 cases) | Disposable Postgres and Redis (`nest-ci.yml` runs this suite explicitly). |
 
-### Chat proxy path (nest is NOT MLS-free)
+## `catbird/` Gateway Architecture
 
-MLS implementation and storage live in **mls-ds**, but nest is on the hot chat request path. `handlers/atproto.rs::proxy_xrpc` sends every `blue.catbird.chat.*` NSID except `blue.catbird.chat.defs` through `MlsAuthService::proxy_clean_chat_request` (`services/mls_auth.rs`) to `CATBIRD__MLS__SERVICE_URL` whenever chat routing is enabled (`mls.service_url` set, `chat.enabled`, or `CHAT_ENABLED=1`). Each request carries a fresh PDS-issued user service-auth token (`aud` = `CATBIRD__MLS__SERVICE_DID`, default `did:web:mlschat.catbird.blue`; `lxm` = the NSID) and an `x-catbird-chat-device-id` header.
-
-- `CHAT_ENDPOINTS` (44 NSIDs, count pinned in `tests/integration_tests.rs`, matching `blue.catbird.chat.authFull`) is the `lxm` allowlist. `services/service_auth.rs` refuses to mint a token for a chat NSID that is not listed, so a procedure missing from the list fails for every client. The list includes the encrypted direct-request procedures (`prepareDirectRequest`, `publishDirectRequest`, `publishDirectRequestKeys`, `cancelDirectRequestPreparation`, `getDirectRequestOutcome`), invite-link and join-request procedures (`createInviteLink`, `revokeInviteLink`, `listInviteLinks`, `redeemInviteLink`, `resolveJoinRequest`, `withdrawJoinRequest`, `listJoinRequests`, `listOwnJoinRequests`), `approveDevice`, `acknowledgeEntries`, `registerPushGateway`, `relaySpaceCredential`, `relaySpaceRead`, and `getDeviceKey`. Public unauthenticated `blue.catbird.chat.getInviteLinkPreview` and WebSocket-only `blue.catbird.chat.subscribeEvents` are intentionally excluded.
-- Method names are matched byte for byte, so `validate_proxy_lexicon` refuses any name with an uppercase letter in its authority and any letter-case variant of a gated, blocked or specially routed method (`is_non_canonical_policy_nsid`). The reference PDS matches method names case-insensitively; without this a variant such as `com.atproto.server.getserviceauth` would skip the gateway's check and still be served upstream.
-- `proxy_body_limit` bounds the request body before any token is minted: 16 MiB for `publishDirectRequest` and `publishDirectRequestKeys`, 64 KiB for `prepareDirectRequest` and `cancelDirectRequestPreparation`, 10 MiB for everything else. A larger body gets `413 RequestTooLarge` and never reaches the DS or the PDS.
-- Legacy `blue.catbird.mlsChat.*` is no longer intercepted (`MlsAuthService::is_mls_lexicon` matches clean-chat only); it goes through the generic PDS proxy like any other NSID.
-
-### Push notifications (nest owns ALL push — social + chat)
-
-Since July 2026, nest is the single push-notification owner for Catbird
-(`bluesky-push-notifier` is **deprecated**). The gateway has three push components:
-
-- **`services/push/`** — APNS delivery pipeline: `apns.rs` (sender),
-  `decision.rs` (should-notify logic — use staleness guards, not
-  notification-type exclusion), `preferences.rs`, `queue.rs`,
-  `registry.rs` (device tokens), `subscriptions.rs` (activity
-  subscriptions), `moderation_verdict.rs`, `thread_mutes.rs`.
-  Moderation is resolved per actor from `app.bsky.actor.defs#viewerState` via
-  one authenticated `getProfile`, cached briefly in `actor_moderation_verdict`.
-  Nest does **not** mirror mutes, blocks or moderation-list membership — doing
-  so put unbounded list pagination inside the decision path and wedged the
-  worker. See ADR-022.
-- **`services/chat_poll/`** — polls `chat.bsky.convo.getLog` for enrolled
-  accounts and enqueues chat push (`poller.rs`, `scheduler.rs`,
-  `rate_budget.rs` per-PDS budgets, `mute_sync.rs`). The worker starts only when chat polling is enabled and its release gate is open.
-- **`services/push/gateway.rs` — D2 MLS Push Gateway** (handlers in `handlers/push_gateway.rs`).
-  - `POST /xrpc/blue.catbird.push.registerKey` (session auth) stores the device's encrypted native APNs/FCM token and returns an opaque 256-bit `pushKey` bound to the account DID, device ID, app ID and one delivery service DID. The device then registers that key with its DS through `blue.catbird.chat.registerPushGateway`.
-  - **Which delivery service a key is bound to** (`resolve_user_push_delivery_service`): the `deliveryService` of the account's public `blue.catbird.chat.declaration/self` record is primary whenever the allowlist is non-empty, read with one credential-free `com.atproto.repo.getRecord` from the DID document's `#atproto_pds` (`services/push/delivery_service_declaration.rs`: no redirects, 10 s deadline, 64 KiB cap, strict decode; only a structured `RecordNotFound` means "no record"). A declared service is accepted for push registration only if it is on the allowlist: `mls.service_did` by default, or `CATBIRD_PUSH_DECLARATION_DELIVERY_SERVICES` (comma-separated DIDs; set but empty disables declaration reads for push-key binding). Malformed, unavailable, or disallowed declarations fail closed and never fall back to a stale DID-document `#atproto_mls` entry. Only when the PDS returns `RecordNotFound` (or the allowlist is empty) does lookup fall back to the deprecated `#atproto_mls` service in the user's DID document (logging a deprecation warning). The binding is stored with the key and never re-read on `deliver`; it changes only when the device registers again. Failures: `400 InvalidMlsServiceDid` when nothing usable is declared, the declared service is not allowed, or the account's DID document can never be read (the directory or host answers 404 or 410, the DID is not a valid `did:plc` or `did:web`, a `did:web` host is refused by the SSRF check, or the document is over 256 KiB); `503 TemporarilyUnavailable` when the DID document or PDS failed in a way a retry can fix (no connection, any other HTTP status, an interrupted body). `getServiceAuth` (`resolve_user_mls_service_did`, recorded in `docs/DECISIONS.md` 2026-12-15) uses the same declaration-first resolution for `blue.catbird.chat.*` / `blue.catbird.partridge.*` / `com.atproto.space.*` LXMs, accepting any valid `is_supported_delivery_service_did` declared in the user's own `blue.catbird.chat.declaration/self` record (with deprecated `#atproto_mls` fallback only on `RecordNotFound`) while keeping its TTL cache strictly isolated from push allowlist enforcement. Each delivery service's own DID document (`#atproto` verifying key via `resolve_ds_atproto_key`, and `aud = <ds_did>#atproto_mls`) is unchanged.
-  - `POST /xrpc/blue.catbird.push.deliver` sits outside session auth. The DS signs a `#atproto` DID-JWT (ES256 or ES256K) bound to `htm`, `htu` (path `/xrpc/blue.catbird.push.deliver`), `iat`/`exp` (±60 s skew, ≤60 s lifetime), a single-use `jti` and the body SHA-256. Bodies are capped at 16 KiB.
-  - The delivery service supplies wake metadata: `wakeKind` (`applicationMessage`, `controlTransition`, `directRequest`, `welcome`, `group_join_fulfillment_needed`, `group_join_request_pending`, or `deviceAdded`), `conversationId`, `generation`, `seq`, `epoch`, and an optional `ciphertext` of at most 2,200 bytes. Any other field, including `aps`, `title` or `body`, is `400 InvalidRequest`. Nest seals and pads the default provider envelope. The device opens it to recover the wake metadata. See the payload-format tests in [gateway.rs](catbird/src/services/push/gateway.rs).
-  - Unknown, revoked or wrong-DS `pushKey`s all get the same `202 {"accepted": true}` (constant-time comparison). `410 PushTokenGone` is returned only when the calling DS is the key's bound service and the provider reported the native token unregistered. Per-DS and per-key token buckets drop floods before any provider call.
-  - `deliver` has its own pre-authentication limit, `PUSH_DELIVER_IP_LIMIT` (1,200 requests a minute per source IP, `middleware/rate_limit.rs`), counted separately from the sign-in limiter. Over it the caller gets `429 RateLimited`. The caller's DID document is read with a 256 KiB cap enforced while streaming, because it is fetched before the signature is verified.
-  - Each key records the fingerprint of the session that registered it (`push_gateway_keys.auth_session_fingerprint`). The key is revoked when that session signs out or calls `unregisterPush` for the same app, follows the session through a scope upgrade, and is deleted with the account in account erasure. There is no `unregisterKey` method.
-  - FCM delivery needs `CATBIRD_FCM_PROJECT_ID` and `CATBIRD_FCM_BEARER_TOKEN`. WebPush is not configured.
-  - **Direct-request wakes:** the DS worker wakes a recipient's devices (`wakeKind=directRequest`) for a published encrypted direct request. A provider failure is redelivered by the DS's durable retry, a lost gateway ACK is retried with an identical wake (same collapse ID and envelope), a request answered before the wake is never woken, and a device that re-registered with an FCM token is woken only through FCM. The paired qualification tests are in `services/push/request_events/` (`#[cfg(test)]`, `#[ignore]`): `paired_harness::live_ds_worker_to_nest` (t16) and `c32_paired_harness::live_ds_worker_to_nest_c32` (C32). `mls-ds/e2e-tests` starts them as a second process with `CATBIRD_REQUEST_PUSH_PAIRED_DIR` (a `/tmp/<prefix>*` directory) and `CATBIRD_REQUEST_PUSH_TEST_DB`; they do not run standalone.
-
-Client-facing endpoints in `handlers/push.rs`: `register_push`,
-`unregister_push`, `get_preferences`, `put_preferences_v2`,
-`list_activity_subscriptions`, `put_activity_subscription`. MLS wake keys are
-registered through `blue.catbird.push.registerKey` (above).
-
-
-### Circles (nest holds NO Circle role)
-
-Nest holds **zero Circle role**. Nest does not create Circles, track membership, hold Circle projections/leases/outbox, mint client attestations for the AppView, or bridge push notifications. The Circle AppView (`nest/circle-appview`) is a standalone service with its own OAuth confidential client identity. Nest is solely a confidential OAuth gateway and generic `/*lexicon` proxy; its only relevance to Circles is that the generic proxy forwards client-supplied `atproto-proxy` headers upstream to route requests to the standalone Circle AppView (`did:web:circles.catbird.blue#atproto_circles`).
-### Source Structure
-
+```text
+Catbird Client --[Bearer / catbird_session]--> catbird Gateway --[DPoP + PQ TLS]--> User PDS / Home mls-ds / catbird-intel
 ```
-nest/catbird/src/
-├── main.rs              # Entry point, Axum router setup
-├── lib.rs               # Library exports
-├── error.rs             # Error types
-├── metrics.rs           # Prometheus metrics
-├── config/              # Configuration loading
+
+### Generic PDS Proxy, Header Forwarding, Intel & Moderation Intake
+
+1. **Session & DPoP proxy:** Validates session cookie or bearer token against encrypted Redis/Valkey records (`AES-256-GCM`), refreshes expired upstream tokens using per-account DPoP nonces (`services/dpop_nonce_cache.rs`), signs the upstream PDS request with DPoP, and streams permitted upstream response headers and bodies.
+2. **Per-call `x-atproto-bsky-topics` forwarding (`#71`):** Forwards client-supplied `x-atproto-bsky-topics` headers (validated and bounded up to **2 KiB**) on proxied XRPC calls to the user's PDS so feed generators and AppViews receive per-request topic hints without unbounded header amplification.
+3. **`catbird-intel` XRPC proxy (`#66`):** Routes `blue.catbird.intel.*` and `blue.catbird.onboarding.*` XRPC requests to the internal `catbird-intel` service with bounded decompression, stream-concurrency semaphores, and BFF service/HMAC assertions (`tests/intel_xrpc_proxy_tests.rs`). *(Note: on `main` `03226fd22c22`, `blue.catbird.intel.getSpamLabels` proxying, live Intel spam-label wiring into push verdicts, and orphaned `chat_poll` row cleanup live on bookmark `agy/spam-labels-bridge-20261215` / `nest#76` pending local `main` sync.)*
+4. **First-party Catbird moderation report intake (`#atproto_labeler`):** `handlers/moderation.rs` (backed by migration `20261213000000_catbird_moderation_reports.up.sql`) accepts first-party moderation reports targeted at Catbird's `#atproto_labeler` service alongside standard `atproto-proxy` forwarding.
+
+### Encrypted Chat Proxy Path & MLS Resilience (`#75`)
+
+MLS group sequencing and storage live in **`mls-ds`**, while `catbird` sits on the hot XRPC request path whenever chat routing is enabled (`mls.service_url` set, `chat.enabled`, or `CHAT_ENABLED=1`):
+
+- **`CHAT_ENDPOINTS` (`44` NSIDs):** `handlers/atproto.rs::proxy_xrpc` routes every `blue.catbird.chat.*` NSID (except `defs`) through `MlsAuthService::proxy_clean_chat_request` (`services/mls_auth.rs`), minting a short-lived PDS `getServiceAuth` JWT (`lxm` = exact NSID) and forwarding `x-catbird-chat-device-id`. `services/service_auth.rs` refuses to mint tokens for any chat NSID outside the 44-method `CHAT_ENDPOINTS` allowlist (matching `blue.catbird.chat.authFull`; public unauthenticated `getInviteLinkPreview` and WebSocket `subscribeEvents` are intentionally excluded).
+- **Declaration-first home-DS resolution (`#75`, `0d6ee40406cb`):** Both `resolve_user_push_delivery_service` (for `blue.catbird.push.registerKey`) and `resolve_user_mls_service_did` (for `getServiceAuth` across `blue.catbird.chat.*`, `blue.catbird.partridge.*`, and `com.atproto.space.*` LXMs) resolve the user's home delivery service primarily from their public PDS record `blue.catbird.chat.declaration/self` via credential-free `com.atproto.repo.getRecord` (no redirects, 10 s deadline, 64 KiB cap, strict decode). Malformed, unavailable, or disallowed declarations fail closed (`400 InvalidMlsServiceDid` or retryable `503 TemporarilyUnavailable`) rather than falling back to a stale DID-document `#atproto_mls` entry; deprecated `#atproto_mls` fallback occurs only on structured `RecordNotFound` (or when `CATBIRD_PUSH_DECLARATION_DELIVERY_SERVICES` is explicitly empty for push binding), with isolated caches between push allowlisting and `getServiceAuth`.
+- **Canonical NSID & body fences:** `validate_proxy_lexicon` rejects uppercase authority segments or letter-case variants of policy-routed NSIDs (`is_non_canonical_policy_nsid`). `proxy_body_limit` enforces 16 MiB for `publishDirectRequest` / `publishDirectRequestKeys`, 64 KiB for `prepareDirectRequest` / `cancelDirectRequestPreparation`, and 10 MiB otherwise (`413 RequestTooLarge` before token minting). Upstream MLS error responses are normalized in `handlers/mls_proxy_response.rs`.
+
+### Unified Push Notifications (`#72`, `#73`)
+
+`catbird` owns all push delivery across social notifications, Bluesky DMs, and encrypted MLS wakes (`bluesky-push-notifier` is retired):
+
+- **`services/push/` — APNs & FCM HTTP v1 Social/DM Pipeline (`#72`, `#73`):**
+  - Delivers notifications over both **APNs** (`apns.rs`) and **service-account FCM HTTP v1** (`90efa9071cf9`) across social, Bluesky DM, and MLS push channels.
+  - **Bot & suspected-spam preference filters (`#73`, `f6958dbf27d3`):** Exposes separate per-account notification preference booleans `filterAutomatedAccounts` (suppresses social pushes from accounts declaring automation) and `filterSuspectedSpam` (suppresses social pushes from actors carrying trusted spam labels).
+  - **Engagement rollups & rich speaker delimitation (`#72`):** Supports retry-idempotent engagement rollups for likes and reposts (`20261213150000_push_engagement_rollups_and_avatars`), reaction subtitles, passive interruption levels, isolated thread IDs, and cached actor avatars.
+  - **Bounded moderation checks:** Resolves viewer moderation per actor via one authenticated `getProfile` (`actor_moderation_verdict` cache) without paginating unbounded mute/block lists inside the worker.
+- **`services/chat_poll/` — Bluesky DM Poller:** Polls `chat.bsky.convo.getLog` with adaptive activity intervals (`20261202000000_chat_poll_adaptive_activity`), catch-up holds, and per-PDS rate budgets when enabled.
+- **`services/push/gateway.rs` — D2 MLS Push Gateway (`SealedWake` v2):**
+  - `POST /xrpc/blue.catbird.push.registerKey` (session auth) stores the encrypted native APNs/FCM token and binds an opaque 256-bit `pushKey` to `(account DID, device ID, app ID, allowed mls-ds DID, auth_session_fingerprint)`. Keys follow session scope upgrades and are automatically revoked on session sign-out, `unregisterPush`, or account erasure.
+  - `POST /xrpc/blue.catbird.push.deliver` (pre-auth IP limit `1,200/min`, ES256/ES256K `#atproto` DS JWT with body SHA-256 + single-use `jti`, 16 KiB body cap) accepts wake metadata (`applicationMessage`, `controlTransition`, `directRequest`, `welcome`, `group_join_fulfillment_needed`, `group_join_request_pending`, `deviceAdded`, plus optional ≤ 2,200-byte `ciphertext`) and seals a padded provider envelope via APNs or FCM HTTP v1.
+
+### Circles Separation & `circle-appview/`
+
+`catbird` holds **zero Circle business logic**: it forwards client-supplied `atproto-proxy` headers upstream to `circle-appview` (`did:web:circles.catbird.blue#atproto_circles`). All Circle indexing, `MemberRefreshCoordinator` coalescing, `SpaceLockManager` locking, STAR v0.2 / LtHash verification, and `#identity`/`#account` lifecycle purging live in [`circle-appview/`](circle-appview/README.md).
+
+### OAuth Sign-In, Scope Upgrades (`#70`), and Partridge Scopes (`#74`)
+
+1. **Login & repeated-callback replay (`services/oauth_callback_replay.rs`):** Single-flights `(state, code)` token exchanges and replays `302` redirects (without cookies) within 60 s so duplicate browser callbacks do not fail single-use codes.
+2. **Upfront Spaces scopes (`services/spaces_probe.rs`):** On PDSes supporting AT Protocol Spaces, fresh sign-ins request `default_spaces_sign_in_scopes()` (Partridge encrypted-chat scopes + Circle Space scopes; overridden via `CATBIRD__OAUTH__SPACES_SIGN_IN_SCOPES`). `catmos-web` similarly bundles `default_catmos_upgrade_scopes()` upfront when `CATMOS_OAUTH_MAX_SCOPES` permits, falling back to `CATMOS_OAUTH_SCOPES` on `invalid_scope`.
+3. **Progressive scope upgrade & retry supersede (`#70`, `d6f0be81c3c5`):** `POST /auth/upgrade` -> consent -> `/auth/upgrade/exchange` -> `/auth/upgrade/commit`. Retrying a scope upgrade supersedes an unfinished in-flight upgrade cleanly while keeping the existing session live until commit.
+4. **Partridge Space scopes (`#74`, `models/oauth_upgrade.rs`):**
+   - `PARTRIDGE_MAILBOX_SPACE_SCOPE`: `space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete`
+   - `PARTRIDGE_CONVERSATION_SPACE_SCOPE`: `space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek`
+   - Create-only transparency repo scopes: `repo:blue.catbird.chat.device?action=create` and `repo:blue.catbird.chat.deviceRevocation?action=create`. Retired `blue.catbird.labyrinth.*` scopes are rejected.
+
+### `catbird/` Source Layout
+
+```text
+catbird/src/
+├── main.rs, lib.rs, error.rs, metrics.rs
+├── config/mod.rs
 ├── bin/
-│   └── session_migrate.rs # One-off session-store migration tool
+│   ├── account_data.rs        # Operator CLI for account deletion & retention maintenance
+│   └── session_migrate.rs     # Session-store migration utility
 ├── handlers/
-│   ├── atproto.rs       # XRPC proxy handler (chat routing + body limits)
-│   ├── push.rs          # Push registration + preferences endpoints
-│   ├── push_gateway.rs  # D2 MLS push gateway: registerKey, deliver
-│   ├── oauth_upgrade.rs # Progressive scope upgrade endpoints
-│   ├── chat_poll.rs     # Chat-poll enrollment endpoints
-│   └── mod.rs
-├── middleware/
-│   ├── auth.rs          # Session validation middleware
-│   ├── rate_limit.rs    # Rate limiting (tower_governor)
-│   └── mod.rs
-├── models/              # Request/response types
-├── routes/              # Route definitions
-└── services/
-    ├── atproto_client.rs  # Upstream PDS client
-    ├── crypto.rs          # DPoP key management
-    ├── mls_auth.rs        # Chat proxy: CHAT_ENDPOINTS, proxy_body_limit, forwards blue.catbird.chat.* to mls-ds (live hot path)
-    ├── service_auth.rs    # PDS service-auth minting; per-audience lxm allowlists
-    ├── oauth_authorize.rs # PAR with byte-exact raw scopes
-    ├── oauth_upgrade.rs   # Progressive scope upgrade (allowlisted scopes only)
-    ├── push/              # APNS pipeline + D2 gateway (see Push notifications above)
-    ├── chat_poll/         # chat.bsky poller (see Push notifications above)
-    ├── redis_auth_store.rs # Session/auth persistence in Redis/Valkey
-    ├── redis_crypto.rs    # Encryption for Redis-stored secrets
-    └── ssrf.rs            # SSRF prevention
+│   ├── atproto.rs             # Generic PDS XRPC proxy, x-atproto-bsky-topics, chat & Intel routing
+│   ├── chat_poll.rs           # Bluesky DM polling enrollment endpoints
+│   ├── mls_proxy_response.rs  # Upstream mls-ds response normalization
+│   ├── moderation.rs          # First-party Catbird moderation report intake (#atproto_labeler)
+│   ├── oauth_upgrade.rs       # Progressive OAuth scope upgrade (with retry supersede)
+│   ├── push.rs                # Social/DM push registration, filterAutomatedAccounts & filterSuspectedSpam prefs
+│   └── push_gateway.rs        # D2 MLS push gateway: registerKey, deliver
+├── middleware/                # Session auth, tower_governor rate limiting, request IDs
+├── models/                    # API types and Partridge / Circle allowlisted OAuth scopes
+├── routes/                    # Axum router definitions (/auth/*, /xrpc/*, /live, /ready)
+└── services/                  # Petrel OAuth/CAB, DPoP nonce cache, Redis AES-GCM store, push (APNs + FCM v1), chat_poll, mls_auth, service_auth, spaces_probe, SSRF guards
 ```
 
-## Key Dependencies
+## Production Deployment
 
-- **axum** 0.7 - Web framework
-- **Petrel Rust** provides AT Protocol OAuth, XRPC and identity. **PetrelCatbird** supplies the generated Catbird lexicon types. The release provenance check verifies both sibling checkouts.
-- **redis** 0.25 - Session storage
-- **p256 / jsonwebtoken** - DPoP and JWT signing
-- **tower-http** - CORS, tracing, request IDs
-- **tower_governor** - Rate limiting
-
-## Auth Flow
-
-1. **Login**: iOS requests login URL -> Nest generates PAR -> redirects to PDS
-2. **Callback**: PDS redirects to Nest -> token exchange (Private Key JWT) -> creates Redis session -> redirects to the client, which redeems a short-lived code in the exchange flow
-   - **Repeated callback requests** (`services/oauth_callback_replay.rs`): browsers sometimes ask for the callback URL twice (Safari drops the first request and sends it again, or reloads it). The authorization code works once, so one request per `(state, code)` does the work, in its own task so a dropped connection cannot stop it halfway, and a repeat within 60 seconds is sent to the same redirect. Only a `302` that sets no cookie is replayed; any other outcome releases the claim so a retry can run. A repeat waits up to 20 seconds for the first request, then gets `409`.
-   - **Sign-in scopes on a Spaces server**: when the account's server implements Spaces, sign-in also asks for `default_spaces_sign_in_scopes()` (`config/mod.rs`): the encrypted-chat scopes and both Circle space scopes, so turning on chat or Circles later needs no second consent screen. Every one must be declared in the static client metadata at `https://catbird.blue/oauth-client-metadata.json` and its space type must be a published lexicon, or the authorization server refuses consent. `CATBIRD__OAUTH__SPACES_SIGN_IN_SCOPES` overrides the list; set it empty to turn the addition off.
-3. **Requests**: Cookie validated -> access token retrieved from Redis -> refreshed if expired -> DPoP-signed request to PDS
-4. **Scope upgrade** (`services/oauth_upgrade.rs`): `POST /auth/upgrade` (session + browser nonce) -> PDS consent -> fixed callback `https://catbird.blue/oauth/permission-callback` -> `POST /auth/upgrade/exchange` -> `POST /auth/upgrade/commit`. Commit activates the candidate session atomically; the old session stays live until then. Only `ALLOWED_UPGRADE_SCOPES` can be requested.
-
-### Partridge Space scopes
-
-Partridge history backup needs two Space scopes, in these exact explicit forms (`models/oauth_upgrade.rs`; `MAX_SCOPE_LEN` is 512, with explicit allowlist pass-through for `ALLOWLISTED_UPGRADE_SCOPES`):
-
-- `PARTRIDGE_MAILBOX_SPACE_SCOPE`: `space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete`
-- `PARTRIDGE_CONVERSATION_SPACE_SCOPE`: `space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.mek`
-- Create-only MLS transparency repo scopes (`B4`/`Y-6`): `repo:blue.catbird.chat.device?action=create` (`MLS_CHAT_DEVICE_REPO_SCOPE`) and `repo:blue.catbird.chat.deviceRevocation?action=create` (`MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE`).
-
-`oauth_authorize::start_auth_with_raw_scopes` passes the original scope strings to Petrel for the pushed authorization request so Swan receives the exact allowlisted values. Retired `blue.catbird.labyrinth.*` scopes and bare `space:blue.catbird.partridge.mailbox?manage=create&manage=delete` / `space:blue.catbird.partridge.conversation?authority=*` forms are not allowlisted. Both Partridge Space scopes are part of `default_max_scopes()` and the commented `CATBIRD__OAUTH__MAX_SCOPES` example in `catbird/.env.example` and `catbird/config/default.toml`.
-
-Catmos keeps two scope lists. `CATMOS_OAUTH_SCOPES` (default `atproto transition:generic`) is the base list used on PDSes without Spaces support (so non-Spaces PDSes never reject sign-in on `space:` scopes). `CATMOS_OAUTH_MAX_SCOPES` (whitespace-separated, optional) is the ceiling declared in client metadata; it always includes the sign-in scopes, and when unset it adds `default_catmos_upgrade_scopes()` (blob, `repo:blue.catbird.partridge.mailboxKeys`, the `chat.device` and `deviceRevocation` create scopes, and both Partridge Space scopes). When the account's server passes the Spaces probe at login and `CATMOS_OAUTH_MAX_SCOPES` declares those encrypted-chat scopes, `catmos-web` bundles them upfront on fresh sign-ins (with automatic `invalid_scope` fallback to `CATMOS_OAUTH_SCOPES`) to avoid a second consent screen.
-
-## Deployment
-
-Nest runs as a systemd service (`catbird-nest-prod.service`) on port 3006 (3000 is the default outside production), launched via `doppler run --project catbird-nest --config prd -- .../target/release/catbird`.
-
-> **Note:** `catbird-nest-dev.service` is the **disabled legacy unit** (inactive/dead) — `dev-api.catbird.blue` was retired ~Apr 2026. `catbird-nest-prod` is the live deployment.
-
-```bash
-# Restart after deploy
-sudo systemctl restart catbird-nest-prod
-
-# Check status
-sudo systemctl status catbird-nest-prod
-
-# View logs
-sudo journalctl -u catbird-nest-prod -f
-```
-
-Secrets are managed via Doppler — never hardcode credentials. The server is Linux x86_64; build release binaries on the server or cross-compile.
-
-## Security Notes
-
-- The client holds a Nest session identifier. Nest stores upstream refresh tokens.
-- DPoP handled entirely by Nest
-- SSRF prevention on upstream requests (`services/ssrf.rs`)
-- Rate limiting on all endpoints
-- Redis for session storage (not in-process memory)
-- Never commit secrets, tokens, or credentials to this repo
+- `catbird-nest-prod.service` runs on port `3006` (`3000` default in dev) via `doppler run --project catbird-nest --config prd` (`catbird-nest-dev.service` is retired/disabled).
+- `catbird-circle-appview.service` runs `circle-appview` against PostgreSQL `circle_appview` (see [`circle-appview/README.md`](circle-appview/README.md)).
+- Never hardcode or commit credentials, private keys, or tokens.

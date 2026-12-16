@@ -1,6 +1,8 @@
-# Original Nest implementation checklist
+# Original Nest implementation checklist (Historical)
 
-Historical planning record. For the implemented session, proxy and push flows, see the [architecture guide](NEST_ARCHITECTURE.md).
+> **Historical planning record.** This early bootstrap checklist predates the production architecture: `atrium-oauth` and response-mutating JSON enrichment were replaced by **`Petrel Rust`** (confidential OAuth CAB / DPoP and `PetrelCatbird` lexicons), unified APNs + FCM HTTP v1 push delivery (`filterAutomatedAccounts`, `filterSuspectedSpam`, engagement rollups, and `SealedWake` v2 MLS wakes), `blue.catbird.chat.*` and `blue.catbird.intel.*` XRPC proxying, and the standalone **`circle-appview/`** service.
+>
+> For current architecture and active components, see [README.md](README.md), [NEST_ARCHITECTURE.md](NEST_ARCHITECTURE.md), [AGENTS.md](AGENTS.md), [catbird/README.md](catbird/README.md), and [circle-appview/README.md](circle-appview/README.md).
 
 ## Phase 1: Foundation & Setup
 - [ ] **Project Structure:** Ensure `axum`, `tokio`, `tracing`, `config` are set up in `main.rs`.
