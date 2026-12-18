@@ -49,6 +49,15 @@ pub const PARTRIDGE_CONVERSATION_SPACE_SCOPE: &str = "space:blue.catbird.partrid
 /// Create-only repository scope for Web Tile (`ing.dasl.masl`) publishing.
 pub const WEB_TILE_MASL_REPO_SCOPE: &str = "repo:ing.dasl.masl?action=create";
 
+/// Bluesky app permissions for the Blacksky AppView, requested when a granular session
+/// switches to that AppView preset (`include:` audiences must be a concrete `did#service`).
+pub const BLACKSKY_APPVIEW_SCOPE: &str =
+    "include:app.bsky.authFullApp?aud=did:web:api.blacksky.community%23bsky_appview";
+
+/// Bluesky app permissions for the Eurosky AppView preset.
+pub const EUROSKY_APPVIEW_SCOPE: &str =
+    "include:app.bsky.authFullApp?aud=did:web:api.eurosky.network%23bsky_appview";
+
 /// Minimum length of browser nonce
 pub const MIN_BROWSER_NONCE_LEN: usize = 16;
 
@@ -75,6 +84,8 @@ pub const ALLOWLISTED_UPGRADE_SCOPES: &[&str] = &[
     PARTRIDGE_MAILBOX_SPACE_SCOPE,
     PARTRIDGE_CONVERSATION_SPACE_SCOPE,
     WEB_TILE_MASL_REPO_SCOPE,
+    BLACKSKY_APPVIEW_SCOPE,
+    EUROSKY_APPVIEW_SCOPE,
 ];
 
 /// Request payload for initiating progressive OAuth upgrade (`POST /auth/upgrade`).

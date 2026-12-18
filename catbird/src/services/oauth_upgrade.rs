@@ -47,6 +47,8 @@ pub const ALLOWED_UPGRADE_SCOPES: &[&str] = &[
     crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE,
     crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE,
     crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
+    crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE,
+    crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE,
 ];
 
 const BSKY_AUTH_FULL_APP_NSID: &str = "app.bsky.authFullApp";
@@ -3412,5 +3414,47 @@ mod granular_permission_set_upgrade_tests {
         assert!(
             planned.contains(&crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string())
         );
+    }
+
+    #[test]
+    fn legacy_session_upgrade_keeps_transition_scopes_under_granular_default() {
+        // A session signed in before the granular default holds the legacy scopes and
+        // remembers no requested scopes. Its upgrade must re-request them, or the
+        // upgraded session would lose Bluesky access.
+        let current = crate::config::legacy_initial_scopes();
+        let max_scopes = crate::config::default_max_scopes();
+        let additional = vec![crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string()];
+
+        let planned = plan_upgrade_requested_scopes(&current, None, &max_scopes, &additional, DID)
+            .expect("plan upgrade");
+
+        assert!(planned.contains(&"transition:generic".to_string()));
+        assert!(planned.contains(&"transition:chat.bsky".to_string()));
+        assert!(planned.contains(&crate::models::oauth_upgrade::CIRCLE_SPACE_SCOPE.to_string()));
+    }
+
+    #[test]
+    fn granular_session_can_add_an_appview_preset() {
+        let remembered = crate::config::granular_initial_scopes();
+        let current = remembered.clone();
+        let max_scopes = crate::config::default_max_scopes();
+        let additional = vec![crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string()];
+        validate_additional_scopes(&additional).expect("preset is allowlisted");
+
+        let planned = plan_upgrade_requested_scopes(
+            &current,
+            Some(&remembered),
+            &max_scopes,
+            &additional,
+            DID,
+        )
+        .expect("plan upgrade");
+
+        assert!(planned.contains(&APP_INCLUDE.to_string()));
+        assert!(planned.contains(&CHAT_INCLUDE.to_string()));
+        assert!(planned.contains(&crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string()));
+        let requested = parse_all(&planned);
+        verify_upgrade_scope_coverage(&requested, &requested, DID)
+            .expect("verbatim grant covers the request");
     }
 }
