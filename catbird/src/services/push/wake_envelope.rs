@@ -402,15 +402,22 @@ mod tests {
     fn provider_visible_payload_holds_no_identifiers() {
         let keys = WakeKeys::derive(PUSH_KEY);
         let sealed = seal(&keys, APP_ID, &header(true), None).unwrap();
-        let text = serde_json::to_string(&sealed).unwrap();
-        let mut fields: Vec<&str> = sealed
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
+        let object = sealed.as_object().unwrap();
+        let mut fields: Vec<&str> = object.keys().map(String::as_str).collect();
         fields.sort_unstable();
         assert_eq!(fields, ["kid", "sealed", "v"]);
+
+        // The sealed field is random-looking base64url, so a short needle
+        // such as "seq" can occur in it by chance. Check the readable fields
+        // as text, and the sealed bytes for the identifiers long enough that
+        // a chance match is negligible.
+        let mut visible = object.clone();
+        visible.remove("sealed");
+        let visible = serde_json::to_string(&visible).unwrap();
+        let raw = BASE64URL
+            .decode(object["sealed"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(raw.len(), NONCE_LEN + WAKE_PLAINTEXT_LEN + TAG_LEN);
         for needle in [
             "3f0e6f0a",
             "conversationId",
@@ -420,7 +427,13 @@ mod tests {
             "seq",
             "epoch",
         ] {
-            assert!(!text.contains(needle), "payload leaks {needle}");
+            assert!(!visible.contains(needle), "payload leaks {needle}");
+            if needle.len() >= 8 {
+                assert!(
+                    !raw.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                    "sealed bytes leak {needle}"
+                );
+            }
         }
     }
 
