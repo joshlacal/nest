@@ -187,6 +187,10 @@ pub fn create_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             post(crate::handlers::chat_poll::update_mute_status),
         )
         .route(
+            "/blue.catbird.trends.getTopicPreviews",
+            get(crate::handlers::trends::get_topic_previews),
+        )
+        .route(
             "/:lexicon",
             get(atproto::proxy_xrpc).post(atproto::proxy_xrpc),
         )

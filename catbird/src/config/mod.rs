@@ -30,6 +30,9 @@ pub struct AppConfig {
     /// Standalone Community Intelligence & Onboarding XRPC service configuration.
     #[serde(default)]
     pub intel: IntelConfig,
+    /// Trending topic preview candidates (`blue.catbird.trends.getTopicPreviews`).
+    #[serde(default)]
+    pub trends: TrendPreviewsConfig,
     /// Client-facing runtime feature flags served at `GET /oauth/client-config` (`A2`).
     #[serde(default)]
     pub features: FeaturesConfig,
@@ -85,6 +88,93 @@ impl Default for IntelConfig {
             service_did: default_intel_service_did(),
             timeout_ms: default_intel_timeout_ms(),
             internal_bff_secret: None,
+        }
+    }
+}
+
+/// Trending topic preview candidates served at `blue.catbird.trends.getTopicPreviews`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TrendPreviewsConfig {
+    #[serde(default = "default_trends_enabled")]
+    pub enabled: bool,
+    /// Public AppView read for trend feeds and post hydration.
+    #[serde(default = "default_trends_appview_url")]
+    pub appview_url: String,
+    /// Labelers accepted on AppView reads. Bluesky's moderation labeler is always added.
+    #[serde(default = "default_trends_accept_labelers")]
+    pub accept_labelers: Vec<String>,
+    #[serde(default = "default_trends_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_trends_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
+    #[serde(default = "default_trends_failure_ttl_secs")]
+    pub failure_ttl_secs: u64,
+}
+
+fn default_trends_enabled() -> bool {
+    true
+}
+
+fn default_trends_appview_url() -> String {
+    "https://public.api.bsky.app".to_string()
+}
+
+fn default_trends_accept_labelers() -> Vec<String> {
+    vec![crate::services::trend_previews::BLUESKY_MODERATION_LABELER_DID.to_string()]
+}
+
+fn default_trends_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_trends_cache_ttl_secs() -> u64 {
+    600
+}
+
+fn default_trends_failure_ttl_secs() -> u64 {
+    60
+}
+
+impl Default for TrendPreviewsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_trends_enabled(),
+            appview_url: default_trends_appview_url(),
+            accept_labelers: default_trends_accept_labelers(),
+            timeout_ms: default_trends_timeout_ms(),
+            cache_ttl_secs: default_trends_cache_ttl_secs(),
+            failure_ttl_secs: default_trends_failure_ttl_secs(),
+        }
+    }
+}
+
+impl TrendPreviewsConfig {
+    /// Applies `TRENDS_PREVIEWS_*` environment overrides.
+    pub fn apply_env_overrides_from(
+        &mut self,
+        enabled: Option<&str>,
+        appview_url: Option<&str>,
+        accept_labelers: Option<&str>,
+    ) {
+        if let Some(value) = enabled {
+            self.enabled = matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            );
+        }
+        if let Some(value) = appview_url.map(str::trim).filter(|value| !value.is_empty()) {
+            self.appview_url = value.to_string();
+        }
+        if let Some(value) = accept_labelers {
+            let dids: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|did| did.starts_with("did:"))
+                .map(str::to_string)
+                .collect();
+            if !dids.is_empty() {
+                self.accept_labelers = dids;
+            }
         }
     }
 }
@@ -1131,6 +1221,13 @@ impl AppConfig {
                 app_config.intel.internal_bff_secret = Some(val);
             }
         }
+        app_config.trends.apply_env_overrides_from(
+            std::env::var("TRENDS_PREVIEWS_ENABLED").ok().as_deref(),
+            std::env::var("TRENDS_PREVIEWS_APPVIEW_URL").ok().as_deref(),
+            std::env::var("TRENDS_PREVIEWS_ACCEPT_LABELERS")
+                .ok()
+                .as_deref(),
+        );
 
         app_config
             .validate_chat_device_scopes()

@@ -28,6 +28,7 @@ pub mod service_auth;
 pub mod session_refresh;
 pub mod spaces_probe;
 mod ssrf;
+pub mod trend_previews;
 
 pub use atproto_client::{
     bounded_byte_stream, bounded_byte_stream_with_accounting, bounded_byte_stream_with_permit,
