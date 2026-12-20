@@ -189,12 +189,16 @@ impl TrendPreviewService {
     }
 
     async fn cached_or_load(&self, feed: &str, viewer_did: &str) -> Option<Vec<TopicPreviewPost>> {
-        self.sweep_if_full();
-        let slot = self
-            .slots
-            .entry(feed.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
-            .clone();
+        let Some(slot) = self.slot_for(feed) else {
+            // Every cached feed is mid-load; serve this one without caching it.
+            return match self.load(feed, viewer_did).await {
+                Ok(posts) => Some(posts),
+                Err(LoadError::Upstream(reason)) => {
+                    tracing::warn!(feed = %feed, reason, "Trend preview load failed");
+                    None
+                }
+            };
+        };
         let mut guard = slot.lock().await;
         let now = Instant::now();
         if let Some(cached) = guard.as_ref() {
@@ -217,16 +221,52 @@ impl TrendPreviewService {
         posts
     }
 
-    fn sweep_if_full(&self) {
-        if self.slots.len() < MAX_CACHED_FEEDS {
-            return;
+    /// The cache slot for `feed`, making room when the cache is full. Returns
+    /// `None` only when every slot is held by an in-flight load.
+    fn slot_for(&self, feed: &str) -> Option<Slot> {
+        if let Some(slot) = self.slots.get(feed) {
+            return Some(slot.clone());
         }
+        if self.slots.len() >= MAX_CACHED_FEEDS {
+            self.evict_to_make_room();
+        }
+        if self.slots.len() >= MAX_CACHED_FEEDS && !self.slots.contains_key(feed) {
+            return None;
+        }
+        Some(
+            self.slots
+                .entry(feed.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+                .clone(),
+        )
+    }
+
+    /// Drops expired and empty entries, then the soonest-expiring idle entries,
+    /// until the cache is below `MAX_CACHED_FEEDS`. Entries held by a loader stay.
+    fn evict_to_make_room(&self) {
         let now = Instant::now();
         self.slots.retain(|_, slot| match slot.try_lock() {
             Ok(guard) => guard.as_ref().is_some_and(|cached| cached.expires_at > now),
-            // A loader holds it right now; keep it.
             Err(_) => true,
         });
+        if self.slots.len() < MAX_CACHED_FEEDS {
+            return;
+        }
+        let mut idle: Vec<(Instant, String)> = self
+            .slots
+            .iter()
+            .filter_map(|entry| {
+                let guard = entry.value().try_lock().ok()?;
+                let expires_at = guard.as_ref()?.expires_at;
+                Some((expires_at, entry.key().clone()))
+            })
+            .collect();
+        idle.sort();
+        let excess = self.slots.len() + 1 - MAX_CACHED_FEEDS;
+        for (_, key) in idle.into_iter().take(excess) {
+            self.slots
+                .remove_if(&key, |_, slot| slot.try_lock().is_ok());
+        }
     }
 
     async fn load(&self, feed: &str, viewer_did: &str) -> Result<Vec<TopicPreviewPost>, LoadError> {
@@ -455,9 +495,23 @@ impl TrendPreviewService {
             .iter()
             .filter(|label| is_active_catbird_label(label, now))
             .filter_map(|label| label.get("uri").and_then(Value::as_str))
+            .filter_map(label_subject_author_did)
             .map(str::to_string)
             .collect())
     }
+}
+
+/// The author DID an account-level label applies to: the bare DID, or the
+/// account's `app.bsky.actor.profile/self` record. Labels on other records
+/// say nothing about the author.
+fn label_subject_author_did(subject: &str) -> Option<&str> {
+    if subject.starts_with("did:") {
+        return Some(subject);
+    }
+    let did = subject
+        .strip_prefix("at://")?
+        .strip_suffix("/app.bsky.actor.profile/self")?;
+    (did.starts_with("did:") && !did.contains('/')).then_some(did)
 }
 
 fn is_active_catbird_label(label: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -997,6 +1051,102 @@ mod tests {
             .previews(&[BSKY_FEED.to_string()], "did:plc:viewer")
             .await;
         assert_eq!(output.previews[0].status, "unavailable");
+    }
+
+    #[test]
+    fn spam_label_subjects_resolve_to_author_dids() {
+        assert_eq!(
+            label_subject_author_did("did:plc:spam"),
+            Some("did:plc:spam")
+        );
+        assert_eq!(
+            label_subject_author_did("at://did:plc:spam/app.bsky.actor.profile/self"),
+            Some("did:plc:spam")
+        );
+        assert_eq!(
+            label_subject_author_did("at://did:plc:spam/app.bsky.feed.post/abc"),
+            None
+        );
+        assert_eq!(
+            label_subject_author_did("at://did:plc:spam/x/app.bsky.actor.profile/self"),
+            None
+        );
+        assert_eq!(label_subject_author_did("https://example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn profile_targeted_spam_label_drops_author() {
+        let appview = MockServer::start().await;
+        let intel_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getFeed"))
+            .respond_with(moderated().set_body_json(json!({
+                "feed": [
+                    {"post": post("did:plc:good", "p1", Some(image_embed()))},
+                    {"post": post("did:plc:funnel", "f1", Some(image_embed()))}
+                ]
+            })))
+            .mount(&appview)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/blue.catbird.intel.getSpamLabels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "labels": [{
+                    "src": "did:web:intel.catbird.blue",
+                    "uri": "at://did:plc:funnel/app.bsky.actor.profile/self",
+                    "val": "automated-funnel",
+                    "cts": "2026-12-01T00:00:00Z"
+                }]
+            })))
+            .mount(&intel_server)
+            .await;
+        let service =
+            TrendPreviewService::new(client(), config(&appview.uri()), intel(&intel_server.uri()));
+        let output = service
+            .previews(&[BSKY_FEED.to_string()], "did:plc:viewer")
+            .await;
+        let uris: Vec<_> = output.previews[0]
+            .posts
+            .iter()
+            .map(|p| p.uri.as_str())
+            .collect();
+        assert_eq!(uris, ["at://did:plc:good/app.bsky.feed.post/p1"]);
+    }
+
+    #[tokio::test]
+    async fn cache_stays_within_capacity() {
+        let service = TrendPreviewService::new(
+            client(),
+            config("http://127.0.0.1:1"),
+            IntelConfig::default(),
+        );
+        let far = Instant::now() + Duration::from_secs(600);
+        for i in 0..MAX_CACHED_FEEDS {
+            let slot = service.slot_for(&format!("feed-{i}")).expect("room");
+            *slot.lock().await = Some(CachedPreview {
+                posts: Some(Vec::new()),
+                expires_at: far + Duration::from_secs(i as u64),
+            });
+        }
+        assert_eq!(service.slots.len(), MAX_CACHED_FEEDS);
+
+        let slot = service.slot_for("feed-new").expect("room after eviction");
+        assert!(slot.lock().await.is_none());
+        assert_eq!(service.slots.len(), MAX_CACHED_FEEDS);
+        assert!(
+            !service.slots.contains_key("feed-0"),
+            "soonest-expiring entry is evicted"
+        );
+        assert!(service.slots.contains_key("feed-1"));
+
+        // With every slot held by a loader, a new feed is served uncached.
+        let mut guards = Vec::new();
+        for entry in service.slots.iter() {
+            guards.push(entry.value().clone().lock_owned().await);
+        }
+        assert!(service.slot_for("feed-other").is_none());
+        assert_eq!(service.slots.len(), MAX_CACHED_FEEDS);
+        drop(guards);
     }
 
     #[test]
