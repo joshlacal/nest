@@ -159,6 +159,7 @@ async fn make_test_app_state(
         chat: Default::default(),
         circle: Default::default(),
         intel: Default::default(),
+        trends: Default::default(),
         features: Default::default(),
     };
     let http_client = reqwest::Client::new();

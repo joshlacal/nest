@@ -119,7 +119,8 @@ catbird/src/
 │   ├── moderation.rs          # First-party Catbird moderation report intake (#atproto_labeler)
 │   ├── oauth_upgrade.rs       # Progressive OAuth scope upgrade (with retry supersede)
 │   ├── push.rs                # Social/DM push registration, filterAutomatedAccounts & filterSuspectedSpam prefs
-│   └── push_gateway.rs        # D2 MLS push gateway: registerKey, deliver
+│   ├── push_gateway.rs        # D2 MLS push gateway: registerKey, deliver
+│   └── trends.rs              # blue.catbird.trends.getTopicPreviews: moderated trend preview candidates
 ├── middleware/                # Session auth, tower_governor rate limiting, request IDs
 ├── models/                    # API types and Partridge / Circle allowlisted OAuth scopes
 ├── routes/                    # Axum router definitions (/auth/*, /xrpc/*, /live, /ready)
