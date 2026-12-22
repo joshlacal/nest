@@ -15,7 +15,7 @@
    cargo run --locked --bin catbird
    ```
 
-`curl -fsS http://127.0.0.1:3000/live` returns `alive`. `curl -fsS http://127.0.0.1:3000/ready` verifies Redis connectivity and session-index reconciliation before returning `ready`.
+`curl -fsS http://127.0.0.1:3000/live` returns `alive`. `curl -fsS http://127.0.0.1:3000/ready` verifies Redis connectivity and session-index reconciliation before returning `ready`. `GET /health` answers 503 with status `degraded` when Redis does not respond within 2 seconds. `/ready` also answers 503 (`push database not ready`) when a push database is configured and does not respond.
 
 Helper binaries in `src/bin/`:
 - `cargo run --locked --bin session_migrate`: one-off Redis/Valkey session-store migration utility.
