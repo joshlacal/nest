@@ -3191,13 +3191,11 @@ mod tests {
         let parsed = OAuthConfig::parse_and_validate_scopes(&initial_scope_strings)
             .expect("default initial scopes should parse");
         assert!(!parsed.is_empty());
+        assert!(crate::services::oauth_authorize::is_granular_sign_in_scopes(&parsed));
 
         let normalized = OAuthConfig::parse_and_normalize_scopes(&initial_scope_strings)
             .expect("normalize initial scopes");
-        assert_eq!(
-            normalized,
-            vec!["atproto", "transition:generic", "transition:chat.bsky"]
-        );
+        assert!(!normalized.iter().any(|s| s.starts_with("transition:")));
 
         // Must not contain max / progressive scopes like identity:handle or account:email
         assert!(!normalized.iter().any(|s| s.starts_with("identity:")));
@@ -3361,8 +3359,11 @@ mod tests {
             .iter()
             .map(|s| s.to_string_normalized().to_string())
             .collect();
-        // Verify default contains chat scope, but catmos subset does not
-        assert!(default_names.contains(&"transition:chat.bsky".to_string()));
+        // Default asks for Bluesky chat through its permission set; the catmos subset does not
+        assert!(default_names
+            .iter()
+            .any(|s| s.starts_with("include:chat.bsky.authFullChatClient")));
+        assert!(!default_names.iter().any(|s| s.starts_with("transition:")));
         assert!(!catmos_names.contains(&"transition:chat.bsky".to_string()));
 
         // Both contain basic atproto access
