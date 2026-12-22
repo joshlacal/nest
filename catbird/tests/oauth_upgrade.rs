@@ -690,7 +690,7 @@ async fn test_initial_login_still_sends_core_subset() {
     let par_scope = par_params.get("scope").expect("scope in PAR request");
 
     let actual_scopes: Vec<&str> = par_scope.split_whitespace().collect();
-    let expected_core = &["atproto", "transition:generic", "transition:chat.bsky"];
+    let expected_core = catbird::config::GRANULAR_INITIAL_SCOPES;
 
     for scope in expected_core {
         assert!(
@@ -704,8 +704,13 @@ async fn test_initial_login_still_sends_core_subset() {
         "PAR scope must contain exactly the core scopes, got: {par_scope}"
     );
 
-    // Assert initial login excludes optional identity and account upgrade scopes
+    // Assert initial login excludes optional upgrade scopes beyond the core set
+    // (blob:*/* is intentionally in both GRANULAR_INITIAL_SCOPES and the upgrade allowlist
+    // so legacy sessions can acquire it on upgrade).
     for optional_scope in ALLOWLISTED_UPGRADE_SCOPES {
+        if expected_core.contains(optional_scope) {
+            continue;
+        }
         assert!(
             !actual_scopes.contains(optional_scope),
             "PAR scope must exclude progressive upgrade scope '{optional_scope}'"
@@ -2668,8 +2673,8 @@ async fn login_par_scopes(mock: &MockServer, server: &TestServer) -> Vec<BTreeSe
     login_par_scopes_for(mock, server, None).await
 }
 
-fn legacy_core_scopes() -> BTreeSet<String> {
-    scope_names(&["atproto", "transition:generic", "transition:chat.bsky"])
+fn default_core_scopes() -> BTreeSet<String> {
+    scope_names(catbird::config::GRANULAR_INITIAL_SCOPES)
         .into_iter()
         .collect()
 }
@@ -2684,7 +2689,7 @@ async fn test_login_on_spaces_server_adds_encrypted_chat_scopes_byte_exact() {
 
     let pars = login_par_scopes(&mock, &server).await;
     assert_eq!(pars.len(), 1, "one PAR for a Spaces server");
-    let mut expected = legacy_core_scopes();
+    let mut expected = default_core_scopes();
     expected.extend(state.config.oauth.spaces_sign_in_scopes.iter().cloned());
     assert_eq!(
         pars[0], expected,
@@ -2836,7 +2841,7 @@ async fn test_login_on_servers_without_spaces_sends_unchanged_request() {
         let pars = login_par_scopes(&mock, &server).await;
         assert_eq!(
             pars,
-            vec![legacy_core_scopes()],
+            vec![default_core_scopes()],
             "probe answer {status} {body} must leave the sign-in request unchanged"
         );
         let probes = mock
@@ -2882,7 +2887,7 @@ async fn test_login_spaces_scopes_rejected_with_invalid_scope_retries_without_th
     assert!(pars[0].iter().any(|s| s.starts_with("space:")));
     assert_eq!(
         pars[1],
-        legacy_core_scopes(),
+        default_core_scopes(),
         "the retry is the unchanged sign-in request"
     );
 }
@@ -2903,7 +2908,7 @@ async fn test_login_spaces_sign_in_turned_off_never_probes() {
     let server = TestServer::new(app).expect("create TestServer");
 
     let pars = login_par_scopes(&mock, &server).await;
-    assert_eq!(pars, vec![legacy_core_scopes()]);
+    assert_eq!(pars, vec![default_core_scopes()]);
     assert!(!mock
         .received_requests()
         .await
