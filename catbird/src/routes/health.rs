@@ -2,66 +2,72 @@
 //!
 //! Provides health and readiness endpoints for the gateway.
 
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use redis::AsyncCommands;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::config::AppState;
 use crate::models::HealthResponse;
+
+/// Longest a single dependency probe may take, so that a reconnecting
+/// `ConnectionManager` cannot hold a probe past the caller's own timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether Redis answers a read within [`PROBE_TIMEOUT`].
+async fn redis_reachable(state: &AppState, key: &str) -> bool {
+    let mut redis = state.redis.clone();
+    matches!(
+        tokio::time::timeout(PROBE_TIMEOUT, redis.get::<&str, Option<String>>(key)).await,
+        Ok(Ok(_))
+    )
+}
 
 /// Health check endpoint
 ///
 /// GET /health
 ///
-/// Returns the health status of the gateway including Redis connectivity.
+/// Returns the health status of the gateway including Redis connectivity:
+/// 200 `healthy` when Redis answers, 503 `degraded` when it does not.
 pub async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Check Redis connectivity
-    let mut redis = state.redis.clone();
-    let redis_connected: bool = redis
-        .get::<&str, Option<String>>("__health_check__")
-        .await
-        .map(|_| true)
-        .unwrap_or(true); // Connection works if no error
+    let redis_connected = redis_reachable(&state, "__health_check__").await;
 
-    let status = if redis_connected {
-        "healthy"
+    let (code, status) = if redis_connected {
+        (StatusCode::OK, "healthy")
     } else {
-        "degraded"
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded")
     };
 
-    Json(HealthResponse {
-        status: status.to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        redis_connected,
-    })
+    (
+        code,
+        Json(HealthResponse {
+            status: status.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            redis_connected,
+        }),
+    )
 }
 
 /// Readiness check endpoint
 ///
 /// GET /ready
 ///
-/// Returns 200 if the service is ready to accept traffic.
+/// Returns 200 if the service is ready to accept traffic: Redis answers, the
+/// push database (when configured) answers, and the session index is reconciled.
 pub async fn readiness_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut redis = state.redis.clone();
-    let redis_ok: bool = redis
-        .get::<&str, Option<String>>("__ready_check__")
-        .await
-        .is_ok();
-
-    if !redis_ok {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "redis not ready",
-        );
+    if !redis_reachable(&state, "__ready_check__").await {
+        return (StatusCode::SERVICE_UNAVAILABLE, "redis not ready");
+    }
+    if let Some(pool) = &state.push_db {
+        let probe = sqlx::query("SELECT 1").execute(pool);
+        if !matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(_))) {
+            return (StatusCode::SERVICE_UNAVAILABLE, "push database not ready");
+        }
     }
     if !state.is_session_index_ready() {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "session index reconciling",
-        );
+        return (StatusCode::SERVICE_UNAVAILABLE, "session index reconciling");
     }
 
-    (axum::http::StatusCode::OK, "ready")
+    (StatusCode::OK, "ready")
 }
 
 /// Liveness check endpoint
