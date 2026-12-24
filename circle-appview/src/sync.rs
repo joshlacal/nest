@@ -593,6 +593,17 @@ impl SyncEngine {
                 }
             };
 
+            // First of all, since a record that was deleted right after it was made
+            // comes without a value, and stops the loop below. Whether this service
+            // indexes a record makes no difference to a story.
+            for op in &page.ops {
+                let uri = format!("at://{author_did}/{}/{}", op.collection, op.rkey);
+                match op.cid {
+                    Some(_) => published_uris.push(uri),
+                    None => deleted_uris.push(uri),
+                }
+            }
+
             for op in &page.ops {
                 if ops_applied >= MAX_OPS_PER_REPO_SYNC {
                     fetch_failed = true;
@@ -603,13 +614,6 @@ impl SyncEngine {
                 let collection_str = op.collection.as_str();
                 let rkey_str = op.rkey.as_str();
                 let uri = format!("{space_uri}/{author_did}/{collection_str}/{rkey_str}");
-                // Whether this service indexes the record makes no difference to a story.
-                let story_uri = format!("at://{author_did}/{collection_str}/{rkey_str}");
-                if op.cid.is_some() {
-                    published_uris.push(story_uri);
-                } else {
-                    deleted_uris.push(story_uri);
-                }
 
                 if let Some(cid) = &op.cid {
                     let cid_str = cid.as_str();
@@ -731,6 +735,7 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
+                    &deleted_uris,
                 )
                 .await;
         }
@@ -746,6 +751,7 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
+                    &deleted_uris,
                 )
                 .await;
         };
@@ -769,6 +775,7 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
+                    &deleted_uris,
                 )
                 .await;
         }
@@ -1228,6 +1235,7 @@ impl SyncEngine {
         policy: &ValidationPolicy,
         expected_authority_hash: Option<&[u8]>,
         expected_authority_rev: Option<&str>,
+        deleted_uris: &[String],
     ) -> Result<SyncResult, AppError> {
         let existing_sync: Option<(String, Vec<u8>)> = sqlx::query_as(
             "SELECT last_rev, last_hash FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2",
@@ -1388,7 +1396,7 @@ impl SyncEngine {
         let mut tx = self.db.begin().await?;
         let all = RecordChanges {
             published: &present_uris,
-            deleted: &[],
+            deleted: deleted_uris,
             complete: true,
         };
         follow_records(&mut tx, space_uri, author_did, all).await?;
@@ -1804,7 +1812,14 @@ pub async fn apply_repo_removed(
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     if extract_authority_did(space)? == repo {
-        crate::story_halves::destroy_for_space(&mut tx, space).await?;
+        // Not destroy_for_space: this can come again long after the removal, when
+        // the owner may be about to publish a new story.
+        let none = RecordChanges {
+            published: &[],
+            deleted: &[],
+            complete: true,
+        };
+        follow_records(&mut tx, space, repo, none).await?;
     }
     sqlx::query("DELETE FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2")
         .bind(space)

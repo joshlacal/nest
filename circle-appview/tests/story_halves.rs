@@ -10,6 +10,10 @@ use support::encrypted::{CIRCLE_ID, ENCRYPTED_TYPE};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use p256::ecdsa::SigningKey;
 use p256::elliptic_curve::rand_core::OsRng;
+use petrel_api::generated::com::atproto::space::list_repo_ops::{
+    OpEntry, Output as ListRepoOpsOutput,
+};
+use petrel_core::{CidString as Cid, Nsid, RecordKey, Tid};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
@@ -621,10 +625,15 @@ async fn a_record_missing_from_the_full_list_destroys_the_half(pool: PgPool) {
         state([(kept, true), (gone, false), (late, true)])
     );
 
-    // The full list shows late's record, and then there are no records at all.
+    // The full list shows late's record. From then on the wait is over.
     let more = [kept, late].map(|rkey| (STORY, rkey, record(rkey)));
     enc::serve_full_recovery(&s.mock, SPACE, OWNER, &more, REV3);
     enc::sync(&s.state, SPACE, OWNER).await;
+    s.make_rows_older(11).await;
+    s.sweep(s.now).await;
+    assert_eq!(s.fetch(BOB, late).await.unwrap(), half(1));
+
+    // Then there are no records at all.
     s.store("3l7keyaaaaaa4", 1).await.unwrap();
     s.mock
         .set_list_repo_ops_not_found(&format!("{SPACE}:{OWNER}"));
@@ -632,12 +641,43 @@ async fn a_record_missing_from_the_full_list_destroys_the_half(pool: PgPool) {
     let mut expected = state([(kept, false), (gone, false), (late, false)]).to_vec();
     expected.push((story_uri("3l7keyaaaaaa4"), true));
     assert_eq!(s.rows().await, expected);
-    // Its record may still be on its way, but not for long.
+    // Its record may still be on its way, but not for long. No sync has to come.
     for (minutes, left) in [(9, true), (11, false)] {
         s.make_rows_older(minutes).await;
-        enc::sync(&s.state, SPACE, OWNER).await;
+        s.sweep(s.now).await;
         assert_eq!(s.rows().await[3].1, left, "{minutes}");
     }
+}
+
+/// The list of changes leaves out what a deleted record held.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_story_deleted_before_it_was_seen_loses_its_half(pool: PgPool) {
+    let s = setup(pool).await;
+    let (gone, new) = ("3l7keyaaaaaa1", "3l7keyaaaaaa2");
+    s.store(gone, 1).await.unwrap();
+    s.store(new, 2).await.unwrap();
+    enc::serve_full_recovery(&s.mock, SPACE, OWNER, &[], REV2);
+    let op = |cid: Option<String>| OpEntry {
+        cid: cid.map(|cid| Cid::parse(cid).unwrap()),
+        collection: Nsid::parse(STORY.to_string()).unwrap(),
+        prev: None,
+        rev: Tid::parse(REV2.to_string()).unwrap(),
+        rkey: RecordKey::parse(gone.to_string()).unwrap(),
+        value: None,
+        extra_data: None,
+    };
+    s.mock.set_list_repo_ops_response(
+        &format!("{SPACE}:{OWNER}"),
+        ListRepoOpsOutput {
+            commit: support::fixture_commit(SPACE, OWNER, REV2, &[0; 2048]),
+            cursor: None,
+            ops: vec![op(Some(enc::cid_of(&record("gone")))), op(None)],
+        },
+    );
+    let result = enc::sync(&s.state, SPACE, OWNER).await;
+    assert_eq!(result.mode, SyncMode::FullRecovery);
+    let expected = [(gone, false), (new, true)].map(|(rkey, left)| (story_uri(rkey), left));
+    assert_eq!(s.rows().await, expected);
 }
 
 /// A first sync reads every change ever made instead of a list.
@@ -652,6 +692,7 @@ async fn a_first_sync_destroys_what_it_lacks(pool: PgPool) {
     enc::serve_ops(&s.mock, SPACE, OWNER, &records);
     let result = enc::sync(&s.state, SPACE, OWNER).await;
     assert_eq!(result.mode, SyncMode::Incremental);
+    s.sweep(s.now).await;
     let expected = [(kept, true), (gone, false)].map(|(rkey, left)| (story_uri(rkey), left));
     assert_eq!(s.rows().await, expected);
 
@@ -661,6 +702,7 @@ async fn a_first_sync_destroys_what_it_lacks(pool: PgPool) {
     enc::serve_delete_ops(&s.mock, SPACE, OWNER, &records, &records[1..], REV2);
     let result = enc::sync(&s.state, SPACE, OWNER).await;
     assert_eq!(result.mode, SyncMode::Incremental);
+    s.sweep(s.now).await;
     assert_eq!(s.fetch(BOB, "3l7keyaaaaaa3").await.unwrap(), half(3));
     assert_eq!(s.fetch(BOB, kept).await.unwrap(), half(1));
 }
@@ -669,14 +711,28 @@ async fn a_first_sync_destroys_what_it_lacks(pool: PgPool) {
 async fn an_owner_who_stops_writing_loses_the_halves(pool: PgPool) {
     let s = setup(pool).await;
     s.store("a", 1).await.unwrap();
+    enc::serve_ops(&s.mock, SPACE, OWNER, &[(STORY, "a", record("a"))]);
+    enc::sync(&s.state, SPACE, OWNER).await;
     let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
     s.store_as(OWNER, &there, 2).await.unwrap();
+    s.store("c", 3).await.unwrap();
     apply_repo_removed(&s.pool, SPACE, BOB).await.unwrap();
     assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
+
+    // The news can be old, so a story that is about to come keeps its half.
+    let state = |list: [(&str, bool); 3]| list.map(|(rkey, left)| (story_uri(rkey), left));
     apply_repo_removed(&s.pool, SPACE, OWNER).await.unwrap();
     assert_err!(s.fetch(BOB, "a").await, NotFound);
-    let expected = [("a", false), ("b", true)].map(|(rkey, left)| (story_uri(rkey), left));
-    assert_eq!(s.rows().await, expected);
+    assert_eq!(
+        s.rows().await,
+        state([("a", false), ("b", true), ("c", true)])
+    );
+    s.make_rows_older(11).await;
+    s.sweep(s.now).await;
+    assert_eq!(
+        s.rows().await,
+        state([("a", false), ("b", true), ("c", false)])
+    );
 }
 
 /// Changes that meet can't deadlock when all lock their rows in one order.

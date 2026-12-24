@@ -43,11 +43,16 @@ pub const DIR_VAR: &str = "CIRCLE_STORY_HALVES_DIR";
 /// How often ended and deleted halves are destroyed.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long the database may hold up each step of a sweep.
+/// How long the database may hold up each step of a sweep. It gives up a
+/// statement itself first, so that none is left running.
 const SWEEP_DB_TIMEOUT: Duration = Duration::from_secs(30);
+const SWEEP_STATEMENT_TIMEOUT: &str = "SET LOCAL statement_timeout = '20s'";
+
+/// How long a store may take once it makes its file. Slower ones fail.
+const STORE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A file without a row may belong to a store that is still running. After this
-/// long it doesn't. A store that is slower loses its half, and the story is gone.
+/// long it doesn't.
 const STORE_GRACE: Duration = Duration::from_secs(120);
 
 /// The longest a story may last: 24 hours.
@@ -61,7 +66,8 @@ const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 const MAX_RUNNING_PER_OWNER: i64 = 100;
 
 /// An owner publishes a story right after handing over its half. If a full list
-/// of records lacks it this long after, the story was deleted before we saw it.
+/// of records lacked it, and it wasn't seen this long after the half came, the
+/// story was deleted before we saw it.
 const PUBLISH_GRACE: Duration = Duration::from_secs(600);
 
 // Shared with catbird-mls (src/circles/story.rs).
@@ -133,7 +139,8 @@ impl StoryHalves {
     }
 
     /// Takes a half from `caller`, the signed-in owner of the Circle, before the
-    /// story is published. Sending the same half again is fine.
+    /// story is published. Sending the same half again is fine, and is what to do
+    /// when an answer was lost.
     ///
     /// The story itself isn't here yet, so only the half is checked against the
     /// commitment. Readers check that the owner signed that commitment.
@@ -196,25 +203,36 @@ impl StoryHalves {
         }
 
         // If anything below fails, the sweep finds a file without a row.
-        let (files, file_id, copy) = (self.files.clone(), Uuid::new_v4(), half.clone());
-        blocking(move || files.create(ends_at, file_id, &copy)).await?;
-        let inserted = sqlx::query(
-            "INSERT INTO circle_story_halves (story_uri, space_uri, owner_did, ends_at, file_id) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (story_uri) DO NOTHING",
-        )
-        .bind(&story.story_uri)
-        .bind(&story.space_uri)
-        .bind(caller)
-        .bind(ends_at)
-        .bind(file_id)
-        .execute(&mut *tx)
-        .await?;
-        // Another Circle of the same owner took the address just now.
-        if inserted.rows_affected() == 0 {
-            return Err(used());
-        }
-        tx.commit().await?;
-        Ok(())
+        let write = async {
+            let (files, file_id, copy) = (self.files.clone(), Uuid::new_v4(), half.clone());
+            blocking(move || files.create(ends_at, file_id, &copy)).await?;
+            let inserted = sqlx::query(
+                "INSERT INTO circle_story_halves \
+                     (story_uri, space_uri, owner_did, ends_at, file_id) \
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (story_uri) DO NOTHING",
+            )
+            .bind(&story.story_uri)
+            .bind(&story.space_uri)
+            .bind(caller)
+            .bind(ends_at)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+            // Another Circle of the same owner took the address just now.
+            if inserted.rows_affected() == 0 {
+                return Err(used());
+            }
+            tx.commit().await?;
+            Ok(())
+        };
+        // After STORE_GRACE the file may be gone, so success must come before.
+        tokio::time::timeout(STORE_TIMEOUT, write)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::Internal(
+                    "Storing a story half took too long".into(),
+                ))
+            })
     }
 
     /// Gives the half to `caller`, a signed-in current member, while the story
@@ -251,7 +269,9 @@ impl StoryHalves {
     /// Destroys a half at the request of `caller`, the signed-in owner, who
     /// deletes the story. It succeeds too when there is nothing to destroy, so
     /// call it only once [`Self::store`] has answered: a store that is still
-    /// running can finish after this and keep its half.
+    /// running can finish after this and keep its half. If the answer was lost,
+    /// store the half again first. A half whose story was never published opens
+    /// nothing, since nobody has the other half.
     pub async fn destroy(
         &self,
         caller: &str,
@@ -298,11 +318,11 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| AppError::Internal(format!("Story half storage failed: {e}")))
 }
 
-// The functions below take halves out of reach by clearing or removing their rows,
-// most of them inside the caller's transaction. The next sweep destroys the files. Rows stay until their
-// stories end, so that a used address can't be used again. To avoid deadlocks,
-// callers do this before they lock anything but the Circle's own row.
-
+// The functions below take halves out of reach by clearing or removing their
+// rows, most of them inside the caller's transaction. The next sweep destroys
+// the files. A cleared row stays until its story ends, so that a used address
+// can't be used again. To avoid deadlocks, callers do this before they lock
+// anything but the Circle's own row.
 //
 // Each is one statement that locks its rows in address order. Two of them that
 // meet then wait for each other instead of deadlocking.
@@ -312,8 +332,10 @@ async fn blocking<T: Send + 'static>(
 pub struct RecordChanges<'a> {
     pub published: &'a [String],
     pub deleted: &'a [String],
-    /// Whether `published` names every record that the author has or had. If so,
-    /// a story that it lacks was deleted, or isn't published yet.
+    /// Whether `published` names at least every record that the author has now.
+    /// If so, a story that it lacks was deleted, or isn't published yet. If the
+    /// story was seen before, its half goes at once. If not, the sweep decides
+    /// when [`PUBLISH_GRACE`] is over.
     pub complete: bool,
 }
 
@@ -327,10 +349,8 @@ pub async fn follow_records(
         "WITH locked AS ( \
              SELECT story_uri, \
                     story_uri = ANY($3) AS seen, \
-                    story_uri = ANY($4) OR ( \
-                        $5 AND NOT story_uri = ANY($3) \
-                        AND (published OR stored_at < now() - make_interval(secs => $6)) \
-                    ) AS gone \
+                    story_uri = ANY($4) AS deleted, \
+                    $5 AND NOT story_uri = ANY($3) AS lacking \
              FROM circle_story_halves \
              WHERE space_uri = $1 AND owner_did = $2 \
                AND ($5 OR story_uri = ANY($3) OR story_uri = ANY($4)) \
@@ -338,7 +358,9 @@ pub async fn follow_records(
          ) \
          UPDATE circle_story_halves h \
          SET published = h.published OR locked.seen, \
-             file_id = CASE WHEN locked.gone THEN NULL ELSE h.file_id END \
+             missing = NOT locked.seen AND (h.missing OR locked.lacking), \
+             file_id = CASE WHEN locked.deleted OR (locked.lacking AND h.published) \
+                 THEN NULL ELSE h.file_id END \
          FROM locked WHERE h.story_uri = locked.story_uri",
     )
     .bind(space_uri)
@@ -346,7 +368,6 @@ pub async fn follow_records(
     .bind(changes.published)
     .bind(changes.deleted)
     .bind(changes.complete)
-    .bind(PUBLISH_GRACE.as_secs_f64())
     .execute(db)
     .await?;
     Ok(())
@@ -396,8 +417,23 @@ pub async fn sweep(
             blocking(move || files.wipe_where(|file| file.ends_ms <= now.timestamp_millis())).await
         }
     };
+    // Rows that something else holds wait for the next sweep.
     let rows = in_time(async {
-        // A row that something else holds waits for the next sweep.
+        let mut tx = db.begin().await?;
+        sqlx::query(SWEEP_STATEMENT_TIMEOUT)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE circle_story_halves SET file_id = NULL WHERE story_uri IN ( \
+                 SELECT story_uri FROM circle_story_halves \
+                 WHERE missing AND file_id IS NOT NULL \
+                   AND stored_at < now() - make_interval(secs => $1) \
+                 FOR UPDATE SKIP LOCKED \
+             )",
+        )
+        .bind(PUBLISH_GRACE.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "DELETE FROM circle_story_halves WHERE story_uri IN ( \
                  SELECT story_uri FROM circle_story_halves \
@@ -405,8 +441,9 @@ pub async fn sweep(
              )",
         )
         .bind(now)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     })
     .await;
@@ -443,13 +480,18 @@ async fn wipe_files_without_row(db: &PgPool, files: Arc<Files>) -> anyhow::Resul
     if old.is_empty() {
         return Ok(());
     }
+    let mut tx = db.begin().await?;
+    sqlx::query(SWEEP_STATEMENT_TIMEOUT)
+        .execute(&mut *tx)
+        .await?;
     let used: Vec<Uuid> = sqlx::query_scalar(
         "SELECT h.file_id FROM circle_story_halves h JOIN circles c USING (space_uri) \
          WHERE h.file_id = ANY($1) AND c.deleted_at IS NULL AND c.app_access_granted",
     )
     .bind(&old)
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let mut unused: HashSet<Uuid> = old.into_iter().collect();
     for id in used {
         unused.remove(&id);
