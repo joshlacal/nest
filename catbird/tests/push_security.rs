@@ -184,6 +184,7 @@ async fn make_test_app_state(
         intel: Default::default(),
         trends: Default::default(),
         features: Default::default(),
+        moderation: Default::default(),
     };
     let http_client = reqwest::Client::new();
     config.redis.url = cleanup_auth::disposable_url("REDIS_URL", "redis", 6379);

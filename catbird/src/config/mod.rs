@@ -36,6 +36,17 @@ pub struct AppConfig {
     /// Client-facing runtime feature flags served at `GET /oauth/client-config` (`A2`).
     #[serde(default)]
     pub features: FeaturesConfig,
+    /// Catbird's own moderation account, where private reports may be sent.
+    #[serde(default)]
+    pub moderation: ModerationConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ModerationConfig {
+    /// Bare DID of the account that runs Catbird's Ozone labeler. Unset means
+    /// Circle and encrypted chat reports are only accepted by Nest itself.
+    #[serde(default)]
+    pub labeler_did: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1213,6 +1224,12 @@ impl AppConfig {
         app_config
             .features
             .apply_env_overrides_from(mls_feature_env.as_deref(), circles_feature_env.as_deref());
+
+        if let Ok(val) = std::env::var("MODERATION_LABELER_DID") {
+            if !val.trim().is_empty() {
+                app_config.moderation.labeler_did = Some(val.trim().to_string());
+            }
+        }
 
         if let Ok(val) = std::env::var("INTEL_ENABLED") {
             app_config.intel.enabled =
