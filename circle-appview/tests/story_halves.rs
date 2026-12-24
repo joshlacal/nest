@@ -12,29 +12,40 @@ use p256::ecdsa::SigningKey;
 use p256::elliptic_curve::rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use circle_appview::access::ActiveSpaceCredential;
+use circle_appview::auth::DidService;
 use circle_appview::config::AppState;
 use circle_appview::error::{AppError, AuthReason};
+use circle_appview::oauth::UserOAuthSession;
 use circle_appview::purge;
 use circle_appview::space_client::{
     MockRecord, MockSpaceHostTransport, SpaceAppAccess, SpaceConfig, SpacePolicy,
 };
-use circle_appview::story_halves::{self, destroy_for_space, Half, StoryFacts, StoryHalves};
+use circle_appview::story_halves::{
+    self, destroy_for_space, CheckLimits, Half, StoryChecks, StoryFacts, StoryHalves,
+};
 
-const OWNER: &str = "did:plc:alice-story";
-const BOB: &str = "did:plc:bob-story";
-const EVE: &str = "did:plc:eve-story";
-const SPACE: &str = "at:space/did:plc:alice-story/blue.catbird.circle.encrypted/st";
+const OWNER: &str = "did:plc:alicestoryaaaaaaaaaaaaaa";
+const BOB: &str = "did:plc:bobstoryaaaaaaaaaaaaaaaa";
+const EVE: &str = "did:plc:evestoryaaaaaaaaaaaaaaaa";
+const SPACE: &str = "at:space/did:plc:alicestoryaaaaaaaaaaaaaa/blue.catbird.circle.encrypted/st";
 const ENCRYPTED_TYPE_KEY: &str = "blue.catbird.circle.key";
 /// This service indexes no such records, as it won't index stories.
 const STORY: &str = "example.test.story";
 /// The same owner's other Circle.
-const SPACE2: &str = "at:space/did:plc:alice-story/blue.catbird.circle.encrypted/st2";
+const SPACE2: &str = "at:space/did:plc:alicestoryaaaaaaaaaaaaaa/blue.catbird.circle.encrypted/st2";
+
+const BOBS_SPACE: &str =
+    "at:space/did:plc:bobstoryaaaaaaaaaaaaaaaa/blue.catbird.circle.encrypted/st";
 
 struct Setup {
     pool: PgPool,
     state: AppState,
+    checks: StoryChecks,
+    plc: MockServer,
     mock: Arc<MockSpaceHostTransport>,
     halves: StoryHalves,
     dir: PathBuf,
@@ -64,11 +75,15 @@ fn space_config(space: &str) -> SpaceConfig {
 
 async fn setup(pool: PgPool) -> Setup {
     support::healthy_identity_fixture(&pool, &[OWNER, BOB, EVE]).await;
-    let config = enc::config(
+    std::env::set_var("SESSION_ENCRYPTION_KEY", "01".repeat(32));
+    let mut config = enc::config(
         "did:web:appview.catbird.blue",
         "did:web:appview.catbird.blue#atproto_circles",
     );
+    let plc = MockServer::start().await;
+    config.plc_directory_url = plc.uri();
     let resolver = enc::did_resolver(&config);
+    let mock = Arc::new(MockSpaceHostTransport::new());
     for (did, services) in [
         (
             OWNER,
@@ -77,9 +92,8 @@ async fn setup(pool: PgPool) -> Setup {
         (BOB, vec![pds("https://pds.bob.blue")]),
         (EVE, vec![pds("https://pds.eve.blue")]),
     ] {
-        enc::register_did_doc(&resolver, did, &SigningKey::random(&mut OsRng), services);
+        serve_did(&plc, did, services, &mock).await;
     }
-    let mock = Arc::new(MockSpaceHostTransport::new());
     let credentials = enc::credential_store(&[SPACE, SPACE2]).await;
     let state = enc::app_state(&pool, config, resolver, credentials, &mock);
     for space in [SPACE, SPACE2] {
@@ -97,17 +111,52 @@ async fn setup(pool: PgPool) -> Setup {
         mock.set_space_config(space, space_config(space));
     }
 
+    sign_in(&state, OWNER).await;
+
     let dir = std::env::temp_dir().join(format!("story-halves-{}", uuid::Uuid::new_v4()));
     let halves = StoryHalves::new(pool.clone(), &dir).unwrap();
     let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
     Setup {
         pool,
+        checks: StoryChecks::new(state.clone()),
         state,
+        plc,
         mock,
         halves,
         dir,
         now,
     }
+}
+
+/// Has the directory name an account's server and keys.
+async fn serve_did(
+    plc: &MockServer,
+    did: &str,
+    services: Vec<DidService>,
+    mock: &MockSpaceHostTransport,
+) {
+    let key = SigningKey::random(&mut OsRng);
+    let answer = ResponseTemplate::new(200).set_body_json(enc::did_doc(did, &key, services));
+    mock.set_authority_signing_key(did, key);
+    Mock::given(path(format!("/{did}")))
+        .respond_with(answer)
+        .mount(plc)
+        .await;
+}
+
+/// Lets the service act for an account.
+async fn sign_in(state: &AppState, did: &str) {
+    let session = UserOAuthSession {
+        user_did: did.into(),
+        access_token: format!("access token of {did}"),
+        refresh_token: None,
+        token_endpoint: "https://pds.fixture.example.com/oauth/token".into(),
+        auth_server_iss: "https://pds.fixture.example.com".into(),
+        expires_at: Some(Utc::now() + Duration::hours(1)),
+        scope: "atproto".into(),
+        dpop_key: SigningKey::random(&mut OsRng),
+    };
+    state.oauth_service.store_session(session).await.unwrap();
 }
 
 fn hash(label: &str, fields: &[&[u8]]) -> [u8; 32] {
@@ -236,9 +285,54 @@ impl Setup {
 
     /// Runs the regular check of the owners' servers.
     async fn check(&self) {
-        story_halves::check_stories(&self.state, StdDuration::from_secs(30))
+        self.checks.run().await.unwrap();
+    }
+
+    /// Checks that know nothing from before.
+    fn new_checks(&self, change: impl FnOnce(&mut CheckLimits)) -> StoryChecks {
+        let mut limits = CheckLimits::default();
+        change(&mut limits);
+        StoryChecks::with_limits(self.state.clone(), limits)
+    }
+
+    /// Bob runs a Circle too, with one story whose record is gone.
+    async fn add_bobs_story(&self) {
+        enc::insert_circle(
+            &self.pool,
+            BOBS_SPACE,
+            CIRCLE_ID,
+            BOB,
+            &[BOB],
+            Some(ENCRYPTED_TYPE),
+        )
+        .await;
+        sign_in(&self.state, BOB).await;
+        sqlx::query(
+            "INSERT INTO circle_story_halves \
+             (story_uri, space_uri, owner_did, ends_at, file_id, published) \
+             VALUES ($1, $2, $3, now() + interval '1 hour', gen_random_uuid(), true)",
+        )
+        .bind(format!("at://{BOB}/{STORY}/a"))
+        .bind(BOBS_SPACE)
+        .bind(BOB)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        self.mock.set_record(
+            &record_name(BOBS_SPACE, BOB, "a"),
+            MockRecord::Error(record_missing),
+        );
+    }
+
+    async fn wait_until_a_story_is_gone(&self) {
+        let gone = async {
+            while self.rows().await.iter().all(|(_, left)| *left) {
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(StdDuration::from_secs(10), gone)
             .await
-            .unwrap();
+            .expect("a story should be gone");
     }
 
     /// Stores stories whose records are missing, and has the server fail on
@@ -660,7 +754,6 @@ async fn no_other_answer_destroys_a_half(pool: PgPool) {
         || AppError::Unauthorized(AuthReason::InvalidSpaceMac),
     ];
     for (count, other) in others.into_iter().enumerate() {
-        // A refused credential is dropped, so each round starts with a good one.
         s.set_record("seen", MockRecord::Error(other));
         s.set_record("unseen", MockRecord::Error(other));
         s.check().await;
@@ -760,58 +853,39 @@ async fn an_answer_that_is_out_of_date_changes_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn a_server_that_hangs_is_only_its_owners_problem(pool: PgPool) {
     let s = setup(pool).await;
-    // As if Bob ran a Circle too.
-    let bobs = "at:space/did:plc:bob-story/blue.catbird.circle.encrypted/st";
-    enc::insert_circle(&s.pool, bobs, CIRCLE_ID, BOB, &[BOB], Some(ENCRYPTED_TYPE)).await;
-    let credential = s.state.credential_store.get(SPACE).await.unwrap();
-    s.state
-        .credential_store
-        .insert(bobs.to_owned(), credential)
-        .await;
     s.store("a", 1).await.unwrap();
     let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
     s.store_as(OWNER, &there, 2).await.unwrap();
     s.set_record("a", MockRecord::Hangs);
     s.mock
         .set_record(&record_name(SPACE2, OWNER, "b"), MockRecord::Hangs);
-    sqlx::query(
-        "INSERT INTO circle_story_halves \
-         (story_uri, space_uri, owner_did, ends_at, file_id, published) \
-         VALUES ($1, $2, $3, now() + interval '1 hour', gen_random_uuid(), true)",
-    )
-    .bind(format!("at://{BOB}/{STORY}/a"))
-    .bind(bobs)
-    .bind(BOB)
-    .execute(&s.pool)
-    .await
-    .unwrap();
-    s.mock.set_record(
-        &record_name(bobs, BOB, "a"),
-        MockRecord::Error(record_missing),
-    );
+    s.add_bobs_story().await;
 
-    let state = s.state.clone();
-    let long = StdDuration::from_secs(3600);
-    let check = tokio::spawn(async move { story_halves::check_stories(&state, long).await });
-    let bobs_is_gone = async {
-        while s.rows().await.iter().all(|(_, left)| *left) {
-            tokio::time::sleep(StdDuration::from_millis(10)).await;
-        }
+    let hour = StdDuration::from_secs(3600);
+    let checks = s.new_checks(|limits| (limits.per_owner, limits.total) = (hour, hour));
+    let check = tokio::spawn(async move { checks.run().await });
+    s.wait_until_a_story_is_gone().await;
+    let asked = || {
+        let calls = s.mock.recorded_record_calls();
+        calls.iter().filter(|call| call.contains(OWNER)).count()
     };
-    tokio::time::timeout(StdDuration::from_secs(10), bobs_is_gone)
-        .await
-        .expect("Bob's server answered");
+    while asked() == 0 {
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    assert_eq!(asked(), 1);
     assert!(!check.is_finished());
-    let calls = s.mock.recorded_record_calls();
-    let owners = calls.iter().filter(|call| call.contains(OWNER)).count();
-    assert_eq!(owners, 1, "{calls:?}");
     check.abort();
 
     // The wait for an owner ends, and the others are asked again next time.
     let start = std::time::Instant::now();
-    story_halves::check_stories(&s.state, StdDuration::from_millis(100))
-        .await
-        .unwrap();
+    let short = StdDuration::from_millis(100);
+    for checks in [
+        s.new_checks(|limits| limits.per_owner = short),
+        s.new_checks(|limits| limits.total = short),
+    ] {
+        checks.run().await.unwrap();
+    }
     assert!(start.elapsed() < StdDuration::from_secs(10));
     assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
     s.mock
@@ -820,6 +894,274 @@ async fn a_server_that_hangs_is_only_its_owners_problem(pool: PgPool) {
     s.make_rows_older(16).await;
     s.check().await;
     assert_err!(s.fetch(BOB, "a").await, NotFound);
+}
+
+/// What members can do to the shared credentials and their lock is no matter for
+/// a check, and a check that fails is none for the members.
+#[sqlx::test(migrations = "./migrations")]
+async fn checks_and_members_requests_do_not_get_in_each_others_way(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    s.set_record("a", MockRecord::Present);
+    sqlx::query(
+        "INSERT INTO circle_space_notify_tokens (space_uri, endpoint, token, pending_rev) \
+         VALUES ($1, 'https://circles.example/notify', decode(repeat('ab', 32), 'hex'), 'waiting')",
+    )
+    .bind(SPACE)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let shared = &s.state.credential_store;
+    let token = shared.get(SPACE).await.unwrap().token;
+
+    // The exchange fails, or the owner's server refuses the credential.
+    let failed = Err(r#"{"error": "InvalidRequest"}"#.into());
+    s.mock.set_delegation_token_response(SPACE, failed);
+    s.check().await;
+    assert_eq!(s.record_calls("a"), 0);
+    s.mock
+        .set_delegation_token_response(SPACE, Ok("a token".into()));
+    s.set_record(
+        "a",
+        MockRecord::Error(|| AppError::Unauthorized(AuthReason::CredentialRevoked)),
+    );
+    s.check().await;
+    assert_eq!(s.record_calls("a"), 1);
+    assert!(!shared.acquisition_failed_recently(SPACE).await);
+    assert_eq!(shared.get(SPACE).await.unwrap().token, token);
+    let waiting: Option<String> =
+        sqlx::query_scalar("SELECT pending_rev FROM circle_space_notify_tokens")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(waiting.as_deref(), Some("waiting"));
+
+    shared.remove(SPACE).await;
+    shared.note_failed_acquisition(SPACE).await;
+    let _lock = s.state.space_locks.acquire(SPACE).await;
+    s.set_record("a", MockRecord::Error(record_missing));
+    s.make_rows_older(16).await;
+    s.check().await;
+    assert_eq!(s.rows().await, [(story_uri("a"), false)]);
+}
+
+/// A credential serves every check until the owner's server refuses it.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_refused_credential_is_replaced(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    let revoked = || AppError::Unauthorized(AuthReason::CredentialRevoked);
+    for (answer, obtained) in [
+        (MockRecord::Present, 1),
+        (MockRecord::Error(|| AppError::Internal("broken".into())), 1),
+        (MockRecord::Error(revoked), 1),
+        (MockRecord::Present, 2),
+        (MockRecord::Present, 2),
+    ] {
+        s.set_record("a", answer);
+        s.check().await;
+        let calls = s.mock.recorded_delegation_token_calls();
+        assert_eq!(calls.len(), obtained);
+    }
+    // Always as the owner.
+    let calls = s.mock.recorded_delegation_token_calls();
+    assert!(calls.iter().all(|call| call.access_token.ends_with(OWNER)));
+}
+
+/// Any member's sign-in will do if the owner has none, but no member's is used
+/// every time, since that member's server may fail on purpose.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_owner_without_a_sign_in_is_checked_through_the_members(pool: PgPool) {
+    let s = setup(pool).await;
+    sqlx::query("DELETE FROM oauth_sessions")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    s.store("a", 1).await.unwrap();
+    s.set_record("a", MockRecord::Present);
+    s.check().await;
+    assert_eq!(s.record_calls("a"), 0, "nobody is signed in");
+
+    let others: Vec<String> = sqlx::query_scalar(
+        "SELECT member_did FROM circle_member_cache WHERE space_uri = $1 AND member_did <> $2",
+    )
+    .bind(SPACE)
+    .bind(OWNER)
+    .fetch_all(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(others, [BOB]);
+    sqlx::query(
+        "INSERT INTO circle_member_cache (space_uri, member_did, cached_at) VALUES ($1, $2, now())",
+    )
+    .bind(SPACE)
+    .bind(EVE)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    for member in [BOB, EVE] {
+        sign_in(&s.state, member).await;
+    }
+    let mut members = [false; 2];
+    for round in 1..=60 {
+        s.new_checks(|_| ()).run().await.unwrap();
+        assert_eq!(s.record_calls("a"), round);
+        for call in s.mock.recorded_delegation_token_calls() {
+            for (seen, member) in members.iter_mut().zip([BOB, EVE]) {
+                *seen |= call.access_token.ends_with(member);
+            }
+        }
+        if members == [true, true] {
+            return;
+        }
+    }
+    panic!("the same member was asked every time: {members:?}");
+}
+
+/// However many owners there are and however slow, each one's turn comes.
+#[sqlx::test(migrations = "./migrations")]
+async fn owners_take_turns(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    s.set_record("a", MockRecord::Hangs);
+    let checks = s.new_checks(|limits| limits.owners_at_once = 1);
+    // One check after another ends while it waits for the first owner's server.
+    let next = || async {
+        let before = s.mock.recorded_record_calls().len();
+        let called = async {
+            while s.mock.recorded_record_calls().len() == before {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = checks.run() => panic!("the server never answers"),
+            () = called => s.mock.recorded_record_calls().remove(before),
+        }
+    };
+    let (alices, bobs) = (
+        record_name(SPACE, OWNER, "a"),
+        record_name(BOBS_SPACE, BOB, "a"),
+    );
+    assert_eq!(next().await, alices);
+
+    // A new owner comes after those who were there.
+    s.add_bobs_story().await;
+    s.mock.set_record(&bobs, MockRecord::Hangs);
+    for expected in [&alices, &bobs, &alices, &bobs, &alices] {
+        assert_eq!(&next().await, expected);
+    }
+    // Bob is next, but not if he leaves and comes back as a new owner.
+    set_in_use(&s.pool, BOBS_SPACE, false).await;
+    assert_eq!(next().await, alices);
+    set_in_use(&s.pool, BOBS_SPACE, true).await;
+    assert_eq!(next().await, alices);
+    assert_eq!(next().await, bobs);
+}
+
+async fn set_in_use(pool: &PgPool, space: &str, in_use: bool) {
+    sqlx::query("UPDATE circles SET app_access_granted = $2 WHERE space_uri = $1")
+        .bind(space)
+        .bind(in_use)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An owner with many stories can't have a check try the same thing many times.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_circle_that_cannot_be_read_is_tried_once_a_check(pool: PgPool) {
+    let s = setup(pool).await;
+    s.make_check_answers_for(4).await;
+    let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
+    s.store_as(OWNER, &there, 2).await.unwrap();
+    s.mock
+        .set_record(&record_name(SPACE2, OWNER, "b"), MockRecord::Present);
+    let failed = Err(r#"{"error": "InvalidRequest"}"#.into());
+    s.mock.set_delegation_token_response(SPACE, failed);
+    for round in 1..=2 {
+        s.check().await;
+        let tries = s.mock.recorded_delegation_token_calls();
+        let tries = tries.iter().filter(|call| call.space_uri == SPACE).count();
+        assert_eq!(tries, round);
+        // The owner's other Circle can still be read.
+        let read = s.mock.recorded_record_calls();
+        assert_eq!(read, vec![record_name(SPACE2, OWNER, "b"); round]);
+    }
+}
+
+/// An owner who moves takes the records along, and the server they left says that
+/// they are missing.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_server_that_the_owner_left_does_not_count(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    s.set_record("a", MockRecord::Present);
+    s.check().await;
+
+    s.set_record("a", MockRecord::Error(repo_missing));
+    // While the directory is down, nobody knows whether the owner moved.
+    s.plc.reset().await;
+    s.check().await;
+    assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
+    let old = vec![enc::space_host(), pds("https://pds.alice.blue")];
+    serve_did(&s.plc, OWNER, old, &s.mock).await;
+    s.set_record("a", MockRecord::Present);
+    s.check().await;
+
+    s.plc.reset().await;
+    let new = vec![enc::space_host(), pds("https://new.alice.blue")];
+    serve_did(&s.plc, OWNER, new, &s.mock).await;
+    s.set_record("a", MockRecord::Error(repo_missing));
+    s.check().await;
+    assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
+    // Now it is the new server that says so.
+    s.check().await;
+    assert_err!(s.fetch(BOB, "a").await, NotFound);
+}
+
+/// A check may be the first to learn that a whole Circle was deleted.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_check_that_finds_the_circle_deleted_ends_its_stories(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
+    s.store_as(OWNER, &there, 2).await.unwrap();
+    let deleted = Err(r#"{"error": "SpaceDeleted"}"#.into());
+    s.mock.set_credential_response(SPACE, deleted);
+    s.check().await;
+    assert_eq!(
+        s.rows().await,
+        [("a", false), ("b", true)].map(|(rkey, left)| (story_uri(rkey), left))
+    );
+    assert!(s.state.credential_store.get(SPACE).await.is_none());
+    assert!(s.state.credential_store.get(SPACE2).await.is_some());
+}
+
+/// Cutting off a sign-in that is being renewed could lose it for good.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shutdown_waits_for_a_sign_in_that_is_being_renewed(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    s.set_record("a", MockRecord::Present);
+    let mut tx = s.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE oauth_sessions")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // The renewal goes on even though the owner's time is over.
+    let checks = s.new_checks(|limits| limits.per_owner = StdDuration::from_millis(50));
+    let (task, stop) = story_halves::spawn_check_task(checks, StdDuration::from_secs(3600));
+    s.wait_for_blocked(1).await;
+    stop.send(true).unwrap();
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    assert!(!task.is_finished());
+    tx.rollback().await.unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), task)
+        .await
+        .expect("it stops then")
+        .unwrap();
+    assert_eq!(s.mock.recorded_calls().len(), 1);
+    assert_eq!(s.record_calls("a"), 0);
 }
 
 /// A server that keeps failing on one story doesn't keep the check from the rest.
@@ -896,7 +1238,7 @@ async fn the_check_task_runs_regularly_and_stops_when_told(pool: PgPool) {
     s.store("a", 1).await.unwrap();
     s.set_record("a", MockRecord::Present);
     let often = StdDuration::from_millis(20);
-    let (task, stop) = story_halves::spawn_check_task(s.state.clone(), often);
+    let (task, stop) = story_halves::spawn_check_task(StoryChecks::new(s.state.clone()), often);
     let calls = |count| {
         let s = &s;
         tokio::time::timeout(StdDuration::from_secs(10), async move {

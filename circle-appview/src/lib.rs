@@ -199,8 +199,10 @@ where
         spawn_rejections_cleanup_task(pool.clone(), std::time::Duration::from_secs(3600), 7);
     let (story_handle, story_shutdown_tx) =
         story_halves::spawn_sweep_task(pool.clone(), story_halves, story_halves::SWEEP_INTERVAL);
-    let (story_check_handle, story_check_shutdown_tx) =
-        story_halves::spawn_check_task(state.clone(), story_halves::CHECK_INTERVAL);
+    let (story_check_handle, story_check_shutdown_tx) = story_halves::spawn_check_task(
+        story_halves::StoryChecks::new(state.clone()),
+        story_halves::CHECK_INTERVAL,
+    );
     let (tombstone_handle, tombstone_shutdown_tx) = spawn_tombstone_purge_task(
         pool,
         std::time::Duration::from_secs(3600),

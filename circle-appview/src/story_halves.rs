@@ -22,7 +22,8 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -30,12 +31,14 @@ use futures_util::StreamExt;
 use petrel_core::{Nsid, RecordKey};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::access::{
-    check_member_access, ensure_space_credential_for_request, evict_rejected_credential,
-    extract_authority_did, resolve_pds_endpoint,
+    check_member_access, ensure_space_credential_from_parts, evict_rejected_credential,
+    extract_authority_did, is_space_deleted, resolve_pds_endpoint, ActiveSpaceCredential,
+    CredentialStore,
 };
 use crate::config::AppState;
 use crate::error::AppError;
@@ -72,10 +75,9 @@ const MAX_RUNNING_PER_OWNER: i64 = 100;
 /// How often the owners' servers are asked whether their stories still exist.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(120);
 
-/// How many owners' servers are asked at once, and how long one owner may take.
-/// The owner's other stories wait for the next check.
-const CHECKS_AT_ONCE: usize = 32;
-const CHECK_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a shutdown waits for credentials that are being obtained, which may
+/// renew a sign-in.
+const RENEWALS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An owner has 10 minutes to publish a story after handing over its half. If
 /// the owner's server still lacks it this long after that moment, the story was
@@ -429,7 +431,7 @@ pub async fn sweep(
     Ok(())
 }
 
-async fn in_time(step: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+async fn in_time<T>(step: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     tokio::time::timeout(SWEEP_DB_TIMEOUT, step)
         .await
         .map_err(|_| anyhow::anyhow!("the database took too long"))?
@@ -511,14 +513,254 @@ struct RunningStory {
     published: bool,
 }
 
+/// Stories that a check doesn't reach within these wait for the next one.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckLimits {
+    /// How many owners' servers are asked at once.
+    pub owners_at_once: usize,
+    /// How long one owner may take.
+    pub per_owner: Duration,
+    /// How long the whole check may take.
+    pub total: Duration,
+}
+
+impl Default for CheckLimits {
+    fn default() -> Self {
+        Self {
+            owners_at_once: 32,
+            per_owner: Duration::from_secs(30),
+            total: Duration::from_secs(120),
+        }
+    }
+}
+
 /// Asks each owner's server whether the owner's stories still exist, and puts
-/// the halves of deleted ones out of reach. Only the owner's own server is asked,
-/// so nobody else can hold this up, and only its clear answer that a record is
-/// missing counts. After any other answer, or none, the half stays until a later
-/// check or the story's end.
+/// the halves of deleted ones out of reach. Only that server's clear answer that
+/// a record is missing counts. After any other answer, or none, the half stays
+/// until a later check or the story's end.
 ///
-/// No owner takes longer than `owner_timeout`.
-pub async fn check_stories(state: &AppState, owner_timeout: Duration) -> anyhow::Result<()> {
+/// Members and other owners must not be able to hold this up. So it uses neither
+/// the credentials that their requests use nor the lock and the failures of those,
+/// and the owners take turns.
+pub struct StoryChecks {
+    state: AppState,
+    limits: CheckLimits,
+    /// Used for checks only. A member can have the shared one thrown away.
+    credentials: Arc<CredentialStore>,
+    turns: Mutex<Turns>,
+    /// Held for reading while a credential is obtained.
+    renewals: Arc<RwLock<()>>,
+}
+
+impl StoryChecks {
+    pub fn new(state: AppState) -> Self {
+        Self::with_limits(state, CheckLimits::default())
+    }
+
+    pub fn with_limits(state: AppState, limits: CheckLimits) -> Self {
+        Self {
+            state,
+            limits,
+            credentials: Arc::default(),
+            turns: Mutex::default(),
+            renewals: Arc::default(),
+        }
+    }
+
+    /// Checks all running stories once.
+    pub async fn run(&self) -> anyhow::Result<()> {
+        let mut owners: HashMap<String, Vec<RunningStory>> = HashMap::new();
+        for story in in_time(running_stories(&self.state.db)).await? {
+            owners.entry(story.owner.clone()).or_default().push(story);
+        }
+        let order = self.turns().order(&owners);
+        let mut owners: Vec<_> = owners.into_iter().collect();
+        owners.sort_by_key(|(owner, _)| order[owner]);
+        let total: usize = owners.iter().map(|(_, stories)| stories.len()).sum();
+        let answered = AtomicUsize::new(0);
+        let checks = futures_util::stream::iter(owners).for_each_concurrent(
+            self.limits.owners_at_once,
+            |(owner, stories)| {
+                let answered = &answered;
+                async move {
+                    self.turns().take(&owner);
+                    let stories = self.check_owner(&stories, answered);
+                    let _ = tokio::time::timeout(self.limits.per_owner, stories).await;
+                }
+            },
+        );
+        let _ = tokio::time::timeout(self.limits.total, checks).await;
+        let unanswered = total - answered.into_inner();
+        if unanswered > 0 {
+            tracing::warn!(unanswered, "Some stories could not be checked");
+        }
+        Ok(())
+    }
+
+    fn turns(&self) -> MutexGuard<'_, Turns> {
+        self.turns.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn check_owner(&self, stories: &[RunningStory], answered: &AtomicUsize) {
+        // Once is enough for a Circle whose credential can't be obtained.
+        let mut unreadable = HashSet::new();
+        for story in stories {
+            if unreadable.contains(&story.space_uri) {
+                continue;
+            }
+            let result = match self.credential(story).await {
+                Ok(credential) => self.check_story(story, &credential).await,
+                Err(error) => {
+                    unreadable.insert(&story.space_uri);
+                    Err(error)
+                }
+            };
+            match result {
+                Ok(()) => {
+                    answered.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => tracing::debug!(%error, "A story could not be checked"),
+            }
+        }
+    }
+
+    async fn check_story(
+        &self,
+        story: &RunningStory,
+        credential: &ActiveSpaceCredential,
+    ) -> anyhow::Result<()> {
+        let (collection, rkey) = story
+            .story_uri
+            .strip_prefix("at://")
+            .and_then(|rest| rest.strip_prefix(story.owner.as_str()))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split_once('/'))
+            .ok_or_else(|| anyhow::anyhow!("the story has no valid address"))?;
+        let server = self.server(&story.owner).await?;
+        let found = self
+            .state
+            .space_client
+            .get_record(
+                &server,
+                &story.space_uri,
+                &story.owner,
+                collection,
+                rkey,
+                &credential.token,
+                &credential.signing_key,
+            )
+            .await;
+        match found {
+            Ok(_) => note_published(&self.state.db, story).await?,
+            Err(AppError::NotFound(what)) if what == "RecordNotFound" || what == "RepoNotFound" => {
+                // An owner who moved away leaves a server without the record. We
+                // may have remembered that server from before the move.
+                self.state.did_resolver.invalidate_cached(&story.owner);
+                anyhow::ensure!(
+                    self.server(&story.owner).await? == server,
+                    "the owner moved to another server"
+                );
+                note_missing(&self.state.db, story).await?
+            }
+            Err(error) => {
+                evict_rejected_credential(
+                    &self.credentials,
+                    &story.space_uri,
+                    &credential.token,
+                    &error,
+                )
+                .await;
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn server(&self, owner: &str) -> Result<String, AppError> {
+        let document = self.state.did_resolver.resolve(owner).await;
+        let (server, _) = resolve_pds_endpoint(&document.map_err(AppError::Unauthorized)?, owner)?;
+        Ok(server)
+    }
+
+    /// The credential to read the story's Circle, obtained if there is none.
+    async fn credential(&self, story: &RunningStory) -> anyhow::Result<ActiveSpaceCredential> {
+        if let Some(credential) = self.credentials.get(&story.space_uri).await {
+            return Ok(credential);
+        }
+        // The server that an owner left may say that the Circle was deleted.
+        self.state.did_resolver.invalidate_cached(&story.owner);
+        let renewal = self.renewals.clone().read_owned().await;
+        let (state, credentials) = (self.state.clone(), self.credentials.clone());
+        let (space, owner) = (story.space_uri.clone(), story.owner.clone());
+        // In a task of its own: giving up while a sign-in is being renewed could
+        // lose the new one.
+        let result = tokio::spawn(async move {
+            let _renewal = renewal;
+            let result = ensure_space_credential_from_parts(
+                &state.db,
+                &state.space_client,
+                &credentials,
+                &state.did_resolver,
+                &state.oauth_service,
+                &state.http_client,
+                &space,
+                // Notifications are up to the syncs.
+                None,
+                Some(&owner),
+            )
+            .await;
+            if result.as_ref().is_err_and(is_space_deleted) {
+                state.credential_store.remove(&space).await;
+            }
+            result
+        })
+        .await?;
+        Ok(result?)
+    }
+
+    /// Waits a while for credentials that are being obtained.
+    async fn finish_renewals(&self) {
+        if tokio::time::timeout(RENEWALS_TIMEOUT, self.renewals.write())
+            .await
+            .is_err()
+        {
+            tracing::warn!("A credential was still being obtained at shutdown");
+        }
+    }
+}
+
+/// The order in which owners are checked. One who was checked, or is new, goes to
+/// the end, so none can keep another from ever being reached.
+#[derive(Default)]
+struct Turns {
+    last: u64,
+    owners: HashMap<String, u64>,
+}
+
+impl Turns {
+    /// The places of these owners. All others are forgotten.
+    fn order(&mut self, running: &HashMap<String, Vec<RunningStory>>) -> HashMap<String, u64> {
+        self.owners.retain(|owner, _| running.contains_key(owner));
+        for owner in running.keys() {
+            if !self.owners.contains_key(owner) {
+                self.take(owner);
+            }
+        }
+        self.owners.clone()
+    }
+
+    fn take(&mut self, owner: &str) {
+        self.last += 1;
+        self.owners.insert(owner.to_owned(), self.last);
+    }
+}
+
+async fn running_stories(db: &PgPool) -> anyhow::Result<Vec<RunningStory>> {
+    let mut tx = db.begin().await?;
+    sqlx::query(SWEEP_STATEMENT_TIMEOUT)
+        .execute(&mut *tx)
+        .await?;
+    // In random order, so that slow ones don't always keep the same ones waiting.
     let rows: Vec<(String, String, String, Uuid, bool)> = sqlx::query_as(
         "SELECT h.story_uri, h.space_uri, h.owner_did, h.file_id, h.published \
          FROM circle_story_halves h JOIN circles c USING (space_uri) \
@@ -526,96 +768,21 @@ pub async fn check_stories(state: &AppState, owner_timeout: Duration) -> anyhow:
            AND c.deleted_at IS NULL AND c.app_access_granted \
          ORDER BY random()",
     )
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
-    // In random order, so that slow ones don't always keep the same ones waiting.
-    let mut owners: HashMap<String, Vec<RunningStory>> = HashMap::new();
-    for (story_uri, space_uri, owner, file_id, published) in rows {
-        let story = RunningStory {
-            story_uri,
-            space_uri,
-            owner,
-            file_id,
-            published,
-        };
-        owners.entry(story.owner.clone()).or_default().push(story);
-    }
-    let unanswered: usize = futures_util::stream::iter(owners.into_values())
-        .map(|stories| check_owner(state, stories, owner_timeout))
-        .buffer_unordered(CHECKS_AT_ONCE)
-        .fold(0, |sum, failed| async move { sum + failed })
-        .await;
-    if unanswered > 0 {
-        tracing::warn!(unanswered, "Some stories could not be checked");
-    }
-    Ok(())
-}
-
-/// Checks the stories of one owner in turn. Gives the number that got no answer.
-async fn check_owner(state: &AppState, stories: Vec<RunningStory>, timeout: Duration) -> usize {
-    let mut answered = 0;
-    let _ = tokio::time::timeout(timeout, async {
-        for story in &stories {
-            match check_story(state, story).await {
-                Ok(()) => answered += 1,
-                Err(error) => tracing::debug!(%error, "A story could not be checked"),
-            }
-        }
-    })
-    .await;
-    stories.len() - answered
-}
-
-async fn check_story(state: &AppState, story: &RunningStory) -> anyhow::Result<()> {
-    let (collection, rkey) = story
-        .story_uri
-        .strip_prefix("at://")
-        .and_then(|rest| rest.strip_prefix(story.owner.as_str()))
-        .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.split_once('/'))
-        .ok_or_else(|| anyhow::anyhow!("the story has no valid address"))?;
-    // In a task of its own: giving up while a sign-in is being renewed could lose
-    // the new one.
-    let credential = tokio::spawn({
-        let (state, space, owner) = (state.clone(), story.space_uri.clone(), story.owner.clone());
-        async move { ensure_space_credential_for_request(&state, &space, Some(&owner)).await }
-    })
-    .await??;
-    let document = state
-        .did_resolver
-        .resolve(&story.owner)
-        .await
-        .map_err(AppError::Unauthorized)?;
-    let (server, _) = resolve_pds_endpoint(&document, &story.owner)?;
-    let found = state
-        .space_client
-        .get_record(
-            &server,
-            &story.space_uri,
-            &story.owner,
-            collection,
-            rkey,
-            &credential.token,
-            &credential.signing_key,
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(story_uri, space_uri, owner, file_id, published)| RunningStory {
+                story_uri,
+                space_uri,
+                owner,
+                file_id,
+                published,
+            },
         )
-        .await;
-    match found {
-        Ok(_) => note_published(&state.db, story).await?,
-        Err(AppError::NotFound(what)) if what == "RecordNotFound" || what == "RepoNotFound" => {
-            note_missing(&state.db, story).await?
-        }
-        Err(error) => {
-            evict_rejected_credential(
-                &state.credential_store,
-                &story.space_uri,
-                &credential.token,
-                &error,
-            )
-            .await;
-            return Err(error.into());
-        }
-    }
-    Ok(())
+        .collect())
 }
 
 async fn note_published(db: &PgPool, story: &RunningStory) -> sqlx::Result<()> {
@@ -658,10 +825,10 @@ async fn note_missing(db: &PgPool, story: &RunningStory) -> sqlx::Result<()> {
     tx.commit().await
 }
 
-/// Runs [`check_stories`] at once and then on a repeating interval, until
-/// shutdown, which also ends a check that is running.
+/// Runs the checks at once and then on a repeating interval, until shutdown,
+/// which also ends a check that is running.
 pub fn spawn_check_task(
-    state: AppState,
+    checks: StoryChecks,
     interval: Duration,
 ) -> (
     tokio::task::JoinHandle<()>,
@@ -671,10 +838,10 @@ pub fn spawn_check_task(
     let handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let checks = async {
+        let run = async {
             loop {
                 interval.tick().await;
-                if let Err(error) = check_stories(&state, CHECK_OWNER_TIMEOUT).await {
+                if let Err(error) = checks.run().await {
                     tracing::error!(%error, "The stories could not be checked");
                 }
             }
@@ -684,8 +851,9 @@ pub fn spawn_check_task(
             _ = shutdown_rx.wait_for(|stop| *stop) => {
                 tracing::info!("Story check shutting down");
             }
-            () = checks => {}
+            () = run => {}
         }
+        checks.finish_renewals().await;
     });
     (handle, shutdown_tx)
 }

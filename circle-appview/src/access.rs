@@ -1462,7 +1462,8 @@ pub async fn ensure_space_credential_from_parts(
     // 2. Choose whose OAuth session to act under:
     // - preferred_user_did if we hold a session for them
     // - otherwise a member of that Space for whom we DO hold a session
-    //   (intersect circle_member_cache with oauth_service.list_sessions())
+    //   (intersect circle_member_cache with oauth_service.list_sessions()), any
+    //   of them, so that one whose server fails isn't chosen every time
     // - otherwise the Space authority
     let mut acting_user_did: Option<String> = None;
 
@@ -1474,7 +1475,8 @@ pub async fn ensure_space_credential_from_parts(
 
     if acting_user_did.is_none() {
         let member_rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT member_did FROM circle_member_cache WHERE space_uri = $1 AND can_read = true",
+            "SELECT member_did FROM circle_member_cache WHERE space_uri = $1 AND can_read = true \
+             ORDER BY random()",
         )
         .bind(space_uri)
         .fetch_all(db)
@@ -1608,7 +1610,11 @@ pub async fn ensure_space_credential_from_parts(
         }
         Err(e) => return Err(e),
     };
-    crate::notify::note_authorized_revision(db, space_uri, exchanged.space_rev.as_deref()).await?;
+    // Without a registration, nobody waits for a sync up to this revision.
+    if notify_endpoint.is_some() {
+        crate::notify::note_authorized_revision(db, space_uri, exchanged.space_rev.as_deref())
+            .await?;
+    }
 
     let cred = ActiveSpaceCredential {
         token: exchanged.credential,

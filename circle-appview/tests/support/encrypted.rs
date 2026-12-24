@@ -222,6 +222,10 @@ pub fn register_did_doc(
     key: &SigningKey,
     services: Vec<DidService>,
 ) {
+    resolver.insert_cached(did.into(), did_doc(did, key, services));
+}
+
+pub fn did_doc(did: &str, key: &SigningKey, services: Vec<DidService>) -> DidDocument {
     let point = EncodedPoint::from(key.verifying_key());
     let jwk = PublicKeyJwk {
         kty: "EC".into(),
@@ -240,14 +244,11 @@ pub fn register_did_doc(
         public_key_jwk: Some(jwk.clone()),
         public_key_multibase: Some(multibase.clone()),
     };
-    resolver.insert_cached(
-        did.into(),
-        DidDocument {
-            id: did.into(),
-            verification_method: vec![vm("atproto"), vm("atproto_space")],
-            service: services,
-        },
-    );
+    DidDocument {
+        id: did.into(),
+        verification_method: vec![vm("atproto"), vm("atproto_space")],
+        service: services,
+    }
 }
 
 pub fn pds(endpoint: &str) -> DidService {
