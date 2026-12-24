@@ -572,8 +572,8 @@ impl StoryChecks {
         }
     }
 
-    /// Checks all running stories once.
-    pub async fn run(&self) -> anyhow::Result<()> {
+    /// Checks all running stories once. Returns how many of them could not be checked.
+    pub async fn run(&self) -> anyhow::Result<usize> {
         let mut owners: HashMap<String, Vec<RunningStory>> = HashMap::new();
         for story in in_time(running_stories(&self.state.db)).await? {
             owners.entry(story.owner.clone()).or_default().push(story);
@@ -599,7 +599,7 @@ impl StoryChecks {
         if unanswered > 0 {
             tracing::warn!(unanswered, "Some stories could not be checked");
         }
-        Ok(())
+        Ok(unanswered)
     }
 
     fn turns(&self) -> MutexGuard<'_, Turns> {

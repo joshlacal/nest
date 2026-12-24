@@ -283,9 +283,10 @@ impl Setup {
         calls.iter().filter(|call| **call == name).count()
     }
 
-    /// Runs the regular check of the owners' servers.
-    async fn check(&self) {
-        self.checks.run().await.unwrap();
+    /// Runs the regular check of the owners' servers. Returns how many stories
+    /// could not be checked.
+    async fn check(&self) -> usize {
+        self.checks.run().await.unwrap()
     }
 
     /// Checks that know nothing from before.
@@ -943,6 +944,24 @@ async fn checks_and_members_requests_do_not_get_in_each_others_way(pool: PgPool)
     s.make_rows_older(16).await;
     s.check().await;
     assert_eq!(s.rows().await, [(story_uri("a"), false)]);
+}
+
+/// The log says how many stories got no answer.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_check_counts_the_stories_without_an_answer(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    s.store("b", 2).await.unwrap();
+    let broken = || MockRecord::Error(|| AppError::Internal("broken".into()));
+    for (a, b, unanswered) in [
+        (broken(), broken(), 2),
+        (MockRecord::Present, broken(), 1),
+        (MockRecord::Present, MockRecord::Present, 0),
+    ] {
+        s.set_record("a", a);
+        s.set_record("b", b);
+        assert_eq!(s.check().await, unanswered);
+    }
 }
 
 /// A credential serves every check until the owner's server refuses it.
