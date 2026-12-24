@@ -12,6 +12,7 @@ use crate::commit::{compute_dagcbor_cid, LtHash, LTHASH_SIZE};
 use crate::config::AppState;
 use crate::error::AppError;
 use crate::space_client::{SpaceClient, WriterUpdate};
+use crate::story_halves::{follow_records, RecordChanges};
 use crate::validator::{
     validate_record, InvalidRecord, RecordCandidate, ValidatedRecord, ValidationPolicy,
 };
@@ -524,8 +525,12 @@ impl SyncEngine {
                     // A never-written or garbage-collected empty repo has no
                     // commit or cursor. Mirror an empty recovery locally.
                     let mut tx = self.db.begin().await?;
-                    crate::story_halves::follow_snapshot(&mut tx, space_uri, author_did, &[])
-                        .await?;
+                    let none = RecordChanges {
+                        published: &[],
+                        deleted: &[],
+                        complete: true,
+                    };
+                    follow_records(&mut tx, space_uri, author_did, none).await?;
                     sqlx::query(
                         "DELETE FROM circle_likes \
                          WHERE uri IN (SELECT uri FROM circle_records WHERE space_uri = $1 AND author_did = $2 AND deleted_at IS NULL) \
@@ -770,8 +775,13 @@ impl SyncEngine {
 
         // Execute staged mutations in exact sequential order in a single transaction
         let mut tx = self.db.begin().await?;
-        crate::story_halves::follow_changes(&mut tx, space_uri, &published_uris, &deleted_uris)
-            .await?;
+        let changes = RecordChanges {
+            published: &published_uris,
+            deleted: &deleted_uris,
+            // Without an earlier revision, these are all the changes ever.
+            complete: last_rev.is_none(),
+        };
+        follow_records(&mut tx, space_uri, author_did, changes).await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
 
         for mutation in staged_mutations {
@@ -1376,7 +1386,12 @@ impl SyncEngine {
         let latest_rev = commit.rev.to_string();
         let mut recovered_uris: HashSet<String> = HashSet::new();
         let mut tx = self.db.begin().await?;
-        crate::story_halves::follow_snapshot(&mut tx, space_uri, author_did, &present_uris).await?;
+        let all = RecordChanges {
+            published: &present_uris,
+            deleted: &[],
+            complete: true,
+        };
+        follow_records(&mut tx, space_uri, author_did, all).await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
         // Keys first, so envelopes see the newest key when their staleness is computed.
         for (valid, cid) in &staged_keys {
@@ -1780,17 +1795,23 @@ impl SyncEngine {
 /// Stop syncing a repo removed from the writer set. Existing records remain as
 /// Space history, matching the service's established member-removal semantics;
 /// deleting sync state makes a later write perform a clean full sync. Membership
-/// remains authoritative in the `listMembers` refresh.
+/// remains authoritative in the `listMembers` refresh. Stories are the exception:
+/// they are the owner's records, so without that repo their halves go too.
 pub async fn apply_repo_removed(
     pool: &sqlx::PgPool,
     space: &str,
     repo: &str,
 ) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    if extract_authority_did(space)? == repo {
+        crate::story_halves::destroy_for_space(&mut tx, space).await?;
+    }
     sqlx::query("DELETE FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2")
         .bind(space)
         .bind(repo)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 

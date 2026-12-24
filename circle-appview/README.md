@@ -23,7 +23,7 @@ Standalone Rust/Axum AppView (`did:web:circles.catbird.blue#atproto_circles`) fo
 | `sync::spawn_revision_sweep_task` | `REGISTRATION_REAUTH_INTERVAL_SECS` (5 min) | Reauthorizes active Spaces, refreshes `circle_space_notify_tokens`, and catches up missed writer revisions. |
 | `spawn_jti_cleanup_task` | Every 60 s | Deletes expired service-auth / credential JTI replay nonces (`auth_jti_nonce`). |
 | `spawn_rejections_cleanup_task` | Hourly, 7-day retention | Prunes expired Circle validation rejection records. |
-| `story_halves::spawn_sweep_task` | At startup, then every 60 s | Destroys the service's halves of Circle stories: of ended stories within about a minute, even while the database is down, and of deleted stories or Circles within a few minutes. |
+| `story_halves::spawn_sweep_task` | At startup, then every 60 s | Destroys the service's halves of Circle stories: of ended stories within about a minute, even while the database is down, and of deleted stories or Circles within a few minutes of this service learning of the deletion. |
 | `spawn_tombstone_purge_task` | Hourly, **30-day** `TOMBSTONE_RETENTION_DAYS` | Retains deleted Circle tombstones for 30 days (so returning offline devices receive `AccessRemoved` and purge local caches) before permanent removal (`NotFound`). |
 
 ## Configuration

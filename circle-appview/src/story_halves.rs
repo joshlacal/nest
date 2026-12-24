@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ pub const DIR_VAR: &str = "CIRCLE_STORY_HALVES_DIR";
 /// How often ended and deleted halves are destroyed.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long the database may hold up a sweep. Ended files go before that.
+/// How long the database may hold up each step of a sweep.
 const SWEEP_DB_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A file without a row may belong to a store that is still running. After this
@@ -55,8 +56,13 @@ const MAX_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
 /// How far a story's start may lie ahead of this server's clock.
 const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
-/// Stories a Circle can have at once, counting those deleted before their end.
-const MAX_RUNNING_PER_CIRCLE: i64 = 100;
+/// Stories an owner can have at once, counting those deleted before their end.
+/// Stores that run at the same time for different Circles can pass it by a few.
+const MAX_RUNNING_PER_OWNER: i64 = 100;
+
+/// An owner publishes a story right after handing over its half. If a full list
+/// of records lacks it this long after, the story was deleted before we saw it.
+const PUBLISH_GRACE: Duration = Duration::from_secs(600);
 
 // Shared with catbird-mls (src/circles/story.rs).
 const CONTEXT_LABEL: &[u8] = b"catbird.circle.story.context.v1";
@@ -179,13 +185,13 @@ impl StoryHalves {
         }
 
         let running: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM circle_story_halves WHERE space_uri = $1")
-                .bind(&story.space_uri)
+            sqlx::query_scalar("SELECT count(*) FROM circle_story_halves WHERE owner_did = $1")
+                .bind(caller)
                 .fetch_one(&mut *tx)
                 .await?;
-        if running >= MAX_RUNNING_PER_CIRCLE {
+        if running >= MAX_RUNNING_PER_OWNER {
             return Err(AppError::TooManyRequests(
-                "The Circle has too many stories".into(),
+                "Too many stories are running".into(),
             ));
         }
 
@@ -243,7 +249,9 @@ impl StoryHalves {
     }
 
     /// Destroys a half at the request of `caller`, the signed-in owner, who
-    /// deletes the story. It succeeds too when there is nothing to destroy.
+    /// deletes the story. It succeeds too when there is nothing to destroy, so
+    /// call it only once [`Self::store`] has answered: a store that is still
+    /// running can finish after this and keep its half.
     pub async fn destroy(
         &self,
         caller: &str,
@@ -290,67 +298,55 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| AppError::Internal(format!("Story half storage failed: {e}")))
 }
 
-// The functions below take halves out of reach by clearing their rows, inside the
-// caller's transaction. The next sweep destroys the files. Rows stay until their
+// The functions below take halves out of reach by clearing or removing their rows,
+// most of them inside the caller's transaction. The next sweep destroys the files. Rows stay until their
 // stories end, so that a used address can't be used again. To avoid deadlocks,
 // callers do this before they lock anything but the Circle's own row.
 
-/// Follows a batch of changes to the owner's records. Both lists hold addresses
-/// as in [`StoryFacts::story_uri`].
-pub async fn follow_changes(
-    db: &mut PgConnection,
-    space_uri: &str,
-    published: &[String],
-    deleted: &[String],
-) -> sqlx::Result<()> {
-    if !published.is_empty() {
-        mark_published(db, space_uri, published).await?;
-    }
-    if !deleted.is_empty() {
-        sqlx::query(
-            "UPDATE circle_story_halves SET file_id = NULL \
-             WHERE space_uri = $1 AND story_uri = ANY($2)",
-        )
-        .bind(space_uri)
-        .bind(deleted)
-        .execute(db)
-        .await?;
-    }
-    Ok(())
+//
+// Each is one statement that locks its rows in address order. Two of them that
+// meet then wait for each other instead of deadlocking.
+
+/// What a sync learned about an author's records. Both lists hold addresses as
+/// in [`StoryFacts::story_uri`].
+pub struct RecordChanges<'a> {
+    pub published: &'a [String],
+    pub deleted: &'a [String],
+    /// Whether `published` names every record that the author has or had. If so,
+    /// a story that it lacks was deleted, or isn't published yet.
+    pub complete: bool,
 }
 
-/// Follows a full list of `author`'s records. A half arrives before its story is
-/// published, so a missing record means deletion only if it was there before.
-pub async fn follow_snapshot(
+pub async fn follow_records(
     db: &mut PgConnection,
     space_uri: &str,
     author: &str,
-    present: &[String],
+    changes: RecordChanges<'_>,
 ) -> sqlx::Result<()> {
-    mark_published(db, space_uri, present).await?;
     sqlx::query(
-        "UPDATE circle_story_halves SET file_id = NULL \
-         WHERE space_uri = $1 AND owner_did = $2 AND published AND NOT (story_uri = ANY($3))",
+        "WITH locked AS ( \
+             SELECT story_uri, \
+                    story_uri = ANY($3) AS seen, \
+                    story_uri = ANY($4) OR ( \
+                        $5 AND NOT story_uri = ANY($3) \
+                        AND (published OR stored_at < now() - make_interval(secs => $6)) \
+                    ) AS gone \
+             FROM circle_story_halves \
+             WHERE space_uri = $1 AND owner_did = $2 \
+               AND ($5 OR story_uri = ANY($3) OR story_uri = ANY($4)) \
+             ORDER BY story_uri FOR UPDATE \
+         ) \
+         UPDATE circle_story_halves h \
+         SET published = h.published OR locked.seen, \
+             file_id = CASE WHEN locked.gone THEN NULL ELSE h.file_id END \
+         FROM locked WHERE h.story_uri = locked.story_uri",
     )
     .bind(space_uri)
     .bind(author)
-    .bind(present)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-async fn mark_published(
-    db: &mut PgConnection,
-    space_uri: &str,
-    uris: &[String],
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE circle_story_halves SET published = true \
-         WHERE space_uri = $1 AND story_uri = ANY($2) AND NOT published",
-    )
-    .bind(space_uri)
-    .bind(uris)
+    .bind(changes.published)
+    .bind(changes.deleted)
+    .bind(changes.complete)
+    .bind(PUBLISH_GRACE.as_secs_f64())
     .execute(db)
     .await?;
     Ok(())
@@ -358,10 +354,32 @@ async fn mark_published(
 
 /// Every half of one Circle.
 pub async fn destroy_for_space(db: &mut PgConnection, space_uri: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE circle_story_halves SET file_id = NULL WHERE space_uri = $1")
-        .bind(space_uri)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "WITH locked AS ( \
+             SELECT story_uri FROM circle_story_halves \
+             WHERE space_uri = $1 ORDER BY story_uri FOR UPDATE \
+         ) \
+         UPDATE circle_story_halves h SET file_id = NULL \
+         FROM locked WHERE h.story_uri = locked.story_uri",
+    )
+    .bind(space_uri)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Every row of an account that was deleted.
+pub async fn delete_for_owner(db: &PgPool, owner: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH locked AS ( \
+             SELECT story_uri FROM circle_story_halves \
+             WHERE owner_did = $1 ORDER BY story_uri FOR UPDATE \
+         ) \
+         DELETE FROM circle_story_halves h USING locked WHERE h.story_uri = locked.story_uri",
+    )
+    .bind(owner)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -378,22 +396,40 @@ pub async fn sweep(
             blocking(move || files.wipe_where(|file| file.ends_ms <= now.timestamp_millis())).await
         }
     };
-    let rest = tokio::time::timeout(SWEEP_DB_TIMEOUT, async {
-        sqlx::query("DELETE FROM circle_story_halves WHERE ends_at <= $1")
-            .bind(now)
-            .execute(db)
-            .await?;
-        match halves {
-            None => Ok(()),
-            Some(halves) => wipe_files_without_row(db, halves.files.clone()).await,
-        }
+    let rows = in_time(async {
+        // A row that something else holds waits for the next sweep.
+        sqlx::query(
+            "DELETE FROM circle_story_halves WHERE story_uri IN ( \
+                 SELECT story_uri FROM circle_story_halves \
+                 WHERE ends_at <= $1 FOR UPDATE SKIP LOCKED \
+             )",
+        )
+        .bind(now)
+        .execute(db)
+        .await?;
+        Ok(())
     })
     .await;
-    ended?;
-    rest??;
+    let unused = match halves {
+        None => Ok(()),
+        Some(halves) => in_time(wipe_files_without_row(db, halves.files.clone())).await,
+    };
+    let failed: Vec<String> = [ended.map_err(Into::into), rows, unused]
+        .into_iter()
+        .filter_map(|step| step.err().map(|e| e.to_string()))
+        .collect();
+    anyhow::ensure!(failed.is_empty(), failed.join("; "));
     Ok(())
 }
 
+async fn in_time(step: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+    tokio::time::timeout(SWEEP_DB_TIMEOUT, step)
+        .await
+        .map_err(|_| anyhow::anyhow!("the database took too long"))?
+}
+
+/// Destroys files that no story of a live Circle names. With an empty or older
+/// database that is every file, or every newer one: those stories end early.
 async fn wipe_files_without_row(db: &PgPool, files: Arc<Files>) -> anyhow::Result<()> {
     let found = {
         let files = files.clone();
@@ -407,11 +443,13 @@ async fn wipe_files_without_row(db: &PgPool, files: Arc<Files>) -> anyhow::Resul
     if old.is_empty() {
         return Ok(());
     }
-    let used: Vec<Uuid> =
-        sqlx::query_scalar("SELECT file_id FROM circle_story_halves WHERE file_id = ANY($1)")
-            .bind(&old)
-            .fetch_all(db)
-            .await?;
+    let used: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT h.file_id FROM circle_story_halves h JOIN circles c USING (space_uri) \
+         WHERE h.file_id = ANY($1) AND c.deleted_at IS NULL AND c.app_access_granted",
+    )
+    .bind(&old)
+    .fetch_all(db)
+    .await?;
     let mut unused: HashSet<Uuid> = old.into_iter().collect();
     for id in used {
         unused.remove(&id);
@@ -610,7 +648,12 @@ fn validate(
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(collection, rkey)| {
-            Nsid::parse(collection).is_ok() && RecordKey::parse(rkey).is_ok()
+            // The domain in a collection's name also has a lowercase twin. With
+            // one spelling, a record's deletion always finds its story.
+            let domain = collection.rsplit_once('.').map_or("", |(domain, _)| domain);
+            Nsid::parse(collection).is_ok()
+                && !domain.contains(|c: char| c.is_ascii_uppercase())
+                && RecordKey::parse(rkey).is_ok()
         });
     if !names_one_record {
         return Err(invalid("The story must be a record of the Circle's owner"));
@@ -926,6 +969,8 @@ mod tests {
             "at://did:plc:owner/example.test.story/a/b",
             "at://did:plc:owner/story/3kstory",
             "at://did:plc:owner//3kstory",
+            "at://did:plc:owner/Example.test.story/3kstory",
+            "at://did:plc:owner/example.Test.story/3kstory",
             "did:plc:owner/example.test.story/3kstory",
         ] {
             assert!(
@@ -936,6 +981,9 @@ mod tests {
                 "{uri}"
             );
         }
+        // The last part of a collection's name may have capitals.
+        let capital = "at://did:plc:owner/example.test.oneStory/3kstory";
+        assert!(check(|s| s.story_uri = capital.into(), now).is_ok());
         let other = "at:space/did:plc:alice/blue.catbird.circle.encrypted/3kcircle";
         assert!(matches!(
             check(|s| s.space_uri = other.into(), now),

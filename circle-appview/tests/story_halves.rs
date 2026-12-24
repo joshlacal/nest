@@ -20,8 +20,10 @@ use circle_appview::purge;
 use circle_appview::space_client::{
     MockSpaceHostTransport, SpaceAppAccess, SpaceConfig, SpacePolicy,
 };
-use circle_appview::story_halves::{self, Half, StoryFacts, StoryHalves};
-use circle_appview::sync::SyncMode;
+use circle_appview::story_halves::{
+    self, destroy_for_space, follow_records, Half, RecordChanges, StoryFacts, StoryHalves,
+};
+use circle_appview::sync::{apply_repo_removed, SyncMode};
 
 const OWNER: &str = "did:plc:alice-story";
 const BOB: &str = "did:plc:bob-story";
@@ -214,6 +216,15 @@ impl Setup {
         }
     }
 
+    /// Makes every row look as if it was stored that long ago.
+    async fn make_rows_older(&self, minutes: i32) {
+        sqlx::query("UPDATE circle_story_halves SET stored_at = now() - make_interval(mins => $1)")
+            .bind(minutes)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     async fn wait_until_no_files(&self) {
         let gone = async {
             while !self.files().is_empty() {
@@ -223,6 +234,28 @@ impl Setup {
         tokio::time::timeout(StdDuration::from_secs(10), gone)
             .await
             .expect("the files should be gone");
+    }
+
+    /// Waits until that many queries on this database wait for a lock.
+    async fn wait_for_blocked(&self, count: i64) {
+        let blocked = async {
+            loop {
+                let now: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+                if now >= count {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(StdDuration::from_secs(10), blocked)
+            .await
+            .expect("the queries should wait");
     }
 
     /// Each row and whether its half can still be read.
@@ -279,7 +312,7 @@ async fn a_member_who_leaves_gets_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn a_story_ends_on_time_even_while_its_file_exists(pool: PgPool) {
     let s = setup(pool).await;
-    let ends_at = Utc::now() + Duration::milliseconds(1500);
+    let ends_at = Utc::now() + Duration::seconds(4);
     let ends_at = DateTime::from_timestamp_millis(ends_at.timestamp_millis()).unwrap();
     let story = s.story_in(SPACE, CIRCLE_ID, "a", &half(1), ends_at);
     s.store_as(OWNER, &story, 1).await.unwrap();
@@ -487,7 +520,7 @@ async fn two_circles_cannot_share_a_story_address(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_circle_has_at_most_a_hundred_running_stories(pool: PgPool) {
+async fn an_owner_has_at_most_a_hundred_running_stories(pool: PgPool) {
     let s = setup(pool).await;
     sqlx::query(
         "INSERT INTO circle_story_halves (story_uri, space_uri, owner_did, ends_at) \
@@ -508,8 +541,15 @@ async fn a_circle_has_at_most_a_hundred_running_stories(pool: PgPool) {
     }
     // A repeat adds nothing, so it still succeeds.
     s.store(["a", "b", "c"][won], 1).await.unwrap();
-    // The other Circle has places of its own.
+    // The owner's other Circle has no places of its own.
     let there = s.story_in(SPACE2, CIRCLE_ID, "e", &half(1), s.ends_at());
+    assert_err!(s.store_as(OWNER, &there, 1).await, TooManyRequests);
+    // Another owner has.
+    sqlx::query("UPDATE circle_story_halves SET owner_did = $1 WHERE story_uri = 'filler-1'")
+        .bind(BOB)
+        .execute(&s.pool)
+        .await
+        .unwrap();
     s.store_as(OWNER, &there, 1).await.unwrap();
 }
 
@@ -592,6 +632,100 @@ async fn a_record_missing_from_the_full_list_destroys_the_half(pool: PgPool) {
     let mut expected = state([(kept, false), (gone, false), (late, false)]).to_vec();
     expected.push((story_uri("3l7keyaaaaaa4"), true));
     assert_eq!(s.rows().await, expected);
+    // Its record may still be on its way, but not for long.
+    for (minutes, left) in [(9, true), (11, false)] {
+        s.make_rows_older(minutes).await;
+        enc::sync(&s.state, SPACE, OWNER).await;
+        assert_eq!(s.rows().await[3].1, left, "{minutes}");
+    }
+}
+
+/// A first sync reads every change ever made instead of a list.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_first_sync_destroys_what_it_lacks(pool: PgPool) {
+    let s = setup(pool).await;
+    let (kept, gone) = ("3l7keyaaaaaa1", "3l7keyaaaaaa2");
+    s.store(kept, 1).await.unwrap();
+    s.store(gone, 2).await.unwrap();
+    s.make_rows_older(11).await;
+    let records = [kept, "3l7keyother11"].map(|rkey| (STORY, rkey, record(rkey)));
+    enc::serve_ops(&s.mock, SPACE, OWNER, &records);
+    let result = enc::sync(&s.state, SPACE, OWNER).await;
+    assert_eq!(result.mode, SyncMode::Incremental);
+    let expected = [(kept, true), (gone, false)].map(|(rkey, left)| (story_uri(rkey), left));
+    assert_eq!(s.rows().await, expected);
+
+    // Later syncs read only what changed, which says nothing of other stories.
+    s.store("3l7keyaaaaaa3", 3).await.unwrap();
+    s.make_rows_older(11).await;
+    enc::serve_delete_ops(&s.mock, SPACE, OWNER, &records, &records[1..], REV2);
+    let result = enc::sync(&s.state, SPACE, OWNER).await;
+    assert_eq!(result.mode, SyncMode::Incremental);
+    assert_eq!(s.fetch(BOB, "3l7keyaaaaaa3").await.unwrap(), half(3));
+    assert_eq!(s.fetch(BOB, kept).await.unwrap(), half(1));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_owner_who_stops_writing_loses_the_halves(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
+    s.store_as(OWNER, &there, 2).await.unwrap();
+    apply_repo_removed(&s.pool, SPACE, BOB).await.unwrap();
+    assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
+    apply_repo_removed(&s.pool, SPACE, OWNER).await.unwrap();
+    assert_err!(s.fetch(BOB, "a").await, NotFound);
+    let expected = [("a", false), ("b", true)].map(|(rkey, left)| (story_uri(rkey), left));
+    assert_eq!(s.rows().await, expected);
+}
+
+/// Changes that meet can't deadlock when all lock their rows in one order.
+#[sqlx::test(migrations = "./migrations")]
+async fn rows_are_locked_in_the_order_of_their_addresses(pool: PgPool) {
+    let s = setup(pool).await;
+    for change in 0..3 {
+        // In no particular order, the database would come to b first.
+        sqlx::query("TRUNCATE circle_story_halves")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        s.store("b", 1).await.unwrap();
+        s.store("a", 1).await.unwrap();
+        let mut a = s.pool.begin().await.unwrap();
+        let lock = "SELECT 1 FROM circle_story_halves WHERE story_uri = $1 FOR UPDATE NOWAIT";
+        sqlx::query(lock)
+            .bind(story_uri("a"))
+            .execute(&mut *a)
+            .await
+            .unwrap();
+        let change = async {
+            let mut db = s.pool.acquire().await.unwrap();
+            let list = [story_uri("b"), story_uri("a")];
+            let changes = RecordChanges {
+                published: &list,
+                deleted: &[],
+                complete: false,
+            };
+            match change {
+                0 => follow_records(&mut db, SPACE, OWNER, changes).await,
+                1 => destroy_for_space(&mut db, SPACE).await,
+                _ => story_halves::delete_for_owner(&s.pool, OWNER).await,
+            }
+            .unwrap();
+        };
+        let watch = async {
+            s.wait_for_blocked(1).await;
+            // It waits for a, and has not touched b.
+            let b = sqlx::query(lock)
+                .bind(story_uri("b"))
+                .execute(&s.pool)
+                .await;
+            a.rollback().await.unwrap();
+            b.unwrap();
+        };
+        tokio::join!(change, watch);
+    }
+    assert!(s.rows().await.is_empty());
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -668,15 +802,48 @@ async fn a_circle_that_is_gone_loses_its_halves_for_good(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn no_half_outlives_a_circle_that_goes_at_the_same_time(pool: PgPool) {
     let s = setup(pool).await;
-    let rkeys = ["a", "b", "c", "d"];
-    let stores = futures_util::future::join_all(rkeys.map(|rkey| s.store(rkey, 1)));
+    // The store waits for the Circle's row, and the revocation waits behind it.
+    let mut lock = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM circles WHERE space_uri = $1 FOR UPDATE")
+        .bind(SPACE)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let store = s.store("a", 1);
     let revoke = async {
-        tokio::time::sleep(StdDuration::from_millis(5)).await;
+        s.wait_for_blocked(1).await;
         purge::revoke_app_access(&s.pool, &s.state.credential_store, SPACE).await
     };
-    let (_, revoked) = tokio::join!(stores, revoke);
+    let release = async {
+        s.wait_for_blocked(2).await;
+        lock.rollback().await.unwrap();
+    };
+    let (stored, revoked, ()) = tokio::join!(store, revoke, release);
+    stored.unwrap();
     revoked.unwrap();
-    assert!(s.rows().await.iter().all(|(_, readable)| !readable));
+    assert_eq!(s.rows().await, [(story_uri("a"), false)]);
+}
+
+/// Restores and hand edits can leave a row behind in a Circle that is gone.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_circle_that_is_gone_keeps_no_files(pool: PgPool) {
+    let s = setup(pool).await;
+    for change in ["deleted_at = now()", "app_access_granted = false"] {
+        s.store("a", 1).await.unwrap();
+        let set = |change: &str| format!("UPDATE circles SET {change} WHERE space_uri = '{SPACE}'");
+        sqlx::query(&set(change)).execute(&s.pool).await.unwrap();
+        s.make_files_older(125);
+        s.sweep(s.now).await;
+        assert!(s.files().is_empty(), "{change}");
+        sqlx::query(&set("deleted_at = NULL, app_access_granted = true"))
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM circle_story_halves")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

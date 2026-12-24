@@ -10,8 +10,10 @@ CREATE TABLE circle_story_halves (
     -- that nobody can use the address again.
     file_id UUID UNIQUE,
     -- Whether the story's record was seen. Before that, a missing record means
-    -- only that the owner hasn't published it yet.
-    published BOOLEAN NOT NULL DEFAULT false
+    -- only that the owner hasn't published it yet, for some minutes after
+    -- stored_at.
+    published BOOLEAN NOT NULL DEFAULT false,
+    stored_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX circle_story_halves_space_idx ON circle_story_halves (space_uri);

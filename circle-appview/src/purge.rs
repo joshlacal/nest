@@ -533,8 +533,8 @@ pub async fn purge_deleted_author(pool: &PgPool, author: &str) -> Result<(), Pur
             .await?;
         tx.commit().await?;
     }
+    crate::story_halves::delete_for_owner(pool, author).await?;
     for (table, predicate) in [
-        ("circle_story_halves", "owner_did=$1"),
         ("circle_notifications", "actor_did=$1 OR recipient_did=$1"),
         ("circle_reports", "reporter_did=$1"),
         ("circle_rejections", "author_did=$1"),
