@@ -263,6 +263,32 @@ def connect(path, options):
     return sqlite3.connect(f"file:{quote(path)}?{options}", uri=True, timeout=60)
 
 
+def copy_database(path, target, options):
+    source = connect(path, options)
+    copy = sqlite3.connect(target)
+    try:
+        source.backup(copy)
+    finally:
+        copy.close()
+        source.close()
+
+
+def copy_idle_database(path, target):
+    # SQLite cannot open a WAL database that no process has open when it may not
+    # create the -shm file, which is so under ProtectHome=read-only. Without a -wal
+    # file the database file is complete: read it as it is, and make sure that
+    # nothing opened or changed it meanwhile.
+    before = os.stat(path)
+    if os.path.exists(path + "-wal") or os.path.exists(path + "-journal"):
+        raise sqlite3.OperationalError("cannot be opened, and it is in use")
+    if os.path.exists(target):
+        os.unlink(target)
+    copy_database(path, target, "immutable=1")
+    after = os.stat(path)
+    if os.path.exists(path + "-wal") or (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+        raise sqlite3.OperationalError("changed while it was copied")
+
+
 def check(path, pragma):
     # immutable: do not create -wal/-shm files next to the copy.
     db = connect(path, "immutable=1")
@@ -290,13 +316,10 @@ if mode == "stage":
             target = os.path.join(copy_root, os.path.relpath(path, root))
             os.makedirs(os.path.dirname(target), exist_ok=True)
             try:
-                source = connect(path, "mode=ro")
-                copy = sqlite3.connect(target)
                 try:
-                    source.backup(copy)
-                finally:
-                    copy.close()
-                    source.close()
+                    copy_database(path, target, "mode=ro")
+                except sqlite3.OperationalError:
+                    copy_idle_database(path, target)
                 check(target, "quick_check")
             except sqlite3.Error as error:
                 if not os.path.exists(path):  # deleted by the service meanwhile
