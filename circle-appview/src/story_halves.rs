@@ -1243,13 +1243,16 @@ mod tests {
     }
 
     #[test]
-    fn a_wiped_or_cut_file_gives_no_half() {
+    fn only_a_wiped_or_missing_file_means_no_half() {
         let dir = Dir::new();
         let path = dir.0.join("half");
         fs::write(&path, [0; 32]).unwrap();
         assert_eq!(read_half(&path).unwrap(), None);
         fs::write(&path, [1; 31]).unwrap();
         assert!(read_half(&path).is_err());
+        assert_eq!(read_half(&dir.0.join("gone")).unwrap(), None);
+        // Failing to look isn't the same as the file being gone.
+        assert!(read_half(&path.join("half")).is_err());
     }
 
     #[test]
