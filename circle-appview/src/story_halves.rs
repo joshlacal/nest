@@ -15,7 +15,7 @@
 //!
 //! No route uses this module yet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::future::Future;
@@ -26,13 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::StreamExt;
 use petrel_core::{Nsid, RecordKey};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::access::{check_member_access, extract_authority_did};
+use crate::access::{
+    check_member_access, ensure_space_credential_for_request, evict_rejected_credential,
+    extract_authority_did, resolve_pds_endpoint,
+};
 use crate::config::AppState;
 use crate::error::AppError;
 use crate::validator::ENCRYPTED_SPACE_TYPE;
@@ -65,10 +69,18 @@ const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 /// Stores that run at the same time for different Circles can pass it by a few.
 const MAX_RUNNING_PER_OWNER: i64 = 100;
 
-/// An owner publishes a story right after handing over its half. If a full list
-/// of records lacked it, and it wasn't seen this long after the half came, the
-/// story was deleted before we saw it.
-const PUBLISH_GRACE: Duration = Duration::from_secs(600);
+/// How often the owners' servers are asked whether their stories still exist.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(120);
+
+/// How many owners' servers are asked at once, and how long one owner may take.
+/// The owner's other stories wait for the next check.
+const CHECKS_AT_ONCE: usize = 32;
+const CHECK_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An owner has 10 minutes to publish a story after handing over its half. If
+/// the owner's server still lacks it this long after that moment, the story was
+/// deleted before we saw it. The minutes in between are to spare.
+const UNPUBLISHED_FOR: Duration = Duration::from_secs(15 * 60);
 
 // Shared with catbird-mls (src/circles/story.rs).
 const CONTEXT_LABEL: &[u8] = b"catbird.circle.story.context.v1";
@@ -140,7 +152,8 @@ impl StoryHalves {
 
     /// Takes a half from `caller`, the signed-in owner of the Circle, before the
     /// story is published. Sending the same half again is fine, and is what to do
-    /// when an answer was lost.
+    /// when an answer was lost. The owner should publish within 10 minutes,
+    /// or send it again, since a half without a story is destroyed.
     ///
     /// The story itself isn't here yet, so only the half is checked against the
     /// commitment. Readers check that the owner signed that commitment.
@@ -188,6 +201,20 @@ impl StoryHalves {
             {
                 return Err(used());
             }
+            // The owner's time to publish starts over, unless the half is gone
+            // since the lines above.
+            let renewed = sqlx::query(
+                "UPDATE circle_story_halves SET stored_at = clock_timestamp() \
+                 WHERE story_uri = $1 AND file_id = $2",
+            )
+            .bind(&story.story_uri)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+            if renewed.rows_affected() == 0 {
+                return Err(used());
+            }
+            tx.commit().await?;
             return Ok(());
         }
 
@@ -327,52 +354,6 @@ async fn blocking<T: Send + 'static>(
 // Each is one statement that locks its rows in address order. Two of them that
 // meet then wait for each other instead of deadlocking.
 
-/// What a sync learned about an author's records. Both lists hold addresses as
-/// in [`StoryFacts::story_uri`].
-pub struct RecordChanges<'a> {
-    pub published: &'a [String],
-    pub deleted: &'a [String],
-    /// Whether `published` names at least every record that the author has now.
-    /// If so, a story that it lacks was deleted, or isn't published yet. If the
-    /// story was seen before, its half goes at once. If not, the sweep decides
-    /// when [`PUBLISH_GRACE`] is over.
-    pub complete: bool,
-}
-
-pub async fn follow_records(
-    db: &mut PgConnection,
-    space_uri: &str,
-    author: &str,
-    changes: RecordChanges<'_>,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "WITH locked AS ( \
-             SELECT story_uri, \
-                    story_uri = ANY($3) AS seen, \
-                    story_uri = ANY($4) AS deleted, \
-                    $5 AND NOT story_uri = ANY($3) AS lacking \
-             FROM circle_story_halves \
-             WHERE space_uri = $1 AND owner_did = $2 \
-               AND ($5 OR story_uri = ANY($3) OR story_uri = ANY($4)) \
-             ORDER BY story_uri FOR UPDATE \
-         ) \
-         UPDATE circle_story_halves h \
-         SET published = h.published OR locked.seen, \
-             missing = NOT locked.seen AND (h.missing OR locked.lacking), \
-             file_id = CASE WHEN locked.deleted OR (locked.lacking AND h.published) \
-                 THEN NULL ELSE h.file_id END \
-         FROM locked WHERE h.story_uri = locked.story_uri",
-    )
-    .bind(space_uri)
-    .bind(author)
-    .bind(changes.published)
-    .bind(changes.deleted)
-    .bind(changes.complete)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
 /// Every half of one Circle.
 pub async fn destroy_for_space(db: &mut PgConnection, space_uri: &str) -> sqlx::Result<()> {
     sqlx::query(
@@ -423,17 +404,6 @@ pub async fn sweep(
         sqlx::query(SWEEP_STATEMENT_TIMEOUT)
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "UPDATE circle_story_halves SET file_id = NULL WHERE story_uri IN ( \
-                 SELECT story_uri FROM circle_story_halves \
-                 WHERE missing AND file_id IS NOT NULL \
-                   AND stored_at < now() - make_interval(secs => $1) \
-                 FOR UPDATE SKIP LOCKED \
-             )",
-        )
-        .bind(PUBLISH_GRACE.as_secs_f64())
-        .execute(&mut *tx)
-        .await?;
         sqlx::query(
             "DELETE FROM circle_story_halves WHERE story_uri IN ( \
                  SELECT story_uri FROM circle_story_halves \
@@ -528,6 +498,193 @@ pub fn spawn_sweep_task(
                     }
                 }
             }
+        }
+    });
+    (handle, shutdown_tx)
+}
+
+struct RunningStory {
+    story_uri: String,
+    space_uri: String,
+    owner: String,
+    file_id: Uuid,
+    published: bool,
+}
+
+/// Asks each owner's server whether the owner's stories still exist, and puts
+/// the halves of deleted ones out of reach. Only the owner's own server is asked,
+/// so nobody else can hold this up, and only its clear answer that a record is
+/// missing counts. After any other answer, or none, the half stays until a later
+/// check or the story's end.
+///
+/// No owner takes longer than `owner_timeout`.
+pub async fn check_stories(state: &AppState, owner_timeout: Duration) -> anyhow::Result<()> {
+    let rows: Vec<(String, String, String, Uuid, bool)> = sqlx::query_as(
+        "SELECT h.story_uri, h.space_uri, h.owner_did, h.file_id, h.published \
+         FROM circle_story_halves h JOIN circles c USING (space_uri) \
+         WHERE h.file_id IS NOT NULL AND h.ends_at > now() \
+           AND c.deleted_at IS NULL AND c.app_access_granted \
+         ORDER BY random()",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    // In random order, so that slow ones don't always keep the same ones waiting.
+    let mut owners: HashMap<String, Vec<RunningStory>> = HashMap::new();
+    for (story_uri, space_uri, owner, file_id, published) in rows {
+        let story = RunningStory {
+            story_uri,
+            space_uri,
+            owner,
+            file_id,
+            published,
+        };
+        owners.entry(story.owner.clone()).or_default().push(story);
+    }
+    let unanswered: usize = futures_util::stream::iter(owners.into_values())
+        .map(|stories| check_owner(state, stories, owner_timeout))
+        .buffer_unordered(CHECKS_AT_ONCE)
+        .fold(0, |sum, failed| async move { sum + failed })
+        .await;
+    if unanswered > 0 {
+        tracing::warn!(unanswered, "Some stories could not be checked");
+    }
+    Ok(())
+}
+
+/// Checks the stories of one owner in turn. Gives the number that got no answer.
+async fn check_owner(state: &AppState, stories: Vec<RunningStory>, timeout: Duration) -> usize {
+    let mut answered = 0;
+    let _ = tokio::time::timeout(timeout, async {
+        for story in &stories {
+            match check_story(state, story).await {
+                Ok(()) => answered += 1,
+                Err(error) => tracing::debug!(%error, "A story could not be checked"),
+            }
+        }
+    })
+    .await;
+    stories.len() - answered
+}
+
+async fn check_story(state: &AppState, story: &RunningStory) -> anyhow::Result<()> {
+    let (collection, rkey) = story
+        .story_uri
+        .strip_prefix("at://")
+        .and_then(|rest| rest.strip_prefix(story.owner.as_str()))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| anyhow::anyhow!("the story has no valid address"))?;
+    // In a task of its own: giving up while a sign-in is being renewed could lose
+    // the new one.
+    let credential = tokio::spawn({
+        let (state, space, owner) = (state.clone(), story.space_uri.clone(), story.owner.clone());
+        async move { ensure_space_credential_for_request(&state, &space, Some(&owner)).await }
+    })
+    .await??;
+    let document = state
+        .did_resolver
+        .resolve(&story.owner)
+        .await
+        .map_err(AppError::Unauthorized)?;
+    let (server, _) = resolve_pds_endpoint(&document, &story.owner)?;
+    let found = state
+        .space_client
+        .get_record(
+            &server,
+            &story.space_uri,
+            &story.owner,
+            collection,
+            rkey,
+            &credential.token,
+            &credential.signing_key,
+        )
+        .await;
+    match found {
+        Ok(_) => note_published(&state.db, story).await?,
+        Err(AppError::NotFound(what)) if what == "RecordNotFound" || what == "RepoNotFound" => {
+            note_missing(&state.db, story).await?
+        }
+        Err(error) => {
+            evict_rejected_credential(
+                &state.credential_store,
+                &story.space_uri,
+                &credential.token,
+                &error,
+            )
+            .await;
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+async fn note_published(db: &PgPool, story: &RunningStory) -> sqlx::Result<()> {
+    if story.published {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query(SWEEP_STATEMENT_TIMEOUT)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE circle_story_halves SET published = true WHERE story_uri = $1 AND file_id = $2",
+    )
+    .bind(&story.story_uri)
+    .bind(story.file_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// A story that was seen before the question was deleted. One that was never
+/// seen may only be late, so it gets its time. If it was seen since the question,
+/// the answer is out of date.
+async fn note_missing(db: &PgPool, story: &RunningStory) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query(SWEEP_STATEMENT_TIMEOUT)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE circle_story_halves SET file_id = NULL \
+         WHERE story_uri = $1 AND file_id = $2 \
+           AND ($3 OR (NOT published AND stored_at < now() - make_interval(secs => $4)))",
+    )
+    .bind(&story.story_uri)
+    .bind(story.file_id)
+    .bind(story.published)
+    .bind(UNPUBLISHED_FOR.as_secs_f64())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Runs [`check_stories`] at once and then on a repeating interval, until
+/// shutdown, which also ends a check that is running.
+pub fn spawn_check_task(
+    state: AppState,
+    interval: Duration,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let checks = async {
+            loop {
+                interval.tick().await;
+                if let Err(error) = check_stories(&state, CHECK_OWNER_TIMEOUT).await {
+                    tracing::error!(%error, "The stories could not be checked");
+                }
+            }
+        };
+        tokio::select! {
+            // Also when the sender is gone.
+            _ = shutdown_rx.wait_for(|stop| *stop) => {
+                tracing::info!("Story check shutting down");
+            }
+            () = checks => {}
         }
     });
     (handle, shutdown_tx)
@@ -691,7 +848,7 @@ fn validate(
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(collection, rkey)| {
             // The domain in a collection's name also has a lowercase twin. With
-            // one spelling, a record's deletion always finds its story.
+            // one spelling, it always names the record that the check asks about.
             let domain = collection.rsplit_once('.').map_or("", |(domain, _)| domain);
             Nsid::parse(collection).is_ok()
                 && !domain.contains(|c: char| c.is_ascii_uppercase())

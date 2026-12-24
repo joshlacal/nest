@@ -12,7 +12,6 @@ use crate::commit::{compute_dagcbor_cid, LtHash, LTHASH_SIZE};
 use crate::config::AppState;
 use crate::error::AppError;
 use crate::space_client::{SpaceClient, WriterUpdate};
-use crate::story_halves::{follow_records, RecordChanges};
 use crate::validator::{
     validate_record, InvalidRecord, RecordCandidate, ValidatedRecord, ValidationPolicy,
 };
@@ -483,8 +482,6 @@ impl SyncEngine {
         let mut records_rejected = 0;
 
         let mut staged_mutations = Vec::new();
-        let mut published_uris = Vec::new();
-        let mut deleted_uris = Vec::new();
         let mut current_policy = policy.clone();
 
         let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -525,12 +522,6 @@ impl SyncEngine {
                     // A never-written or garbage-collected empty repo has no
                     // commit or cursor. Mirror an empty recovery locally.
                     let mut tx = self.db.begin().await?;
-                    let none = RecordChanges {
-                        published: &[],
-                        deleted: &[],
-                        complete: true,
-                    };
-                    follow_records(&mut tx, space_uri, author_did, none).await?;
                     sqlx::query(
                         "DELETE FROM circle_likes \
                          WHERE uri IN (SELECT uri FROM circle_records WHERE space_uri = $1 AND author_did = $2 AND deleted_at IS NULL) \
@@ -592,17 +583,6 @@ impl SyncEngine {
                     break;
                 }
             };
-
-            // First of all, since a record that was deleted right after it was made
-            // comes without a value, and stops the loop below. Whether this service
-            // indexes a record makes no difference to a story.
-            for op in &page.ops {
-                let uri = format!("at://{author_did}/{}/{}", op.collection, op.rkey);
-                match op.cid {
-                    Some(_) => published_uris.push(uri),
-                    None => deleted_uris.push(uri),
-                }
-            }
 
             for op in &page.ops {
                 if ops_applied >= MAX_OPS_PER_REPO_SYNC {
@@ -735,7 +715,6 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
-                    &deleted_uris,
                 )
                 .await;
         }
@@ -751,7 +730,6 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
-                    &deleted_uris,
                 )
                 .await;
         };
@@ -775,20 +753,12 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
-                    &deleted_uris,
                 )
                 .await;
         }
 
         // Execute staged mutations in exact sequential order in a single transaction
         let mut tx = self.db.begin().await?;
-        let changes = RecordChanges {
-            published: &published_uris,
-            deleted: &deleted_uris,
-            // Without an earlier revision, these are all the changes ever.
-            complete: last_rev.is_none(),
-        };
-        follow_records(&mut tx, space_uri, author_did, changes).await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
 
         for mutation in staged_mutations {
@@ -1235,7 +1205,6 @@ impl SyncEngine {
         policy: &ValidationPolicy,
         expected_authority_hash: Option<&[u8]>,
         expected_authority_rev: Option<&str>,
-        deleted_uris: &[String],
     ) -> Result<SyncResult, AppError> {
         let existing_sync: Option<(String, Vec<u8>)> = sqlx::query_as(
             "SELECT last_rev, last_hash FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2",
@@ -1301,10 +1270,6 @@ impl SyncEngine {
             }
         }
 
-        let present_uris: Vec<String> = records
-            .iter()
-            .map(|(collection, rkey, _, _)| format!("at://{author_did}/{collection}/{rkey}"))
-            .collect();
         let mut pending_records = records;
         let mut staged_valid_records = Vec::new();
         let mut staged_keys: Vec<(ValidatedRecord, String)> = Vec::new();
@@ -1394,12 +1359,6 @@ impl SyncEngine {
         let latest_rev = commit.rev.to_string();
         let mut recovered_uris: HashSet<String> = HashSet::new();
         let mut tx = self.db.begin().await?;
-        let all = RecordChanges {
-            published: &present_uris,
-            deleted: deleted_uris,
-            complete: true,
-        };
-        follow_records(&mut tx, space_uri, author_did, all).await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
         // Keys first, so envelopes see the newest key when their staleness is computed.
         for (valid, cid) in &staged_keys {
@@ -1803,30 +1762,17 @@ impl SyncEngine {
 /// Stop syncing a repo removed from the writer set. Existing records remain as
 /// Space history, matching the service's established member-removal semantics;
 /// deleting sync state makes a later write perform a clean full sync. Membership
-/// remains authoritative in the `listMembers` refresh. Stories are the exception:
-/// they are the owner's records, so without that repo their halves go too.
+/// remains authoritative in the `listMembers` refresh.
 pub async fn apply_repo_removed(
     pool: &sqlx::PgPool,
     space: &str,
     repo: &str,
 ) -> Result<(), AppError> {
-    let mut tx = pool.begin().await?;
-    if extract_authority_did(space)? == repo {
-        // Not destroy_for_space: this can come again long after the removal, when
-        // the owner may be about to publish a new story.
-        let none = RecordChanges {
-            published: &[],
-            deleted: &[],
-            complete: true,
-        };
-        follow_records(&mut tx, space, repo, none).await?;
-    }
     sqlx::query("DELETE FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2")
         .bind(space)
         .bind(repo)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 

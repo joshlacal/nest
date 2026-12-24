@@ -385,6 +385,33 @@ pub trait SpaceHostTransport: Send + Sync {
         })
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn get_record<'a>(
+        &'a self,
+        _target_url: &'a url::Url,
+        _auth: &'a SpaceAuthHeaders,
+        _space_uri: &'a str,
+        _repo_did: &'a str,
+        _collection: &'a str,
+        _rkey: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        petrel_api::generated::com::atproto::space::get_record::Output,
+                        AppError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Err(AppError::NotFound(
+                "get_record not implemented on transport".into(),
+            ))
+        })
+    }
+
     #[allow(clippy::type_complexity)]
     fn get_blob<'a>(
         &'a self,
@@ -1010,6 +1037,71 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
         })
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn get_record<'a>(
+        &'a self,
+        target_url: &'a url::Url,
+        auth: &'a SpaceAuthHeaders,
+        space_uri: &'a str,
+        repo_did: &'a str,
+        collection: &'a str,
+        rkey: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        petrel_api::generated::com::atproto::space::get_record::Output,
+                        AppError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let client = self.build_pinned_client(target_url).await?;
+            let expected_uri = xrpc_query::record_uri(space_uri, repo_did, collection, rkey)?;
+            let req_url =
+                xrpc_query::get_record(target_url, space_uri, repo_did, collection, rkey)?;
+            let response = auth
+                .apply(client.get(req_url.as_str()))
+                .send()
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+
+            if !response.status().is_success() {
+                return Err(credential_use_error(response, "getRecord").await);
+            }
+            let response_headers = response.headers().clone();
+            let mac_request = auth
+                .mac
+                .as_ref()
+                .ok_or(AppError::Unauthorized(AuthReason::InvalidSpaceMac))?;
+            let body_bytes = crate::auth::read_bounded_authenticated_response_bytes(
+                response,
+                MAX_SPACE_RESPONSE_BYTES,
+            )
+            .await?;
+            let invalid = |e: String| AppError::Internal(format!("Invalid getRecord answer: {e}"));
+            let body: serde_json::Value =
+                serde_json::from_slice(&body_bytes).map_err(|e| invalid(e.to_string()))?;
+            let output: petrel_api::generated::com::atproto::space::get_record::Output =
+                serde_json::from_slice(&body_bytes).map_err(|e| invalid(e.to_string()))?;
+            let cid =
+                petrel_core::Cid::parse(output.cid.as_str()).map_err(|e| invalid(e.to_string()))?;
+            let record = petrel_spaces::verify_record_cid(&body["value"], &cid)
+                .map_err(|e| invalid(e.to_string()))?;
+            crate::space_mac::verify_record(
+                output.uri.as_str(),
+                &expected_uri,
+                &cid,
+                &record,
+                mac_request,
+                &response_headers,
+            )?;
+            Ok(output)
+        })
+    }
+
     fn get_blob<'a>(
         &'a self,
         target_url: &'a url::Url,
@@ -1076,6 +1168,17 @@ pub struct RecordedDelegationTokenCall {
     pub access_token: String,
 }
 
+/// What the mock host does with a getRecord request.
+#[derive(Clone)]
+pub enum MockRecord {
+    Present,
+    Error(AppErrorFactory),
+    Hangs,
+}
+
+/// Makes a fresh error for each request, since `AppError` can't be cloned.
+pub type AppErrorFactory = fn() -> AppError;
+
 pub struct MockSpaceHostTransport {
     responses: Mutex<HashMap<String, Result<String, String>>>,
     delegation_token_responses: Mutex<HashMap<String, Result<String, String>>>,
@@ -1093,6 +1196,8 @@ pub struct MockSpaceHostTransport {
     #[allow(clippy::type_complexity)]
     blob_responses: Mutex<HashMap<String, (Option<String>, Vec<u8>)>>,
     blob_calls: Mutex<Vec<String>>,
+    records: Mutex<HashMap<String, MockRecord>>,
+    record_calls: Mutex<Vec<String>>,
     space_members: Mutex<HashMap<String, Result<Vec<SpaceMember>, String>>>,
     space_configs: Mutex<HashMap<String, Result<SpaceConfig, String>>>,
     credential_uses: Mutex<Vec<RecordedCredentialUse>>,
@@ -1122,6 +1227,8 @@ impl MockSpaceHostTransport {
             calls: Mutex::new(Vec::new()),
             blob_responses: Mutex::new(HashMap::new()),
             blob_calls: Mutex::new(Vec::new()),
+            records: Mutex::new(HashMap::new()),
+            record_calls: Mutex::new(Vec::new()),
             space_members: Mutex::new(HashMap::new()),
             space_configs: Mutex::new(HashMap::new()),
             credential_uses: Mutex::new(Vec::new()),
@@ -1234,6 +1341,19 @@ impl MockSpaceHostTransport {
     pub fn set_blob_response(&self, key: &str, content_type: Option<String>, data: Vec<u8>) {
         let mut lock = self.blob_responses.lock().unwrap();
         lock.insert(key.to_string(), (content_type, data));
+    }
+
+    /// Answers getRecord for a record named `{space}/{repo}/{collection}/{rkey}`.
+    pub fn set_record(&self, record: &str, answer: MockRecord) {
+        self.records
+            .lock()
+            .unwrap()
+            .insert(record.to_owned(), answer);
+    }
+
+    /// Every record asked for, in order.
+    pub fn recorded_record_calls(&self) -> Vec<String> {
+        self.record_calls.lock().unwrap().clone()
     }
 
     pub fn recorded_calls(&self) -> Vec<RecordedSpaceHostCall> {
@@ -1496,6 +1616,57 @@ impl SpaceHostTransport for MockSpaceHostTransport {
             res.ok_or_else(|| {
                 AppError::NotFound(format!("No mock get_latest_commit configured for {key}"))
             })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn get_record<'a>(
+        &'a self,
+        _target_url: &'a url::Url,
+        auth: &'a SpaceAuthHeaders,
+        space_uri: &'a str,
+        repo_did: &'a str,
+        collection: &'a str,
+        rkey: &'a str,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        petrel_api::generated::com::atproto::space::get_record::Output,
+                        AppError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let record = format!("{space_uri}/{repo_did}/{collection}/{rkey}");
+        self.record_calls.lock().unwrap().push(record.clone());
+        let answer = self
+            .use_credential("com.atproto.space.getRecord", space_uri, auth)
+            .map(|()| self.records.lock().unwrap().get(&record).cloned());
+        Box::pin(async move {
+            match answer? {
+                Some(MockRecord::Present) => {
+                    let value = petrel_core::ObjectWriter::new().finish();
+                    let cid = petrel_core::Cid::for_dag_cbor(record.as_bytes()).to_string();
+                    Ok(
+                        petrel_api::generated::com::atproto::space::get_record::Output::new(
+                            petrel_core::AtUri::parse(&xrpc_query::record_uri(
+                                space_uri, repo_did, collection, rkey,
+                            )?)
+                            .map_err(|e| AppError::Internal(e.to_string()))?,
+                            petrel_core::CidString::parse(&cid)
+                                .map_err(|e| AppError::Internal(e.to_string()))?,
+                            value,
+                        ),
+                    )
+                }
+                Some(MockRecord::Error(error)) => Err(error()),
+                Some(MockRecord::Hangs) => std::future::pending().await,
+                None => Err(AppError::NotFound(format!(
+                    "No mock get_record configured for {record}"
+                ))),
+            }
         })
     }
 
@@ -2006,6 +2177,7 @@ impl SpaceClient {
         signing_key: &p256::ecdsa::SigningKey,
         credential: &str,
         repo: &str,
+        profile: crate::space_mac::MacProfile,
         refresh: bool,
     ) -> Result<SpaceAuthHeaders, AppError> {
         let kem = if let Some(key) = self.transport.fixture_kem_key() {
@@ -2024,10 +2196,7 @@ impl SpaceClient {
             crate::space_mac::kem_key(&doc, repo)?
         };
         let mut auth = credential_headers(signing_key, credential, repo);
-        auth.mac = Some(crate::space_mac::encapsulate(
-            &kem,
-            crate::space_mac::MacProfile::Commit,
-        )?);
+        auth.mac = Some(crate::space_mac::encapsulate(&kem, profile)?);
         Ok(auth)
     }
 
@@ -2047,7 +2216,13 @@ impl SpaceClient {
         let xrpc_url = construct_xrpc_url(service_endpoint, "com.atproto.space.listRepoOps")?;
         for retry in 0..2 {
             let auth = self
-                .mac_auth(signing_key, space_credential, repo_did, retry > 0)
+                .mac_auth(
+                    signing_key,
+                    space_credential,
+                    repo_did,
+                    crate::space_mac::MacProfile::Commit,
+                    retry > 0,
+                )
                 .await?;
             let result = self
                 .transport
@@ -2080,11 +2255,58 @@ impl SpaceClient {
         let xrpc_url = construct_xrpc_url(service_endpoint, "com.atproto.space.getRepo")?;
         for retry in 0..2 {
             let auth = self
-                .mac_auth(signing_key, space_credential, repo_did, retry > 0)
+                .mac_auth(
+                    signing_key,
+                    space_credential,
+                    repo_did,
+                    crate::space_mac::MacProfile::Commit,
+                    retry > 0,
+                )
                 .await?;
             let result = self
                 .transport
                 .get_repo(&xrpc_url, &auth, space_uri, repo_did, since)
+                .await;
+            if retry == 0
+                && matches!(
+                    &result,
+                    Err(AppError::Unauthorized(AuthReason::InvalidSpaceMac))
+                )
+            {
+                continue;
+            }
+            return result;
+        }
+        Err(AppError::Unauthorized(AuthReason::InvalidSpaceMac))
+    }
+
+    /// `com.atproto.space.getRecord` on the repo's host; audience is the repo
+    /// owner's DID.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_record(
+        &self,
+        service_endpoint: &str,
+        space_uri: &str,
+        repo_did: &str,
+        collection: &str,
+        rkey: &str,
+        space_credential: &str,
+        signing_key: &p256::ecdsa::SigningKey,
+    ) -> Result<petrel_api::generated::com::atproto::space::get_record::Output, AppError> {
+        let xrpc_url = construct_xrpc_url(service_endpoint, "com.atproto.space.getRecord")?;
+        for retry in 0..2 {
+            let auth = self
+                .mac_auth(
+                    signing_key,
+                    space_credential,
+                    repo_did,
+                    crate::space_mac::MacProfile::Record,
+                    retry > 0,
+                )
+                .await?;
+            let result = self
+                .transport
+                .get_record(&xrpc_url, &auth, space_uri, repo_did, collection, rkey)
                 .await;
             if retry == 0
                 && matches!(
@@ -2146,7 +2368,7 @@ fn parse_space_uri_parts(space: &str) -> Result<(String, String, String), AppErr
 pub mod xrpc_query {
     use super::AppError;
     use petrel_api::generated::com::atproto::{memberspace, space};
-    use petrel_core::{CidString, Did, SpaceRef, Tid, ToQueryParams};
+    use petrel_core::{CidString, Did, Nsid, RecordKey, SpaceRef, Tid, ToQueryParams};
 
     fn space_ref(space: &str) -> Result<SpaceRef, AppError> {
         crate::space_uri::parse_lenient(space)
@@ -2192,6 +2414,48 @@ pub mod xrpc_query {
             &space::get_blob::Parameters::new(space_ref(space_uri)?, did(repo)?, cid),
             &[],
         ))
+    }
+
+    fn record_name(collection: &str, rkey: &str) -> Result<(Nsid, RecordKey), AppError> {
+        let collection = Nsid::parse(collection)
+            .map_err(|e| AppError::InvalidRequest(format!("Invalid collection: {e}")))?;
+        let rkey = RecordKey::parse(rkey)
+            .map_err(|e| AppError::InvalidRequest(format!("Invalid record key: {e}")))?;
+        Ok((collection, rkey))
+    }
+
+    pub fn get_record(
+        target_url: &url::Url,
+        space_uri: &str,
+        repo: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<url::Url, AppError> {
+        let (collection, rkey) = record_name(collection, rkey)?;
+        Ok(with_params(
+            target_url,
+            &space::get_record::Parameters::new(
+                space_ref(space_uri)?,
+                did(repo)?,
+                collection,
+                rkey,
+            ),
+            &[],
+        ))
+    }
+
+    /// The URI a space host must give for this record.
+    pub fn record_uri(
+        space_uri: &str,
+        repo: &str,
+        collection: &str,
+        rkey: &str,
+    ) -> Result<String, AppError> {
+        let (collection, rkey) = record_name(collection, rkey)?;
+        let uri = space_ref(space_uri)?
+            .record_uri(&did(repo)?, &collection, &rkey)
+            .map_err(|e| AppError::InvalidRequest(format!("Invalid record URI: {e}")))?;
+        Ok(uri.as_str().to_owned())
     }
 
     pub fn list_repo_ops(
@@ -2486,6 +2750,7 @@ pub fn parse_xrpc_error(status: reqwest::StatusCode, body: &str) -> AppError {
         "RepoDeactivated" => AppError::Forbidden("RepoDeactivated".into()),
         "RepoSuspended" => AppError::Forbidden("RepoSuspended".into()),
         "RepoNotFound" => AppError::NotFound("RepoNotFound".into()),
+        "RecordNotFound" => AppError::NotFound("RecordNotFound".into()),
         "InvalidCursor" => AppError::InvalidRequest("InvalidCursor".into()),
         "RegistrationNotConfirmed" => AppError::Internal(
             "RegistrationNotConfirmed: check APPVIEW_BASE_URL public reachability".into(),
@@ -2895,6 +3160,17 @@ mod tests {
         let repo = xrpc_query::get_repo(&base, SPACE, REPO).unwrap();
         assert_eq!(query_keys(&repo), keys(&["space", "repo"]));
 
+        let record =
+            xrpc_query::get_record(&base, SPACE, REPO, "example.test.note", "self").unwrap();
+        assert_eq!(
+            query_keys(&record),
+            keys(&["space", "repo", "collection", "rkey"])
+        );
+        let value = |name| record.query_pairs().find(|(k, _)| k == name).unwrap().1;
+        assert_eq!(value("repo"), REPO);
+        assert_eq!(value("collection"), "example.test.note");
+        assert_eq!(value("rkey"), "self");
+
         let latest = xrpc_query::get_latest_commit(&base, SPACE, REPO).unwrap();
         assert_eq!(query_keys(&latest), keys(&["space", "repo"]));
 
@@ -2923,6 +3199,21 @@ mod tests {
             xrpc_query::get_blob(&base, "https://not-a-space", REPO, CID),
             Err(AppError::InvalidRequest(_))
         ));
+        for (space, repo, collection, rkey) in [
+            ("https://not-a-space", REPO, "example.test.note", "self"),
+            (SPACE, "not-a-did", "example.test.note", "self"),
+            (SPACE, REPO, "not a collection", "self"),
+            (SPACE, REPO, "example.test.note", "a/b"),
+        ] {
+            assert!(matches!(
+                xrpc_query::get_record(&base, space, repo, collection, rkey),
+                Err(AppError::InvalidRequest(_))
+            ));
+            assert!(matches!(
+                xrpc_query::record_uri(space, repo, collection, rkey),
+                Err(AppError::InvalidRequest(_))
+            ));
+        }
     }
 
     /// The real transport must put `repo` on the wire for getBlob. A capturing
@@ -3432,6 +3723,226 @@ mod tests {
                 assert!(requests[0].headers.contains_key(ACCEPT_SIGNATURE_HEADER));
             }
         }
+    }
+
+    /// A record counts as there only when the owner's host vouches for this very
+    /// record, and as missing only when the host says so by name.
+    #[tokio::test]
+    async fn a_record_is_read_only_from_its_owners_host() {
+        use crate::space_mac::{MacProfile, MacRequest, ACCEPT_SIGNATURE_HEADER};
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const PROFILE: &str = "atproto-space-record";
+        const NOTE: &str = "example.test.note";
+        let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+        let share = || {
+            crate::space_mac::p256_did_key(&p256::SecretKey::random(&mut OsRng).public_key())
+                .unwrap()
+        };
+        let (key_share, other_key_share) = (share(), share());
+        let uri = |rkey| xrpc_query::record_uri(SPACE, REPO, NOTE, rkey).unwrap();
+        let note = json!({"$type": NOTE, "text": "hello"});
+        let cid_of = |value: &serde_json::Value| {
+            crate::commit::compute_dagcbor_cid(&crate::commit::json_to_ipld(value).unwrap())
+                .unwrap()
+        };
+        let cid = cid_of(&note);
+        let other_note = json!({"$type": NOTE, "text": "bye"});
+
+        for mode in [
+            "good",
+            "missing",
+            "wrong",
+            "duplicate",
+            "keyid",
+            "type",
+            "request",
+            "other record",
+            "other uri signed",
+            "other value",
+            "other cid signed",
+            "no json",
+        ] {
+            let server = MockServer::start().await;
+            let mut auth = credential_headers(&key, "cred", REPO);
+            auth.mac = Some(MacRequest {
+                key_share: key_share.clone(),
+                shared_secret: [7; 32],
+                profile: if mode == "request" {
+                    MacProfile::Commit
+                } else {
+                    MacProfile::Record
+                },
+            });
+            let given_uri = uri(if mode == "other record" {
+                "other"
+            } else {
+                "self"
+            });
+            let signed_uri = if mode == "other uri signed" {
+                uri("other")
+            } else {
+                given_uri.clone()
+            };
+            let signed_cid = if mode == "other cid signed" {
+                cid_of(&other_note)
+            } else {
+                cid.clone()
+            };
+            let value = if mode == "other value" {
+                &other_note
+            } else {
+                &note
+            };
+            let covered = format!("uri=\"{signed_uri}\", cid=\"{signed_cid}\"");
+            let tag = if mode == "type" {
+                "atproto-space-commit"
+            } else {
+                PROFILE
+            };
+            let keyid = if mode == "keyid" {
+                &other_key_share
+            } else {
+                &key_share
+            };
+            let params = format!("(\"{PROFILE}\";sf);keyid=\"{keyid}\";tag=\"{tag}\"");
+            let secret = if mode == "wrong" { [8; 32] } else { [7; 32] };
+            let mut mac = Hmac::<Sha256>::new_from_slice(&secret).unwrap();
+            mac.update(
+                format!("\"{PROFILE}\";sf: {covered}\n\"@signature-params\": {params}").as_bytes(),
+            );
+            let signature =
+                base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            let mut signature_input = format!("mac={params}");
+            let mut signature_header = format!("mac=:{signature}:");
+            if mode == "duplicate" {
+                signature_input.push_str(&format!(", other={params}"));
+                signature_header.push_str(&format!(", other=:{signature}:"));
+            }
+            let mut template = ResponseTemplate::new(200);
+            template = if mode == "no json" {
+                template.set_body_string("<html>")
+            } else {
+                template.set_body_json(json!({"uri": given_uri, "cid": cid, "value": value}))
+            };
+            if mode != "missing" {
+                template = template
+                    .insert_header(PROFILE, covered)
+                    .insert_header("signature-input", signature_input)
+                    .insert_header("signature", signature_header);
+            }
+            Mock::given(method("GET"))
+                .and(path("/xrpc/com.atproto.space.getRecord"))
+                .and(query_param("space", SPACE))
+                .and(query_param("repo", REPO))
+                .and(query_param("collection", NOTE))
+                .and(query_param("rkey", "self"))
+                .respond_with(template)
+                .mount(&server)
+                .await;
+            let url = format!("{}/xrpc/com.atproto.space.getRecord", server.uri());
+            let result = DefaultSpaceHostTransport::with_loopback(true)
+                .get_record(
+                    &url::Url::parse(&url).unwrap(),
+                    &auth,
+                    SPACE,
+                    REPO,
+                    NOTE,
+                    "self",
+                )
+                .await;
+            assert_eq!(result.is_ok(), mode == "good", "{mode}: {result:?}");
+            assert!(!matches!(result, Err(AppError::NotFound(_))), "{mode}");
+            let requests = server.received_requests().await.unwrap();
+            assert!(requests[0].headers.contains_key(ACCEPT_SIGNATURE_HEADER));
+        }
+
+        for (status, body, missing) in [
+            (404, r#"{"error":"RecordNotFound"}"#, true),
+            (400, r#"{"error":"RecordNotFound","message":"gone"}"#, true),
+            (404, r#"{"error":"NotFound"}"#, false),
+            (404, "RecordNotFound", false),
+            (404, "", false),
+            (500, "", false),
+            (501, r#"{"error":"MethodNotImplemented"}"#, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .mount(&server)
+                .await;
+            let url = format!("{}/xrpc/com.atproto.space.getRecord", server.uri());
+            let result = DefaultSpaceHostTransport::with_loopback(true)
+                .get_record(
+                    &url::Url::parse(&url).unwrap(),
+                    &credential_headers(&key, "cred", REPO),
+                    SPACE,
+                    REPO,
+                    NOTE,
+                    "self",
+                )
+                .await;
+            let named = matches!(&result, Err(AppError::NotFound(e)) if e == "RecordNotFound");
+            assert_eq!(named, missing, "{status} {body}: {result:?}");
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_is_asked_for_twice_at_most_and_with_a_fresh_key() {
+        use crate::space_mac::MacProfile;
+        let mock = Arc::new(MockSpaceHostTransport::new());
+        let client = SpaceClient::with_transport(mock.clone());
+        let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+        let record = format!("{SPACE}/{REPO}/example.test.note/self");
+        let ask = || {
+            client.get_record(
+                "https://host.example",
+                SPACE,
+                REPO,
+                "example.test.note",
+                "self",
+                "cred",
+                &key,
+            )
+        };
+        mock.set_record(&record, MockRecord::Present);
+        let found = ask().await.unwrap();
+        assert_eq!(
+            found.uri.as_str(),
+            xrpc_query::record_uri(SPACE, REPO, "example.test.note", "self").unwrap()
+        );
+        // Only a bad signature is worth a second try.
+        mock.set_record(
+            &record,
+            MockRecord::Error(|| AppError::Unauthorized(AuthReason::IdMismatch)),
+        );
+        assert!(matches!(
+            ask().await,
+            Err(AppError::Unauthorized(AuthReason::IdMismatch))
+        ));
+        mock.set_record(
+            &record,
+            MockRecord::Error(|| AppError::Unauthorized(AuthReason::InvalidSpaceMac)),
+        );
+        assert!(matches!(
+            ask().await,
+            Err(AppError::Unauthorized(AuthReason::InvalidSpaceMac))
+        ));
+        assert_eq!(mock.recorded_record_calls(), vec![record; 4]);
+        let calls = mock.recorded_credential_uses();
+        let shares: std::collections::HashSet<_> = calls
+            .iter()
+            .map(|call| {
+                let mac = call.auth.mac.as_ref().unwrap();
+                assert!(mac.profile == MacProfile::Record);
+                mac.key_share.clone()
+            })
+            .collect();
+        assert_eq!(shares.len(), 4);
     }
 
     #[tokio::test]

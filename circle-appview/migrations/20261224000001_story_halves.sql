@@ -13,10 +13,7 @@ CREATE TABLE circle_story_halves (
     -- only that the owner hasn't published it yet, for some minutes after
     -- stored_at.
     published BOOLEAN NOT NULL DEFAULT false,
-    -- Whether a full list of the owner's records lacked the story before it was
-    -- seen. If it isn't seen in those minutes either, it was deleted.
-    missing BOOLEAN NOT NULL DEFAULT false,
-    stored_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    stored_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
 CREATE INDEX circle_story_halves_space_idx ON circle_story_halves (space_uri);

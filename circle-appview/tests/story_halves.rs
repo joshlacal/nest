@@ -10,31 +10,23 @@ use support::encrypted::{CIRCLE_ID, ENCRYPTED_TYPE};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use p256::ecdsa::SigningKey;
 use p256::elliptic_curve::rand_core::OsRng;
-use petrel_api::generated::com::atproto::space::list_repo_ops::{
-    OpEntry, Output as ListRepoOpsOutput,
-};
-use petrel_core::{CidString as Cid, Nsid, RecordKey, Tid};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use circle_appview::access::ActiveSpaceCredential;
 use circle_appview::config::AppState;
-use circle_appview::error::AppError;
+use circle_appview::error::{AppError, AuthReason};
 use circle_appview::purge;
 use circle_appview::space_client::{
-    MockSpaceHostTransport, SpaceAppAccess, SpaceConfig, SpacePolicy,
+    MockRecord, MockSpaceHostTransport, SpaceAppAccess, SpaceConfig, SpacePolicy,
 };
-use circle_appview::story_halves::{
-    self, destroy_for_space, follow_records, Half, RecordChanges, StoryFacts, StoryHalves,
-};
-use circle_appview::sync::{apply_repo_removed, SyncMode};
+use circle_appview::story_halves::{self, destroy_for_space, Half, StoryFacts, StoryHalves};
 
 const OWNER: &str = "did:plc:alice-story";
 const BOB: &str = "did:plc:bob-story";
 const EVE: &str = "did:plc:eve-story";
 const SPACE: &str = "at:space/did:plc:alice-story/blue.catbird.circle.encrypted/st";
-const REV2: &str = "3l7bbbbbbbbbb";
-const REV3: &str = "3l7cccccccccc";
+const ENCRYPTED_TYPE_KEY: &str = "blue.catbird.circle.key";
 /// This service indexes no such records, as it won't index stories.
 const STORY: &str = "example.test.story";
 /// The same owner's other Circle.
@@ -227,6 +219,44 @@ impl Setup {
             .execute(&self.pool)
             .await
             .unwrap();
+    }
+
+    /// What the owner's server says about a story's record.
+    fn set_record(&self, rkey: &str, answer: MockRecord) {
+        self.mock
+            .set_record(&record_name(SPACE, OWNER, rkey), answer);
+    }
+
+    /// How often the owner's server was asked about a story's record.
+    fn record_calls(&self, rkey: &str) -> usize {
+        let name = record_name(SPACE, OWNER, rkey);
+        let calls = self.mock.recorded_record_calls();
+        calls.iter().filter(|call| **call == name).count()
+    }
+
+    /// Runs the regular check of the owners' servers.
+    async fn check(&self) {
+        story_halves::check_stories(&self.state, StdDuration::from_secs(30))
+            .await
+            .unwrap();
+    }
+
+    /// Stores stories whose records are missing, and has the server fail on
+    /// every other one.
+    async fn make_check_answers_for(&self, count: usize) {
+        for n in 0..count {
+            let rkey = format!("s{n}");
+            self.store(&rkey, 1).await.unwrap();
+            self.set_record(
+                &rkey,
+                MockRecord::Error(if n % 2 == 0 {
+                    record_missing
+                } else {
+                    || AppError::Internal("broken".into())
+                }),
+            );
+        }
+        self.make_rows_older(16).await;
     }
 
     async fn wait_until_no_files(&self) {
@@ -568,178 +598,330 @@ async fn only_encrypted_circles_have_stories(pool: PgPool) {
     assert_err!(s.store("a", 1).await, InvalidRequest);
 }
 
-fn record(text: &str) -> serde_json::Value {
-    serde_json::json!({ "$type": STORY, "text": text })
+/// The name under which the mock host knows a story's record.
+fn record_name(space: &str, owner: &str, rkey: &str) -> String {
+    format!("{space}/{owner}/{STORY}/{rkey}")
 }
 
+fn record_missing() -> AppError {
+    AppError::NotFound("RecordNotFound".into())
+}
+
+fn repo_missing() -> AppError {
+    AppError::NotFound("RepoNotFound".into())
+}
+
+/// The next check asks the owner's server, which has the record until told otherwise.
 #[sqlx::test(migrations = "./migrations")]
 async fn deleting_the_record_destroys_the_half(pool: PgPool) {
     let s = setup(pool).await;
-    let records = vec![
-        (STORY, "3l7keyaaaaaa1", record("one")),
-        (STORY, "3l7keyaaaaaa2", record("two")),
-    ];
-    s.store("3l7keyaaaaaa1", 1).await.unwrap();
-    s.store("3l7keyaaaaaa2", 2).await.unwrap();
-    enc::serve_ops(&s.mock, SPACE, OWNER, &records);
-    enc::sync(&s.state, SPACE, OWNER).await;
-    assert!(s.rows().await.iter().all(|(_, readable)| *readable));
-
-    enc::serve_delete_ops(&s.mock, SPACE, OWNER, &records, &records[1..], REV2);
-    let result = enc::sync(&s.state, SPACE, OWNER).await;
-    assert_eq!(result.mode, SyncMode::Incremental);
-    assert_eq!(
-        s.rows().await,
-        [
-            (story_uri("3l7keyaaaaaa1"), true),
-            (story_uri("3l7keyaaaaaa2"), false)
-        ]
-    );
-    assert_err!(s.fetch(BOB, "3l7keyaaaaaa2").await, NotFound);
-    // The file itself goes with the next sweep that no store can be in the way of.
-    s.make_files_older(600);
-    s.sweep(s.now).await;
-    assert_eq!(s.files().len(), 1);
-    assert_eq!(s.fetch(BOB, "3l7keyaaaaaa1").await.unwrap(), half(1));
-}
-
-/// When the changes can't be followed one by one, the whole list is compared.
-#[sqlx::test(migrations = "./migrations")]
-async fn a_record_missing_from_the_full_list_destroys_the_half(pool: PgPool) {
-    let s = setup(pool).await;
-    let (kept, gone, late) = ("3l7keyaaaaaa1", "3l7keyaaaaaa2", "3l7keyaaaaaa3");
-    for rkey in [kept, gone, late] {
+    for (rkey, missing) in [
+        ("a", record_missing as fn() -> AppError),
+        ("b", repo_missing),
+    ] {
         s.store(rkey, 1).await.unwrap();
-    }
-    let all = [kept, gone].map(|rkey| (STORY, rkey, record(rkey)));
-    enc::serve_ops(&s.mock, SPACE, OWNER, &all);
-    enc::sync(&s.state, SPACE, OWNER).await;
+        s.store("kept", 2).await.unwrap();
+        s.set_record("kept", MockRecord::Present);
+        s.set_record(rkey, MockRecord::Present);
+        s.check().await;
+        assert_eq!(s.fetch(BOB, rkey).await.unwrap(), half(1));
 
-    // Late's record was never seen, so it may still be on its way.
-    enc::serve_full_recovery(&s.mock, SPACE, OWNER, &all[..1], REV2);
-    let result = enc::sync(&s.state, SPACE, OWNER).await;
-    assert_eq!(result.mode, SyncMode::FullRecovery);
-    let state = |list: [(&str, bool); 3]| list.map(|(rkey, left)| (story_uri(rkey), left));
-    assert_eq!(
-        s.rows().await,
-        state([(kept, true), (gone, false), (late, true)])
-    );
-
-    // The full list shows late's record. From then on the wait is over.
-    let more = [kept, late].map(|rkey| (STORY, rkey, record(rkey)));
-    enc::serve_full_recovery(&s.mock, SPACE, OWNER, &more, REV3);
-    enc::sync(&s.state, SPACE, OWNER).await;
-    s.make_rows_older(11).await;
-    s.sweep(s.now).await;
-    assert_eq!(s.fetch(BOB, late).await.unwrap(), half(1));
-
-    // Then there are no records at all.
-    s.store("3l7keyaaaaaa4", 1).await.unwrap();
-    s.mock
-        .set_list_repo_ops_not_found(&format!("{SPACE}:{OWNER}"));
-    enc::sync(&s.state, SPACE, OWNER).await;
-    let mut expected = state([(kept, false), (gone, false), (late, false)]).to_vec();
-    expected.push((story_uri("3l7keyaaaaaa4"), true));
-    assert_eq!(s.rows().await, expected);
-    // Its record may still be on its way, but not for long. No sync has to come.
-    for (minutes, left) in [(9, true), (11, false)] {
-        s.make_rows_older(minutes).await;
+        s.set_record(rkey, MockRecord::Error(missing));
+        s.check().await;
+        assert_err!(s.fetch(BOB, rkey).await, NotFound);
+        assert!(s.rows().await.contains(&(story_uri(rkey), false)));
+        // The file itself goes with the next sweep that no store can be in the way of.
+        s.make_files_older(600);
         s.sweep(s.now).await;
-        assert_eq!(s.rows().await[3].1, left, "{minutes}");
+        assert_eq!(s.files().len(), 1);
+        assert_eq!(s.fetch(BOB, "kept").await.unwrap(), half(2));
+        // The address stays used.
+        assert!(s.store(rkey, 1).await.is_err());
     }
 }
 
-/// The list of changes leaves out what a deleted record held.
+/// Only the owner's server saying that the record is missing counts.
 #[sqlx::test(migrations = "./migrations")]
-async fn a_story_deleted_before_it_was_seen_loses_its_half(pool: PgPool) {
+async fn no_other_answer_destroys_a_half(pool: PgPool) {
     let s = setup(pool).await;
-    let (gone, new) = ("3l7keyaaaaaa1", "3l7keyaaaaaa2");
-    s.store(gone, 1).await.unwrap();
-    s.store(new, 2).await.unwrap();
-    enc::serve_full_recovery(&s.mock, SPACE, OWNER, &[], REV2);
-    let op = |cid: Option<String>| OpEntry {
-        cid: cid.map(|cid| Cid::parse(cid).unwrap()),
-        collection: Nsid::parse(STORY.to_string()).unwrap(),
-        prev: None,
-        rev: Tid::parse(REV2.to_string()).unwrap(),
-        rkey: RecordKey::parse(gone.to_string()).unwrap(),
-        value: None,
-        extra_data: None,
-    };
-    s.mock.set_list_repo_ops_response(
-        &format!("{SPACE}:{OWNER}"),
-        ListRepoOpsOutput {
-            commit: support::fixture_commit(SPACE, OWNER, REV2, &[0; 2048]),
-            cursor: None,
-            ops: vec![op(Some(enc::cid_of(&record("gone")))), op(None)],
-        },
-    );
-    let result = enc::sync(&s.state, SPACE, OWNER).await;
-    assert_eq!(result.mode, SyncMode::FullRecovery);
-    let expected = [(gone, false), (new, true)].map(|(rkey, left)| (story_uri(rkey), left));
-    assert_eq!(s.rows().await, expected);
+    s.store("seen", 1).await.unwrap();
+    s.store("unseen", 2).await.unwrap();
+    s.set_record("seen", MockRecord::Present);
+    s.check().await;
+    s.make_rows_older(60).await;
+    let others: [fn() -> AppError; 8] = [
+        || AppError::NotFound("SpaceNotFound".into()),
+        || AppError::NotFound("404 Not Found".into()),
+        || AppError::NotFound("a RecordNotFound page".into()),
+        || AppError::Forbidden("RepoDeactivated".into()),
+        || AppError::Forbidden("RepoTakendown".into()),
+        || AppError::InvalidRequest("RecordNotFound".into()),
+        || AppError::Internal("RecordNotFound".into()),
+        || AppError::Unauthorized(AuthReason::InvalidSpaceMac),
+    ];
+    for (count, other) in others.into_iter().enumerate() {
+        // A refused credential is dropped, so each round starts with a good one.
+        s.set_record("seen", MockRecord::Error(other));
+        s.set_record("unseen", MockRecord::Error(other));
+        s.check().await;
+        assert_eq!(s.fetch(BOB, "seen").await.unwrap(), half(1), "{count}");
+        assert_eq!(s.fetch(BOB, "unseen").await.unwrap(), half(2), "{count}");
+        assert!(s.record_calls("seen") >= count + 2, "{count}");
+        assert!(s.record_calls("unseen") > count, "{count}");
+    }
 }
 
-/// A first sync reads every change ever made instead of a list.
+/// A story that was never seen may only be late, but not for long.
 #[sqlx::test(migrations = "./migrations")]
-async fn a_first_sync_destroys_what_it_lacks(pool: PgPool) {
+async fn an_unseen_story_gets_time_to_be_published(pool: PgPool) {
     let s = setup(pool).await;
-    let (kept, gone) = ("3l7keyaaaaaa1", "3l7keyaaaaaa2");
-    s.store(kept, 1).await.unwrap();
-    s.store(gone, 2).await.unwrap();
-    s.make_rows_older(11).await;
-    let records = [kept, "3l7keyother11"].map(|rkey| (STORY, rkey, record(rkey)));
-    enc::serve_ops(&s.mock, SPACE, OWNER, &records);
-    let result = enc::sync(&s.state, SPACE, OWNER).await;
-    assert_eq!(result.mode, SyncMode::Incremental);
-    s.sweep(s.now).await;
-    let expected = [(kept, true), (gone, false)].map(|(rkey, left)| (story_uri(rkey), left));
-    assert_eq!(s.rows().await, expected);
+    s.store("never", 1).await.unwrap();
+    s.store("late", 2).await.unwrap();
+    s.set_record("never", MockRecord::Error(record_missing));
+    s.set_record("late", MockRecord::Error(record_missing));
+    s.make_rows_older(14).await;
+    s.check().await;
+    assert_eq!(s.fetch(BOB, "never").await.unwrap(), half(1));
+    s.set_record("late", MockRecord::Present);
+    s.check().await;
+    s.make_rows_older(16).await;
+    s.check().await;
+    let state = |late| [("late", late), ("never", false)].map(|(rkey, x)| (story_uri(rkey), x));
+    assert_eq!(s.rows().await, state(true));
 
-    // Later syncs read only what changed, which says nothing of other stories.
-    s.store("3l7keyaaaaaa3", 3).await.unwrap();
-    s.make_rows_older(11).await;
-    enc::serve_delete_ops(&s.mock, SPACE, OWNER, &records, &records[1..], REV2);
-    let result = enc::sync(&s.state, SPACE, OWNER).await;
-    assert_eq!(result.mode, SyncMode::Incremental);
-    s.sweep(s.now).await;
-    assert_eq!(s.fetch(BOB, "3l7keyaaaaaa3").await.unwrap(), half(3));
-    assert_eq!(s.fetch(BOB, kept).await.unwrap(), half(1));
+    // Once it was seen, the wait is over for good.
+    s.make_rows_older(0).await;
+    s.set_record("late", MockRecord::Error(record_missing));
+    s.check().await;
+    assert_eq!(s.rows().await, state(false));
 }
 
+/// An owner who couldn't publish in time sends the half again.
 #[sqlx::test(migrations = "./migrations")]
-async fn an_owner_who_stops_writing_loses_the_halves(pool: PgPool) {
+async fn sending_a_half_again_gives_the_owner_more_time(pool: PgPool) {
     let s = setup(pool).await;
+    for rkey in ["a", "b"] {
+        s.store(rkey, 1).await.unwrap();
+        s.set_record(rkey, MockRecord::Error(record_missing));
+    }
+    s.make_rows_older(16).await;
     s.store("a", 1).await.unwrap();
-    enc::serve_ops(&s.mock, SPACE, OWNER, &[(STORY, "a", record("a"))]);
-    enc::sync(&s.state, SPACE, OWNER).await;
+    s.check().await;
+    let expected = [("a", true), ("b", false)].map(|(rkey, left)| (story_uri(rkey), left));
+    assert_eq!(s.rows().await, expected);
+}
+
+/// While the owner's server answers, others may write down something newer.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_answer_that_is_out_of_date_changes_nothing(pool: PgPool) {
+    let s = setup(pool).await;
+    let changes = [
+        // Another check saw the record.
+        "published = true",
+        // The row names another file, so it isn't the half that was asked about.
+        "file_id = gen_random_uuid()",
+        // The owner sent the half again.
+        "stored_at = now()",
+    ];
+    for (rkey, change) in ["a", "b", "c"].into_iter().zip(changes) {
+        s.store(rkey, 1).await.unwrap();
+        s.set_record(rkey, MockRecord::Error(record_missing));
+        sqlx::query("UPDATE circle_story_halves SET stored_at = now() - interval '1 hour'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        // The answer waits behind a transaction that changes the row.
+        let mut tx = s.pool.begin().await.unwrap();
+        sqlx::query(&format!(
+            "UPDATE circle_story_halves SET {change} WHERE story_uri = $1"
+        ))
+        .bind(story_uri(rkey))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let commit = async {
+            s.wait_for_blocked(1).await;
+            tx.commit().await.unwrap();
+        };
+        tokio::join!(s.check(), commit);
+        assert!(
+            s.rows().await.contains(&(story_uri(rkey), true)),
+            "{change}"
+        );
+        sqlx::query("TRUNCATE circle_story_halves")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Each owner's server is asked by itself, so one that never answers holds up
+/// nobody else, and holds only one place.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_server_that_hangs_is_only_its_owners_problem(pool: PgPool) {
+    let s = setup(pool).await;
+    // As if Bob ran a Circle too.
+    let bobs = "at:space/did:plc:bob-story/blue.catbird.circle.encrypted/st";
+    enc::insert_circle(&s.pool, bobs, CIRCLE_ID, BOB, &[BOB], Some(ENCRYPTED_TYPE)).await;
+    let credential = s.state.credential_store.get(SPACE).await.unwrap();
+    s.state
+        .credential_store
+        .insert(bobs.to_owned(), credential)
+        .await;
+    s.store("a", 1).await.unwrap();
     let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
     s.store_as(OWNER, &there, 2).await.unwrap();
-    s.store("c", 3).await.unwrap();
-    apply_repo_removed(&s.pool, SPACE, BOB).await.unwrap();
-    assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
+    s.set_record("a", MockRecord::Hangs);
+    s.mock
+        .set_record(&record_name(SPACE2, OWNER, "b"), MockRecord::Hangs);
+    sqlx::query(
+        "INSERT INTO circle_story_halves \
+         (story_uri, space_uri, owner_did, ends_at, file_id, published) \
+         VALUES ($1, $2, $3, now() + interval '1 hour', gen_random_uuid(), true)",
+    )
+    .bind(format!("at://{BOB}/{STORY}/a"))
+    .bind(bobs)
+    .bind(BOB)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    s.mock.set_record(
+        &record_name(bobs, BOB, "a"),
+        MockRecord::Error(record_missing),
+    );
 
-    // The news can be old, so a story that is about to come keeps its half.
-    let state = |list: [(&str, bool); 3]| list.map(|(rkey, left)| (story_uri(rkey), left));
-    apply_repo_removed(&s.pool, SPACE, OWNER).await.unwrap();
+    let state = s.state.clone();
+    let long = StdDuration::from_secs(3600);
+    let check = tokio::spawn(async move { story_halves::check_stories(&state, long).await });
+    let bobs_is_gone = async {
+        while s.rows().await.iter().all(|(_, left)| *left) {
+            tokio::time::sleep(StdDuration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(StdDuration::from_secs(10), bobs_is_gone)
+        .await
+        .expect("Bob's server answered");
+    assert!(!check.is_finished());
+    let calls = s.mock.recorded_record_calls();
+    let owners = calls.iter().filter(|call| call.contains(OWNER)).count();
+    assert_eq!(owners, 1, "{calls:?}");
+    check.abort();
+
+    // The wait for an owner ends, and the others are asked again next time.
+    let start = std::time::Instant::now();
+    story_halves::check_stories(&s.state, StdDuration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(start.elapsed() < StdDuration::from_secs(10));
+    assert_eq!(s.fetch(BOB, "a").await.unwrap(), half(1));
+    s.mock
+        .set_record(&record_name(SPACE2, OWNER, "b"), MockRecord::Present);
+    s.set_record("a", MockRecord::Error(record_missing));
+    s.make_rows_older(16).await;
+    s.check().await;
     assert_err!(s.fetch(BOB, "a").await, NotFound);
-    assert_eq!(
-        s.rows().await,
-        state([("a", false), ("b", true), ("c", true)])
+}
+
+/// A server that keeps failing on one story doesn't keep the check from the rest.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_failed_answer_does_not_end_the_check(pool: PgPool) {
+    let s = setup(pool).await;
+    s.make_check_answers_for(8).await;
+    s.check().await;
+    let gone = s.rows().await.iter().filter(|(_, left)| !left).count();
+    assert_eq!(gone, 4);
+}
+
+/// A Circle that this service may not read can't be asked, and one that is gone
+/// has lost its halves already.
+#[sqlx::test(migrations = "./migrations")]
+async fn only_running_stories_of_circles_in_use_are_looked_at(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    let there = s.story_in(SPACE2, CIRCLE_ID, "b", &half(2), s.ends_at());
+    s.store_as(OWNER, &there, 2).await.unwrap();
+    s.set_record("a", MockRecord::Present);
+    s.mock
+        .set_record(&record_name(SPACE2, OWNER, "b"), MockRecord::Present);
+    let mut asked = 0;
+    for (change, expected) in [
+        ("UPDATE circles SET app_access_granted = false", 0),
+        ("UPDATE circles SET app_access_granted = true", 2),
+        ("UPDATE circles SET deleted_at = now()", 0),
+        ("UPDATE circles SET deleted_at = NULL", 2),
+        ("UPDATE circle_story_halves SET ends_at = now()", 0),
+        (
+            "UPDATE circle_story_halves SET ends_at = now() + interval '1 hour'",
+            2,
+        ),
+        ("UPDATE circle_story_halves SET file_id = NULL", 0),
+    ] {
+        sqlx::query(change).execute(&s.pool).await.unwrap();
+        s.check().await;
+        let calls = s.mock.recorded_record_calls().len();
+        assert_eq!(calls - asked, expected, "{change}");
+        asked = calls;
+    }
+}
+
+/// The owner's own posts and what a sync knows stay as they are.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_check_touches_nothing_but_stories(pool: PgPool) {
+    let s = setup(pool).await;
+    enc::serve_ops(
+        &s.mock,
+        SPACE,
+        OWNER,
+        &[(ENCRYPTED_TYPE_KEY, "1", enc::key_record(OWNER, 1))],
     );
-    s.make_rows_older(11).await;
-    s.sweep(s.now).await;
-    assert_eq!(
-        s.rows().await,
-        state([("a", false), ("b", true), ("c", false)])
-    );
+    enc::sync(&s.state, SPACE, OWNER).await;
+    let tables = "SELECT (SELECT json_agg(x)::text FROM circle_repo_sync_state x), \
+                         (SELECT json_agg(x)::text FROM circle_keys x)";
+    type Tables = (Option<String>, Option<String>);
+    let before: Tables = sqlx::query_as(tables).fetch_one(&s.pool).await.unwrap();
+    assert!(before.0.is_some() && before.1.is_some());
+    s.store("a", 1).await.unwrap();
+    for answer in [MockRecord::Present, MockRecord::Error(repo_missing)] {
+        s.set_record("a", answer);
+        s.check().await;
+    }
+    assert_eq!(s.rows().await, [(story_uri("a"), false)]);
+    let after: Tables = sqlx::query_as(tables).fetch_one(&s.pool).await.unwrap();
+    assert_eq!(after, before);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_check_task_runs_regularly_and_stops_when_told(pool: PgPool) {
+    let s = setup(pool).await;
+    s.store("a", 1).await.unwrap();
+    s.set_record("a", MockRecord::Present);
+    let often = StdDuration::from_millis(20);
+    let (task, stop) = story_halves::spawn_check_task(s.state.clone(), often);
+    let calls = |count| {
+        let s = &s;
+        tokio::time::timeout(StdDuration::from_secs(10), async move {
+            while s.record_calls("a") < count {
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        })
+    };
+    calls(3).await.expect("it checks again and again");
+    // Even in the middle of a check.
+    s.set_record("a", MockRecord::Hangs);
+    let seen = s.record_calls("a");
+    calls(seen + 1).await.expect("it is waiting for an answer");
+    stop.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(5), task)
+        .await
+        .expect("it stops at once")
+        .unwrap();
 }
 
 /// Changes that meet can't deadlock when all lock their rows in one order.
 #[sqlx::test(migrations = "./migrations")]
 async fn rows_are_locked_in_the_order_of_their_addresses(pool: PgPool) {
     let s = setup(pool).await;
-    for change in 0..3 {
+    for change in 0..2 {
         // In no particular order, the database would come to b first.
         sqlx::query("TRUNCATE circle_story_halves")
             .execute(&s.pool)
@@ -756,15 +938,8 @@ async fn rows_are_locked_in_the_order_of_their_addresses(pool: PgPool) {
             .unwrap();
         let change = async {
             let mut db = s.pool.acquire().await.unwrap();
-            let list = [story_uri("b"), story_uri("a")];
-            let changes = RecordChanges {
-                published: &list,
-                deleted: &[],
-                complete: false,
-            };
             match change {
-                0 => follow_records(&mut db, SPACE, OWNER, changes).await,
-                1 => destroy_for_space(&mut db, SPACE).await,
+                0 => destroy_for_space(&mut db, SPACE).await,
                 _ => story_halves::delete_for_owner(&s.pool, OWNER).await,
             }
             .unwrap();
@@ -782,23 +957,6 @@ async fn rows_are_locked_in_the_order_of_their_addresses(pool: PgPool) {
         tokio::join!(change, watch);
     }
     assert!(s.rows().await.is_empty());
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn another_members_records_do_not_touch_the_halves(pool: PgPool) {
-    let s = setup(pool).await;
-    s.store("3l7keyaaaaaa1", 1).await.unwrap();
-    let record = [(STORY, "3l7keyaaaaaa1", record("mine"))];
-    enc::serve_ops(&s.mock, SPACE, OWNER, &record);
-    enc::sync(&s.state, SPACE, OWNER).await;
-
-    enc::serve_ops(&s.mock, SPACE, BOB, &record);
-    enc::sync(&s.state, SPACE, BOB).await;
-    enc::serve_delete_ops(&s.mock, SPACE, BOB, &record, &record, REV2);
-    enc::sync(&s.state, SPACE, BOB).await;
-    enc::serve_full_recovery(&s.mock, SPACE, BOB, &[], REV3);
-    enc::sync(&s.state, SPACE, BOB).await;
-    assert_eq!(s.fetch(BOB, "3l7keyaaaaaa1").await.unwrap(), half(1));
 }
 
 #[sqlx::test(migrations = "./migrations")]
