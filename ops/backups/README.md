@@ -21,7 +21,7 @@ host that has a PostgreSQL cluster: it finds the databases by itself.
 | Chat delivery service | Recovery-share KEK (`LABYRINTH_RECOVERY_SHARE_KEK_FILE`, 32 bytes), signing keys | Keys | **Not** in the bucket: keep in the password manager / Doppler (below) |
 | Push notifier (`catbird-firehose`, or its predecessor `bluesky-push-notifier`) | PostgreSQL: push registrations, relationships, cursor | Yes | Nightly dump |
 | GlitchTip (diagnostics.catbird.blue) | Its own PostgreSQL | Crash reports | Nightly dump, if it shares a cluster; otherwise point `BACKUP_PG_EXEC` at its container |
-| Swan PDS, if it serves real accounts | SQLite databases and blobs under its data directory | Yes | Swan's own offline snapshot tool, see "Swan" below |
+| Services with SQLite stores (Swan PDS and others) | SQLite databases and blobs under a data directory | Yes | Nightly copy once the directory is in `BACKUP_SQLITE_DIRS`, see "SQLite stores" below |
 
 The current mls-ds code uses neither Redis nor S3, although its old
 `.env.example` still lists both. `mls-ds/server/scripts/backup-db.sh` keeps a
@@ -248,14 +248,60 @@ Follow mls-ds `server/docs/recovery-shares.md`, "Database restore":
 4. Start the service. On start it replays the journal's erasures into the
    restored database before serving traffic.
 
-## Swan
+## SQLite stores
 
-Swan keeps SQLite databases and blobs, not PostgreSQL, so this script does not
-cover it. If Swan serves real accounts, use its own offline full-service
-snapshot (`Scripts/service-snapshot.py`, Swan `docs/operational-runbook.md`,
-Procedure 5), which needs Swan stopped, then upload the snapshot directory with
-`restic backup` to its own prefix in the same bucket. That snapshot is
-authenticated but not encrypted; restic adds the encryption.
+`BACKUP_SQLITE_DIRS` lists service directories that hold SQLite databases. For
+each one the nightly run finds every database (by file header, so the name does
+not matter), copies it with SQLite's online backup API while the service keeps
+running, checks the copy, and uploads the copies plus all other files as one
+snapshot tagged `catbird-sqlite` and `dir:<path-with-dashes>`. Live database
+files are never uploaded as they are: a plain copy of a database in WAL mode can
+be unusable. `BACKUP_EXTRA_DIRS` does exactly that plain copy, so keep it for
+directories without databases.
+
+- **Keys.** Anything in these directories is uploaded unless
+  `BACKUP_SQLITE_EXCLUDE` names it. A backup that holds a key next to the data it
+  protects gives both to whoever can read the backup, so decide for each service
+  where its keys go, and keep the excluded ones in the password manager. Without
+  them the data may not be readable after a restore.
+- **Consistency.** Each database is consistent on its own; two databases of one
+  service can be a few seconds apart. Databases are copied before other files, so
+  a blob that a copied row points to is in the snapshot unless the service
+  deleted it meanwhile.
+- **Disk.** The copies need as much free disk as the databases for as long as the
+  upload takes. The run refuses if that would leave less than
+  `BACKUP_MIN_FREE_GIB`.
+- **Failures.** One directory that fails does not stop the others or retention,
+  but the run ends as failed.
+- **Taking a directory out of the list.** `forget` always keeps the newest
+  snapshots of a group, so a directory that is no longer backed up never ages
+  out. Remove its snapshots by hand to keep the 30-day promise:
+  `restic forget --prune --tag catbird-sqlite,dir:<slug> --unsafe-allow-remove-all`
+  (restic 0.17), or by snapshot ID on older versions.
+
+`catbird-backup sqlite` uploads only these, `catbird-backup verify-sqlite`
+restores the newest copy of every database and runs an integrity check; the
+weekly `verify` does that too.
+
+To restore one, stop its service, then:
+
+```bash
+restic restore latest --tag catbird-sqlite,dir:srv-swan-data --target /root/restore
+# other files:  /root/restore/srv/swan/data/
+# databases:    /root/restore/var/lib/catbird-backup/staging/sqlite/srv-swan-data/
+cp -a /root/restore/var/lib/catbird-backup/staging/sqlite/srv-swan-data/. /root/restore/srv/swan/data/
+```
+
+Set owner and mode of the database files to what the service expects (the copies
+belong to root), put back the excluded keys, move the directory into place and
+start the service. Replay later account deletions as described under "Retention".
+
+### Swan
+
+Swan's own full-service snapshot (`Scripts/service-snapshot.py`, Swan
+`docs/operational-runbook.md`, Procedure 5) is consistent across all its
+databases but needs Swan stopped. Use it before risky maintenance. The nightly
+copy above is for losing the server.
 
 ## Hardening for later
 
@@ -276,3 +322,5 @@ BACKUP_STAGING_DIR=/tmp/staging ops/backups/catbird-backup.sh verify
 ```
 
 This needs a local PostgreSQL reachable as the `postgres` OS user.
+`ops/backups/tests/sqlite-stores-test.sh` tests the SQLite part and needs only
+restic and python3.

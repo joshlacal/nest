@@ -12,15 +12,22 @@
 # mls-ds recovery-share erasure journal into a SECOND restic repository with
 # its own password, as docs/recovery-shares.md in mls-ds requires.
 #
+# Optionally (BACKUP_SQLITE_DIRS set) it also stores service directories that
+# hold SQLite databases: each database is copied with SQLite's online backup
+# API, so the service keeps running, and the other files are stored as they are.
+#
 # Then it applies the retention policy and prunes. See README.md.
 #
-# Usage: catbird-backup.sh [backup|files|prune|check|verify]
+# Usage: catbird-backup.sh [backup|files|sqlite|prune|check|verify]
 #   backup  dump, upload extra dirs, and apply retention (default; what the timer runs)
 #   files   upload BACKUP_EXTRA_DIRS only (no Postgres dump or prune)
+#   sqlite  copy and upload BACKUP_SQLITE_DIRS only (no Postgres dump or prune)
 #   prune   apply retention only
 #   check   restic integrity check of a sample of the repository data
 #   verify  restore the newest dump of every database into a scratch database,
-#           compare table counts, then drop the scratch database
+#           compare table counts, then drop the scratch database; then restore
+#           and check every SQLite database of BACKUP_SQLITE_DIRS
+#   verify-sqlite  only the SQLite half of verify
 #
 # Configuration comes from the environment (the systemd unit loads
 # /etc/catbird-backup/backup.env). Every variable is documented in
@@ -67,6 +74,16 @@ JOURNAL_RESTIC_PASSWORD_FILE="${JOURNAL_RESTIC_PASSWORD_FILE:-}"
 # Optional space-separated host directories to back up into the primary restic
 # repository under tag `catbird-files` (and `dir:<slug>`), separate from DB dumps.
 BACKUP_EXTRA_DIRS="${BACKUP_EXTRA_DIRS:-}"
+
+# Optional space-separated service directories that hold SQLite databases, stored
+# under tag `catbird-sqlite` (and `dir:<slug>`). BACKUP_EXTRA_DIRS is not safe for
+# those: it would copy a database file while the service is writing to it.
+BACKUP_SQLITE_DIRS="${BACKUP_SQLITE_DIRS:-}"
+# Space-separated shell patterns for files that must not be uploaded, such as
+# keys. A pattern without a slash matches a file or directory name at any depth.
+BACKUP_SQLITE_EXCLUDE="${BACKUP_SQLITE_EXCLUDE:-}"
+# Refuse the staged copies if they would leave less free disk than this.
+BACKUP_MIN_FREE_GIB="${BACKUP_MIN_FREE_GIB:-20}"
 
 # Optional dead-man's-switch URL (for example a healthchecks.io check). The
 # script pings URL/start, URL on success and URL/fail on failure.
@@ -208,6 +225,150 @@ backup_extra_dirs() {
   done
 }
 
+# Finds SQLite databases by their file header, not by name, and handles each one.
+#   stage DIR COPY EXCLUDE_FILE  copy every database in DIR to COPY and list the
+#                                live files in EXCLUDE_FILE for restic to skip
+#   check COPY                   check every database in COPY; fails if any is bad
+sqlite_tool() {
+  python3 -I - "$@" <<'PY'
+import fnmatch, os, shutil, sqlite3, sys
+from urllib.parse import quote
+
+MAGIC = b"SQLite format 3\0"
+mode, root = sys.argv[1], sys.argv[2]
+patterns = os.environ.get("BACKUP_SQLITE_EXCLUDE", "").split() if mode == "stage" else []
+
+
+def excluded(path):
+    return any(fnmatch.fnmatchcase(path if "/" in p else os.path.basename(path), p) for p in patterns)
+
+
+def stop(error):
+    raise error
+
+
+def databases():
+    for folder, names, files in os.walk(root, onerror=stop):
+        names[:] = sorted(n for n in names if not excluded(os.path.join(folder, n)))
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            if excluded(path) or os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, "rb") as f:
+                if f.read(16) == MAGIC:
+                    yield path
+
+
+def connect(path, options):
+    return sqlite3.connect(f"file:{quote(path)}?{options}", uri=True, timeout=60)
+
+
+def check(path, pragma):
+    # immutable: do not create -wal/-shm files next to the copy.
+    db = connect(path, "immutable=1")
+    try:
+        result = db.execute(f"PRAGMA {pragma}").fetchone()[0]
+    finally:
+        db.close()
+    if result != "ok":
+        raise sqlite3.DatabaseError(f"{pragma}: {result}")
+
+
+def literal(path):
+    return "".join("\\" + c if c in "\\*?[" else c for c in path).replace("$", "$$")
+
+
+paths, bad = list(databases()), 0
+size = sum(os.path.getsize(p + s) for p in paths for s in ("", "-wal") if os.path.exists(p + s))
+if mode == "stage":
+    copy_root, exclude_file = sys.argv[3], sys.argv[4]
+    left = shutil.disk_usage(copy_root).free - size
+    if left < float(os.environ["BACKUP_MIN_FREE_GIB"]) * 1024 ** 3:
+        sys.exit(f"copying {size / 1024 ** 3:.1f} GiB of databases would leave only {left / 1024 ** 3:.1f} GiB free")
+    with open(exclude_file, "w") as skip:
+        for path in paths:
+            target = os.path.join(copy_root, os.path.relpath(path, root))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                source = connect(path, "mode=ro")
+                copy = sqlite3.connect(target)
+                try:
+                    source.backup(copy)
+                finally:
+                    copy.close()
+                    source.close()
+                check(target, "quick_check")
+            except sqlite3.Error as error:
+                if not os.path.exists(path):  # deleted by the service meanwhile
+                    if os.path.exists(target):
+                        os.unlink(target)
+                    continue
+                print(f"{path}: {error}", file=sys.stderr)
+                bad += 1
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                skip.write(literal(path) + suffix + "\n")
+else:
+    for path in paths:
+        try:
+            check(path, "integrity_check")
+        except sqlite3.Error as error:
+            print(f"{path}: {error}", file=sys.stderr)
+            bad += 1
+print(f"{len(paths)} SQLite databases, {size / 1024 ** 2:.0f} MiB, {bad} bad")
+sys.exit(1 if bad else 0)
+PY
+}
+
+sqlite_slug() {
+  local slug="${1#/}"
+  printf '%s' "${slug//\//-}"
+}
+
+# Directories from BACKUP_SQLITE_DIRS, one per line, without a trailing slash.
+sqlite_dirs() { tr ' ' '\n' <<<"$BACKUP_SQLITE_DIRS" | sed -e 's:/*$::' -e '/^$/d'; }
+
+backup_sqlite_dir() {
+  # Runs inside `if`, where `set -e` is off: every step checks for itself.
+  local dir="$1" slug copy skip summary pattern
+  local -a patterns=() excludes=()
+  [[ -d "$dir" ]] || { log "SQLite directory $dir does not exist"; return 1; }
+  slug="$(sqlite_slug "$dir")"
+  # A fixed path, so every snapshot of this directory restores to the same place.
+  copy="$BACKUP_STAGING_DIR/sqlite/$slug"
+  skip="$BACKUP_STAGING_DIR/sqlite-$slug.exclude"
+  rm -rf -- "$copy"
+  mkdir -p -- "$copy" || return 1
+  # Databases first, other files after: a file that a copied row points to is
+  # then at least as new as the row.
+  summary="$(sqlite_tool stage "$dir" "$copy" "$skip")" \
+    || { log "$dir: copying its databases failed ${summary:-}"; rm -rf -- "$copy" "$skip"; return 1; }
+  log "$dir: $summary (tag dir:$slug)"
+  read -r -a patterns <<<"$BACKUP_SQLITE_EXCLUDE"
+  for pattern in "${patterns[@]}"; do excludes+=(--exclude "$pattern"); done
+  local uploaded=0
+  if restic_db backup --quiet --host "$BACKUP_HOST_TAG" \
+    --tag catbird-sqlite --tag "dir:$slug" \
+    --exclude-file "$skip" "${excludes[@]}" "$copy" "$dir"; then uploaded=1; fi
+  rm -rf -- "$copy" "$skip"
+  (( uploaded )) || { log "$dir: upload failed"; return 1; }
+}
+
+# Returns 1 if any directory failed, after trying all of them.
+backup_sqlite_dirs() {
+  local dir failures=0
+  export BACKUP_SQLITE_EXCLUDE BACKUP_MIN_FREE_GIB
+  while IFS= read -r dir; do
+    if ! backup_sqlite_dir "$dir"; then failures=$((failures + 1)); fi
+  done < <(sqlite_dirs)
+  (( failures == 0 ))
+}
+
+run_sqlite() {
+  mkdir -p -- "$BACKUP_STAGING_DIR"
+  chmod 0700 -- "$BACKUP_STAGING_DIR"
+  if ! backup_sqlite_dirs; then die "a SQLite directory was not backed up"; fi
+}
+
 apply_retention() {
   log "applying retention: $KEEP_DAILY daily, $KEEP_WEEKLY weekly, $KEEP_MONTHLY monthly"
   local keep=(--keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY")
@@ -226,6 +387,10 @@ apply_retention() {
     --group-by host,tags "${keep[@]}" --prune
   if [[ -n "$BACKUP_EXTRA_DIRS" ]]; then
     restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-files \
+      --group-by host,tags "${keep[@]}" --prune
+  fi
+  if [[ -n "$BACKUP_SQLITE_DIRS" ]]; then
+    restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-sqlite \
       --group-by host,tags "${keep[@]}" --prune
   fi
   if [[ -n "$BACKUP_JOURNAL_DIR" ]]; then
@@ -253,7 +418,14 @@ run_backup() {
   done
   backup_journal
   backup_extra_dirs
+  local sqlite_ok=1
+  if ! backup_sqlite_dirs; then sqlite_ok=0; fi
+  # Old snapshots must still age out on a night when one directory failed.
   apply_retention
+  if (( ! sqlite_ok )); then
+    ping_health /fail
+    die "a SQLite directory was not backed up"
+  fi
   log "backup finished"
   ping_health
 }
@@ -285,18 +457,47 @@ run_verify() {
     pg dropdb --if-exists "$scratch"
     rm -f -- "$STAGING_RUN/$db.dump"
   done
+  if ! verify_sqlite_dirs; then failures=$((failures + 1)); fi
   (( failures == 0 )) || die "$failures database(s) failed verification"
   log "verify finished: every database restored"
+}
+
+verify_sqlite_dirs() {
+  local dir slug copy scratch summary failures=0
+  while IFS= read -r dir; do
+    slug="$(sqlite_slug "$dir")"
+    copy="$BACKUP_STAGING_DIR/sqlite/$slug"
+    scratch="$BACKUP_STAGING_DIR/verify-sqlite"
+    summary=""
+    rm -rf -- "$scratch"
+    log "verifying newest backup of the databases in $dir"
+    # Only the databases: the other files are plain copies that `check` covers.
+    if restic_db restore latest --quiet --host "$BACKUP_HOST_TAG" --tag "catbird-sqlite,dir:$slug" \
+        --include "$copy" --target "$scratch" \
+      && [[ -d "$scratch$copy" ]] && summary="$(sqlite_tool check "$scratch$copy")"; then
+      log "$dir restored: $summary"
+    else
+      log "restore of $dir FAILED ${summary:-}"
+      failures=$((failures + 1))
+    fi
+    rm -rf -- "$scratch"
+  done < <(sqlite_dirs)
+  (( failures == 0 ))
 }
 
 # ---- main -----------------------------------------------------------------
 
 require restic
+[[ -z "$BACKUP_SQLITE_DIRS" ]] || require python3
 case "$MODE" in
   backup) run_backup ;;
   files)  backup_extra_dirs ;;
+  sqlite) run_sqlite ;;
   prune)  apply_retention ;;
   check)  restic_db check --read-data-subset=5% ;;
   verify) run_verify ;;
-  *) die "unknown mode: $MODE (use backup, files, prune, check or verify)" ;;
+  verify-sqlite)
+    if ! verify_sqlite_dirs; then die "a SQLite directory failed verification"; fi
+    log "verify finished: every SQLite directory restored" ;;
+  *) die "unknown mode: $MODE (use backup, files, sqlite, prune, check, verify or verify-sqlite)" ;;
 esac
