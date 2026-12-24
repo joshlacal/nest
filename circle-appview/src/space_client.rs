@@ -1180,6 +1180,8 @@ pub enum MockRecord {
 pub type AppErrorFactory = fn() -> AppError;
 
 pub struct MockSpaceHostTransport {
+    /// `None` has the client look keys up as it does for a real host.
+    kem_key: Option<p256::PublicKey>,
     responses: Mutex<HashMap<String, Result<String, String>>>,
     delegation_token_responses: Mutex<HashMap<String, Result<String, String>>>,
     delegation_token_calls: Mutex<Vec<RecordedDelegationTokenCall>>,
@@ -1214,6 +1216,11 @@ impl Default for MockSpaceHostTransport {
 impl MockSpaceHostTransport {
     pub fn new() -> Self {
         Self {
+            kem_key: Some(
+                p256::SecretKey::from_slice(&[1; 32])
+                    .expect("fixture key")
+                    .public_key(),
+            ),
             responses: Mutex::new(HashMap::new()),
             delegation_token_responses: Mutex::new(HashMap::new()),
             delegation_token_calls: Mutex::new(Vec::new()),
@@ -1402,11 +1409,7 @@ impl MockSpaceHostTransport {
 
 impl SpaceHostTransport for MockSpaceHostTransport {
     fn fixture_kem_key(&self) -> Option<p256::PublicKey> {
-        Some(
-            p256::SecretKey::from_slice(&[1; 32])
-                .expect("fixture key")
-                .public_key(),
-        )
+        self.kem_key
     }
 
     fn get_delegation_token<'a>(
@@ -3981,5 +3984,86 @@ mod tests {
             .map(|c| c.auth.mac.as_ref().unwrap().key_share.clone())
             .collect();
         assert_eq!(shares.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_bad_mac_makes_the_second_try_look_up_the_key_again() {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        const REPO: &str = "did:plc:abcdefghijklmnopqrstuvwx";
+
+        // The repo's owner has dropped the key we remember, so a second try
+        // that looks it up again stops there instead of asking the host.
+        let directory = MockServer::start().await;
+        Mock::given(wiremock::matchers::path(format!("/{REPO}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": REPO})))
+            .mount(&directory)
+            .await;
+        let kem = p256::SecretKey::random(&mut OsRng).public_key();
+        let mut multikey = vec![0x80, 0x24];
+        multikey.extend_from_slice(kem.to_encoded_point(true).as_bytes());
+        let remembered = json!({
+            "id": REPO,
+            "verificationMethod": [{
+                "id": format!("{REPO}#atproto_kem"),
+                "type": "Multikey",
+                "controller": REPO,
+                "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, multikey),
+            }],
+        });
+        let resolver = Arc::new(crate::auth::DidResolver::new(
+            directory.uri(),
+            reqwest::Client::new(),
+        ));
+        let mut mock = MockSpaceHostTransport::new();
+        mock.kem_key = None;
+        let mock = Arc::new(mock);
+        mock.reject_credential_uses(Some(AuthReason::InvalidSpaceMac));
+        let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+        let client = SpaceClient::with_transport(mock.clone());
+        client.set_deps(SpaceClientDeps {
+            http_client: reqwest::Client::new(),
+            did_resolver: resolver.clone(),
+            oauth_service: Arc::new(OAuthService::new(
+                sqlx::PgPool::connect_lazy("postgres://127.0.0.1/unused").unwrap(),
+                "http://127.0.0.1:3002".into(),
+                key.clone(),
+                None,
+            )),
+        });
+
+        let host = "https://host.example";
+        for (earlier, method) in ["listRepoOps", "getRepo", "getRecord"]
+            .into_iter()
+            .enumerate()
+        {
+            resolver.insert_cached(
+                REPO.into(),
+                serde_json::from_value(remembered.clone()).unwrap(),
+            );
+            let refused = match method {
+                "listRepoOps" => client
+                    .list_repo_ops(host, SPACE, REPO, None, None, "cred", &key)
+                    .await
+                    .err(),
+                "getRepo" => client
+                    .get_repo(host, SPACE, REPO, None, "cred", &key)
+                    .await
+                    .err(),
+                _ => client
+                    .get_record(host, SPACE, REPO, "example.test.note", "self", "cred", &key)
+                    .await
+                    .err(),
+            };
+            assert!(
+                matches!(refused, Some(AppError::UnsupportedPds(_))),
+                "{method}: {refused:?}"
+            );
+            assert_eq!(
+                mock.recorded_credential_uses().len(),
+                earlier + 1,
+                "{method}"
+            );
+        }
     }
 }

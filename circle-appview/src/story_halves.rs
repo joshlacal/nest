@@ -16,6 +16,7 @@
 //! No route uses this module yet.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::future::Future;
@@ -144,7 +145,11 @@ impl StoryHalves {
 
     /// `None` when [`DIR_VAR`] is unset or empty.
     pub fn from_env(db: PgPool) -> anyhow::Result<Option<Self>> {
-        match std::env::var_os(DIR_VAR).filter(|dir| !dir.is_empty()) {
+        Self::from_setting(db, std::env::var_os(DIR_VAR))
+    }
+
+    fn from_setting(db: PgPool, dir: Option<OsString>) -> anyhow::Result<Option<Self>> {
+        match dir.filter(|dir| !dir.is_empty()) {
             None => Ok(None),
             Some(dir) => Self::new(db, dir)
                 .map(Some)
@@ -1130,6 +1135,22 @@ mod tests {
 
     /// The same inputs and outputs as `golden_values` in catbird-mls
     /// (src/circles/story_tests.rs). The two must always agree.
+    #[tokio::test]
+    async fn halves_need_a_directory_that_can_be_used() {
+        let dir = Dir::new();
+        let with = |setting: Option<OsString>| {
+            StoryHalves::from_setting(
+                PgPool::connect_lazy("postgres://127.0.0.1/unused").unwrap(),
+                setting,
+            )
+        };
+        assert!(with(None).unwrap().is_none());
+        assert!(with(Some(OsString::new())).unwrap().is_none());
+        assert!(with(Some(dir.0.clone().into())).unwrap().is_some());
+        let refused = with(Some(dir.0.join("missing/halves").into()));
+        assert!(refused.err().unwrap().to_string().starts_with(DIR_VAR));
+    }
+
     #[test]
     fn hashes_match_the_client_library() {
         let context = story_context("3kcircleid22a", "did:plc:owner", &facts());
