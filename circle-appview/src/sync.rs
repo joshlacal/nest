@@ -482,6 +482,8 @@ impl SyncEngine {
         let mut records_rejected = 0;
 
         let mut staged_mutations = Vec::new();
+        let mut published_uris = Vec::new();
+        let mut deleted_uris = Vec::new();
         let mut current_policy = policy.clone();
 
         let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -522,6 +524,8 @@ impl SyncEngine {
                     // A never-written or garbage-collected empty repo has no
                     // commit or cursor. Mirror an empty recovery locally.
                     let mut tx = self.db.begin().await?;
+                    crate::story_halves::follow_snapshot(&mut tx, space_uri, author_did, &[])
+                        .await?;
                     sqlx::query(
                         "DELETE FROM circle_likes \
                          WHERE uri IN (SELECT uri FROM circle_records WHERE space_uri = $1 AND author_did = $2 AND deleted_at IS NULL) \
@@ -594,6 +598,13 @@ impl SyncEngine {
                 let collection_str = op.collection.as_str();
                 let rkey_str = op.rkey.as_str();
                 let uri = format!("{space_uri}/{author_did}/{collection_str}/{rkey_str}");
+                // Whether this service indexes the record makes no difference to a story.
+                let story_uri = format!("at://{author_did}/{collection_str}/{rkey_str}");
+                if op.cid.is_some() {
+                    published_uris.push(story_uri);
+                } else {
+                    deleted_uris.push(story_uri);
+                }
 
                 if let Some(cid) = &op.cid {
                     let cid_str = cid.as_str();
@@ -759,6 +770,8 @@ impl SyncEngine {
 
         // Execute staged mutations in exact sequential order in a single transaction
         let mut tx = self.db.begin().await?;
+        crate::story_halves::follow_changes(&mut tx, space_uri, &published_uris, &deleted_uris)
+            .await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
 
         for mutation in staged_mutations {
@@ -1270,6 +1283,10 @@ impl SyncEngine {
             }
         }
 
+        let present_uris: Vec<String> = records
+            .iter()
+            .map(|(collection, rkey, _, _)| format!("at://{author_did}/{collection}/{rkey}"))
+            .collect();
         let mut pending_records = records;
         let mut staged_valid_records = Vec::new();
         let mut staged_keys: Vec<(ValidatedRecord, String)> = Vec::new();
@@ -1359,6 +1376,7 @@ impl SyncEngine {
         let latest_rev = commit.rev.to_string();
         let mut recovered_uris: HashSet<String> = HashSet::new();
         let mut tx = self.db.begin().await?;
+        crate::story_halves::follow_snapshot(&mut tx, space_uri, author_did, &present_uris).await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
         // Keys first, so envelopes see the newest key when their staleness is computed.
         for (valid, cid) in &staged_keys {

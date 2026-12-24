@@ -23,16 +23,18 @@ Standalone Rust/Axum AppView (`did:web:circles.catbird.blue#atproto_circles`) fo
 | `sync::spawn_revision_sweep_task` | `REGISTRATION_REAUTH_INTERVAL_SECS` (5 min) | Reauthorizes active Spaces, refreshes `circle_space_notify_tokens`, and catches up missed writer revisions. |
 | `spawn_jti_cleanup_task` | Every 60 s | Deletes expired service-auth / credential JTI replay nonces (`auth_jti_nonce`). |
 | `spawn_rejections_cleanup_task` | Hourly, 7-day retention | Prunes expired Circle validation rejection records. |
+| `story_halves::spawn_sweep_task` | At startup, then every 60 s | Destroys the service's halves of Circle stories: of ended stories within about a minute, even while the database is down, and of deleted stories or Circles within a few minutes. |
 | `spawn_tombstone_purge_task` | Hourly, **30-day** `TOMBSTONE_RETENTION_DAYS` | Retains deleted Circle tombstones for 30 days (so returning offline devices receive `AccessRemoved` and purge local caches) before permanent removal (`NotFound`). |
 
 ## Configuration
 
 Copy `.env.example` to `.env` for local runs. Key settings (`src/config.rs`):
 
-- `DATABASE_URL`: PostgreSQL 16 connection URL (15 migrations under `migrations/`, `20260824000001_initial.sql` through `20261125000001_space_uri_at_space.sql`).
+- `DATABASE_URL`: PostgreSQL 16 connection URL (16 migrations under `migrations/`, `20260824000001_initial.sql` through `20261224000001_story_halves.sql`).
 - `SESSION_ENCRYPTION_KEY`: 32-byte hex key (`openssl rand -hex 32`) sealing stored OAuth session material.
 - `APPVIEW_BASE_URL`: Public HTTPS origin (loopback HTTP allowed only in local development) receiving `com.atproto.space.confirmRegistration` and `com.atproto.space.notifySpaceUpdate` callbacks.
 - `CIRCLE_IDENTITY_RELAY_URL`: Trusted `wss://` relay origin for `#identity` and `#account` lifecycle events (required for `/xrpc/*` serving readiness and `getCapabilities.enabled`).
+- `CIRCLE_STORY_HALVES_DIR` (optional): Private directory for the service's halves of story keys, one file each (`src/story_halves.rs`). **Never back it up**: a story ends for good because these files exist nowhere else. The service makes the directory (mode 0700) if it's missing, and won't start if another account can use it. See `.env.example` for where to put it. Unset, the service stores no halves. No route uses them yet.
 - `HOST` / `PORT`: Bind address for the Axum listener.
 
 ## Build & Test

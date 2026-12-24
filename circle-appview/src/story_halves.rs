@@ -1,0 +1,945 @@
+//! The service's half of a Circle story's key.
+//!
+//! A story opens only with two halves. Members receive one half inside the
+//! encrypted story. This service holds the other, gives it to current members
+//! while the story runs, and destroys it when the story ends or is deleted. The
+//! service never sees the members' half, so it can't open a story either.
+//!
+//! Nightly database backups are kept for weeks, so a half never enters the
+//! database. Each half is a small file in a private directory, and the database
+//! row only names it. Once the file is gone, no backup brings the half back.
+//!
+//! The directory must never be backed up. The best place is a directory in
+//! memory (tmpfs), since overwriting a file on an SSD may leave the old bytes
+//! behind. A lost file ends its story early and does no other harm.
+//!
+//! No route uses this module yet.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use petrel_core::{Nsid, RecordKey};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::access::{check_member_access, extract_authority_did};
+use crate::config::AppState;
+use crate::error::AppError;
+use crate::validator::ENCRYPTED_SPACE_TYPE;
+
+/// Names the directory for the halves. Unset, no half can be stored.
+pub const DIR_VAR: &str = "CIRCLE_STORY_HALVES_DIR";
+
+/// How often ended and deleted halves are destroyed.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long the database may hold up a sweep. Ended files go before that.
+const SWEEP_DB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A file without a row may belong to a store that is still running. After this
+/// long it doesn't. A store that is slower loses its half, and the story is gone.
+const STORE_GRACE: Duration = Duration::from_secs(120);
+
+/// The longest a story may last: 24 hours.
+const MAX_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// How far a story's start may lie ahead of this server's clock.
+const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// Stories a Circle can have at once, counting those deleted before their end.
+const MAX_RUNNING_PER_CIRCLE: i64 = 100;
+
+// Shared with catbird-mls (src/circles/story.rs).
+const CONTEXT_LABEL: &[u8] = b"catbird.circle.story.context.v1";
+const COMMITMENT_LABEL: &[u8] = b"catbird.circle.story.service-half.v1";
+
+/// 32 secret bytes, wiped from memory when dropped and never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Half(Zeroizing<[u8; 32]>);
+
+impl Half {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Half {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Half(..)")
+    }
+}
+
+/// What the owner says about a story when handing over its half.
+#[derive(Clone, Debug)]
+pub struct StoryFacts {
+    pub space_uri: String,
+    /// Where the story's record will live: `at://<owner>/<collection>/<rkey>`.
+    pub story_uri: String,
+    /// UTC with milliseconds, as `2026-12-24T12:00:00.000Z`. No other spelling
+    /// is accepted.
+    pub created_at: String,
+    /// Same form, at most a day after `created_at`.
+    pub expires_at: String,
+    /// Head of the owner's mailbox epoch that signs the story.
+    pub author_epoch_head: [u8; 32],
+    /// The commitment to the half that the owner signs in the story.
+    pub commitment: [u8; 32],
+}
+
+/// Keeps halves until their stories end.
+#[derive(Clone)]
+pub struct StoryHalves {
+    db: PgPool,
+    files: Arc<Files>,
+}
+
+impl StoryHalves {
+    /// Makes the directory if it's missing. Refuses one that another account
+    /// owns or can use, or that can't be written to.
+    pub fn new(db: PgPool, dir: impl Into<PathBuf>) -> io::Result<Self> {
+        Ok(Self {
+            db,
+            files: Arc::new(Files::open(dir.into())?),
+        })
+    }
+
+    /// `None` when [`DIR_VAR`] is unset or empty.
+    pub fn from_env(db: PgPool) -> anyhow::Result<Option<Self>> {
+        match std::env::var_os(DIR_VAR).filter(|dir| !dir.is_empty()) {
+            None => Ok(None),
+            Some(dir) => Self::new(db, dir)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("{DIR_VAR}: {e}")),
+        }
+    }
+
+    /// Takes a half from `caller`, the signed-in owner of the Circle, before the
+    /// story is published. Sending the same half again is fine.
+    ///
+    /// The story itself isn't here yet, so only the half is checked against the
+    /// commitment. Readers check that the owner signed that commitment.
+    pub async fn store(
+        &self,
+        state: &AppState,
+        caller: &str,
+        story: &StoryFacts,
+        half: &Half,
+    ) -> Result<(), AppError> {
+        let ends_at = validate(story, caller, Utc::now())?;
+        check_member_access(state, &story.space_uri, caller).await?;
+
+        let mut tx = self.db.begin().await?;
+        // The lock makes stores for one Circle take turns, and makes a deletion
+        // or revocation of the Circle wait for this store, or the other way round.
+        let circle_id: String = sqlx::query_scalar(
+            "SELECT circle_id FROM circles \
+             WHERE space_uri = $1 AND authority_did = $2 AND space_type = $3 \
+               AND deleted_at IS NULL AND app_access_granted \
+             FOR NO KEY UPDATE",
+        )
+        .bind(&story.space_uri)
+        .bind(caller)
+        .bind(ENCRYPTED_SPACE_TYPE)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| invalid("Stories need an encrypted Circle"))?;
+        let context = story_context(&circle_id, caller, story);
+        if commitment(&context, half) != story.commitment {
+            return Err(invalid("The half does not match the story"));
+        }
+
+        let used = || AppError::Conflict("This story address was used".into());
+        let existing: Option<(String, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT space_uri, ends_at, file_id FROM circle_story_halves WHERE story_uri = $1",
+        )
+        .bind(&story.story_uri)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((space, ends, file_id)) = existing {
+            let file_id = file_id.ok_or_else(used)?;
+            if (space.as_str(), ends) != (story.space_uri.as_str(), ends_at)
+                || self.read(ends_at, file_id).await?.as_ref() != Some(half)
+            {
+                return Err(used());
+            }
+            return Ok(());
+        }
+
+        let running: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM circle_story_halves WHERE space_uri = $1")
+                .bind(&story.space_uri)
+                .fetch_one(&mut *tx)
+                .await?;
+        if running >= MAX_RUNNING_PER_CIRCLE {
+            return Err(AppError::TooManyRequests(
+                "The Circle has too many stories".into(),
+            ));
+        }
+
+        // If anything below fails, the sweep finds a file without a row.
+        let (files, file_id, copy) = (self.files.clone(), Uuid::new_v4(), half.clone());
+        blocking(move || files.create(ends_at, file_id, &copy)).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO circle_story_halves (story_uri, space_uri, owner_did, ends_at, file_id) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (story_uri) DO NOTHING",
+        )
+        .bind(&story.story_uri)
+        .bind(&story.space_uri)
+        .bind(caller)
+        .bind(ends_at)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
+        // Another Circle of the same owner took the address just now.
+        if inserted.rows_affected() == 0 {
+            return Err(used());
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Gives the half to `caller`, a signed-in current member, while the story
+    /// runs. A response that carries it must be marked `no-store`.
+    pub async fn fetch(
+        &self,
+        state: &AppState,
+        caller: &str,
+        space_uri: &str,
+        story_uri: &str,
+    ) -> Result<Half, AppError> {
+        check_member_access(state, space_uri, caller).await?;
+        // One answer for never, deleted, ended and lost: the story is gone.
+        let gone = || AppError::NotFound("Story not found".into());
+        let (ends_at, file_id): (DateTime<Utc>, Uuid) = sqlx::query_as(
+            "SELECT h.ends_at, h.file_id \
+             FROM circle_story_halves h JOIN circles c USING (space_uri) \
+             WHERE h.story_uri = $1 AND h.space_uri = $2 AND h.file_id IS NOT NULL \
+               AND c.deleted_at IS NULL AND c.app_access_granted",
+        )
+        .bind(story_uri)
+        .bind(space_uri)
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or_else(gone)?;
+        let half = self.read(ends_at, file_id).await?.ok_or_else(gone)?;
+        // The checks above can take a while, so the clock comes last.
+        if ends_at <= Utc::now() {
+            return Err(gone());
+        }
+        Ok(half)
+    }
+
+    /// Destroys a half at the request of `caller`, the signed-in owner, who
+    /// deletes the story. It succeeds too when there is nothing to destroy.
+    pub async fn destroy(
+        &self,
+        caller: &str,
+        space_uri: &str,
+        story_uri: &str,
+    ) -> Result<(), AppError> {
+        let file: Option<(DateTime<Utc>, Uuid)> = sqlx::query_as(
+            "WITH old AS ( \
+                 SELECT story_uri, ends_at, file_id FROM circle_story_halves \
+                 WHERE story_uri = $1 AND space_uri = $2 AND owner_did = $3 \
+                   AND file_id IS NOT NULL FOR UPDATE \
+             ) \
+             UPDATE circle_story_halves h SET file_id = NULL FROM old \
+             WHERE h.story_uri = old.story_uri RETURNING old.ends_at, old.file_id",
+        )
+        .bind(story_uri)
+        .bind(space_uri)
+        .bind(caller)
+        .fetch_optional(&self.db)
+        .await?;
+        if let Some((ends_at, file_id)) = file {
+            // On failure the next sweep tries again.
+            let files = self.files.clone();
+            blocking(move || wipe(&files.path(ends_at, file_id))).await?;
+        }
+        Ok(())
+    }
+
+    /// `None` when the half was destroyed or lost.
+    async fn read(&self, ends_at: DateTime<Utc>, file_id: Uuid) -> Result<Option<Half>, AppError> {
+        let files = self.files.clone();
+        blocking(move || read_half(&files.path(ends_at, file_id))).await
+    }
+}
+
+/// Runs file work where waiting for the disk holds nothing else up.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(|e| AppError::Internal(format!("Story half storage failed: {e}")))
+}
+
+// The functions below take halves out of reach by clearing their rows, inside the
+// caller's transaction. The next sweep destroys the files. Rows stay until their
+// stories end, so that a used address can't be used again. To avoid deadlocks,
+// callers do this before they lock anything but the Circle's own row.
+
+/// Follows a batch of changes to the owner's records. Both lists hold addresses
+/// as in [`StoryFacts::story_uri`].
+pub async fn follow_changes(
+    db: &mut PgConnection,
+    space_uri: &str,
+    published: &[String],
+    deleted: &[String],
+) -> sqlx::Result<()> {
+    if !published.is_empty() {
+        mark_published(db, space_uri, published).await?;
+    }
+    if !deleted.is_empty() {
+        sqlx::query(
+            "UPDATE circle_story_halves SET file_id = NULL \
+             WHERE space_uri = $1 AND story_uri = ANY($2)",
+        )
+        .bind(space_uri)
+        .bind(deleted)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Follows a full list of `author`'s records. A half arrives before its story is
+/// published, so a missing record means deletion only if it was there before.
+pub async fn follow_snapshot(
+    db: &mut PgConnection,
+    space_uri: &str,
+    author: &str,
+    present: &[String],
+) -> sqlx::Result<()> {
+    mark_published(db, space_uri, present).await?;
+    sqlx::query(
+        "UPDATE circle_story_halves SET file_id = NULL \
+         WHERE space_uri = $1 AND owner_did = $2 AND published AND NOT (story_uri = ANY($3))",
+    )
+    .bind(space_uri)
+    .bind(author)
+    .bind(present)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn mark_published(
+    db: &mut PgConnection,
+    space_uri: &str,
+    uris: &[String],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE circle_story_halves SET published = true \
+         WHERE space_uri = $1 AND story_uri = ANY($2) AND NOT published",
+    )
+    .bind(space_uri)
+    .bind(uris)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Every half of one Circle.
+pub async fn destroy_for_space(db: &mut PgConnection, space_uri: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE circle_story_halves SET file_id = NULL WHERE space_uri = $1")
+        .bind(space_uri)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Destroys the halves of ended and deleted stories. Ended files go first and
+/// need no database. A failure in one step doesn't keep the others from running.
+pub async fn sweep(
+    db: &PgPool,
+    halves: Option<&StoryHalves>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let ended = match halves.map(|halves| halves.files.clone()) {
+        None => Ok(()),
+        Some(files) => {
+            blocking(move || files.wipe_where(|file| file.ends_ms <= now.timestamp_millis())).await
+        }
+    };
+    let rest = tokio::time::timeout(SWEEP_DB_TIMEOUT, async {
+        sqlx::query("DELETE FROM circle_story_halves WHERE ends_at <= $1")
+            .bind(now)
+            .execute(db)
+            .await?;
+        match halves {
+            None => Ok(()),
+            Some(halves) => wipe_files_without_row(db, halves.files.clone()).await,
+        }
+    })
+    .await;
+    ended?;
+    rest??;
+    Ok(())
+}
+
+async fn wipe_files_without_row(db: &PgPool, files: Arc<Files>) -> anyhow::Result<()> {
+    let found = {
+        let files = files.clone();
+        blocking(move || files.list()).await?
+    };
+    let old: Vec<Uuid> = found
+        .iter()
+        .filter(|file| file.age > STORE_GRACE)
+        .map(|file| file.id)
+        .collect();
+    if old.is_empty() {
+        return Ok(());
+    }
+    let used: Vec<Uuid> =
+        sqlx::query_scalar("SELECT file_id FROM circle_story_halves WHERE file_id = ANY($1)")
+            .bind(&old)
+            .fetch_all(db)
+            .await?;
+    let mut unused: HashSet<Uuid> = old.into_iter().collect();
+    for id in used {
+        unused.remove(&id);
+    }
+    if !unused.is_empty() {
+        blocking(move || files.wipe_where(|file| unused.contains(&file.id))).await?;
+    }
+    Ok(())
+}
+
+/// Runs [`sweep`] at once and then on a repeating interval, until shutdown.
+pub fn spawn_sweep_task(
+    db: PgPool,
+    halves: Option<StoryHalves>,
+    interval: Duration,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(interval);
+        loop {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        tracing::info!("Story half sweep shutting down");
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if let Err(e) = sweep(&db, halves.as_ref(), Utc::now()).await {
+                        tracing::error!(error = %e, "Some story halves were not destroyed yet");
+                    }
+                }
+            }
+        }
+    });
+    (handle, shutdown_tx)
+}
+
+/// The directory of halves. Each file is named `<end in Unix ms>.<id>.half`, so
+/// that ended files can be found without the database.
+struct Files {
+    dir: PathBuf,
+}
+
+struct Found {
+    path: PathBuf,
+    ends_ms: i64,
+    id: Uuid,
+    /// Zero if the clock says that the file is from the future.
+    age: Duration,
+}
+
+impl Files {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        if !dir.is_absolute() {
+            return Err(io::Error::other("the path must be absolute"));
+        }
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = fs::metadata(&dir)?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "must be a directory that only this service's account can use (mode 0700)",
+            ));
+        }
+        // Writing a file shows that writing works, and which account we are.
+        let probe = dir.join(format!("{}.probe", Uuid::new_v4()));
+        let us = new_file(&probe)?.metadata()?.uid();
+        fs::remove_file(&probe)?;
+        if us != meta.uid() {
+            return Err(io::Error::other("must belong to this service's account"));
+        }
+        Ok(Self { dir })
+    }
+
+    fn path(&self, ends_at: DateTime<Utc>, id: Uuid) -> PathBuf {
+        self.dir
+            .join(format!("{}.{id}.half", ends_at.timestamp_millis()))
+    }
+
+    fn create(&self, ends_at: DateTime<Utc>, id: Uuid, half: &Half) -> io::Result<()> {
+        let mut file = new_file(&self.path(ends_at, id))?;
+        file.write_all(half.expose())?;
+        file.sync_all()?;
+        self.sync()
+    }
+
+    /// The files that are ours. Others are left alone.
+    fn list(&self) -> io::Result<Vec<Found>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let Some((ends_ms, id)) = parse_name(&path) else {
+                continue;
+            };
+            // A file that goes away meanwhile is no error.
+            let age = fs::symlink_metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .unwrap_or_default();
+            found.push(Found {
+                path,
+                ends_ms,
+                id,
+                age,
+            });
+        }
+        Ok(found)
+    }
+
+    /// Goes through every file even when one fails, and returns the last error.
+    fn wipe_where(&self, pick: impl Fn(&Found) -> bool) -> io::Result<()> {
+        let mut result = Ok(());
+        let mut changed = false;
+        for file in self.list()?.iter().filter(|file| pick(file)) {
+            changed = true;
+            result = wipe(&file.path).and(result);
+        }
+        if changed {
+            result = self.sync().and(result);
+        }
+        result
+    }
+
+    /// Makes added and removed names survive a crash.
+    fn sync(&self) -> io::Result<()> {
+        File::open(&self.dir)?.sync_all()
+    }
+}
+
+fn parse_name(path: &Path) -> Option<(i64, Uuid)> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".half")?;
+    let (ends_ms, id) = name.split_once('.')?;
+    Some((ends_ms.parse().ok()?, id.parse().ok()?))
+}
+
+fn new_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+fn read_half(path: &Path) -> io::Result<Option<Half>> {
+    let mut file = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    let mut half = Half::new([0; 32]);
+    file.read_exact(half.0.as_mut_slice())?;
+    // Zeros mean that the file is being wiped.
+    Ok(Some(half).filter(|half| half.expose() != &[0; 32]))
+}
+
+fn wipe(path: &Path) -> io::Result<()> {
+    let overwritten = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|mut file| {
+            file.write_all(&[0; 32])?;
+            file.sync_all()
+        });
+    match fs::remove_file(path).and(overwritten) {
+        // The owner's deletion and the sweep can meet.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn invalid(what: &str) -> AppError {
+    AppError::InvalidRequest(what.into())
+}
+
+/// Checks what doesn't need the database and returns when the story ends.
+fn validate(
+    story: &StoryFacts,
+    owner: &str,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, AppError> {
+    if extract_authority_did(&story.space_uri)? != owner {
+        return Err(AppError::Forbidden(
+            "Only the Circle's owner can post a story".into(),
+        ));
+    }
+    let names_one_record = story
+        .story_uri
+        .strip_prefix("at://")
+        .and_then(|rest| rest.strip_prefix(owner))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(collection, rkey)| {
+            Nsid::parse(collection).is_ok() && RecordKey::parse(rkey).is_ok()
+        });
+    if !names_one_record {
+        return Err(invalid("The story must be a record of the Circle's owner"));
+    }
+    let (starts, ends) = (
+        parse_time(&story.created_at)?,
+        parse_time(&story.expires_at)?,
+    );
+    let (starts_ms, ends_ms) = (starts.timestamp_millis(), ends.timestamp_millis());
+    if !(1..=MAX_LIFETIME_MS).contains(&(ends_ms - starts_ms)) {
+        return Err(invalid("A story must end within a day of its start"));
+    }
+    if starts_ms > now.timestamp_millis() + MAX_CLOCK_SKEW_MS {
+        return Err(invalid("The story starts in the future"));
+    }
+    if ends <= now {
+        return Err(invalid("The story has ended"));
+    }
+    Ok(ends)
+}
+
+/// Accepts the one spelling that a moment has in a story.
+fn parse_time(text: &str) -> Result<DateTime<Utc>, AppError> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        // Through milliseconds, so that a leap second can't keep its spelling.
+        .and_then(|time| DateTime::from_timestamp_millis(time.timestamp_millis()))
+        .filter(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true) == text)
+        .ok_or_else(|| invalid("Story times must be UTC with milliseconds"))
+}
+
+/// Every field with its length in front, so no two lists read alike.
+fn frame(label: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for field in std::iter::once(&label).chain(fields) {
+        out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+fn story_context(circle_id: &str, owner: &str, story: &StoryFacts) -> [u8; 32] {
+    Sha256::digest(frame(
+        CONTEXT_LABEL,
+        &[
+            circle_id.as_bytes(),
+            story.space_uri.as_bytes(),
+            story.story_uri.as_bytes(),
+            owner.as_bytes(),
+            story.created_at.as_bytes(),
+            story.expires_at.as_bytes(),
+            &story.author_epoch_head,
+        ],
+    ))
+    .into()
+}
+
+fn commitment(context: &[u8; 32], half: &Half) -> [u8; 32] {
+    let framed = Zeroizing::new(frame(COMMITMENT_LABEL, &[context, half.expose()]));
+    Sha256::digest(framed.as_slice()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A private directory, removed at the end of the test.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("story-halves-{}", Uuid::new_v4()));
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn at(ms: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(ms).unwrap()
+    }
+
+    fn facts() -> StoryFacts {
+        StoryFacts {
+            space_uri: "at:space/did:plc:owner/blue.catbird.circle.encrypted/3kcircle".into(),
+            story_uri: "at://did:plc:owner/example.test.story/3kstory2222aa".into(),
+            created_at: "2026-12-24T12:00:00.000Z".into(),
+            expires_at: "2026-12-25T12:00:00.000Z".into(),
+            author_epoch_head: [7; 32],
+            commitment: [0; 32],
+        }
+    }
+
+    /// The same inputs and outputs as `golden_values` in catbird-mls
+    /// (src/circles/story_tests.rs). The two must always agree.
+    #[test]
+    fn hashes_match_the_client_library() {
+        let context = story_context("3kcircleid22a", "did:plc:owner", &facts());
+        assert_eq!(
+            hex(&context),
+            "e20bdba5fd7def86a3301fa5785667f378a688443332e7e7a1bc654a40299e15"
+        );
+        assert_eq!(
+            hex(&commitment(&context, &Half::new([9; 32]))),
+            "a2164b33f16805264f727b6bac13961f20f31ad3c653307ed5ed78884a54ecd5"
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn id(number: u128) -> Uuid {
+        Uuid::from_u128(number)
+    }
+
+    #[test]
+    fn a_half_is_kept_in_one_private_file() {
+        let dir = Dir::new();
+        let files = Files::open(dir.0.clone()).unwrap();
+        let path = files.path(at(5), id(1));
+        assert_eq!(read_half(&path).unwrap(), None);
+        let half = Half::new([3; 32]);
+        files.create(at(5), id(1), &half).unwrap();
+        // A file is never replaced.
+        assert!(files.create(at(5), id(1), &Half::new([4; 32])).is_err());
+
+        // This process or the next one after a restart.
+        let again = Files::open(dir.0.clone()).unwrap();
+        assert_eq!(
+            read_half(&again.path(at(5), id(1))).unwrap().as_ref(),
+            Some(&half)
+        );
+        assert_eq!(dir.names(), [format!("5.{}.half", id(1))]);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_picked_file_is_overwritten_and_removed() {
+        let dir = Dir::new();
+        let files = Files::open(dir.0.clone()).unwrap();
+        for (ends_ms, number) in [(10, 1), (11, 2), (-10, 3)] {
+            let half = Half::new([7; 32]);
+            files.create(at(ends_ms), id(number), &half).unwrap();
+        }
+        // A second name for the same file shows what is left of its bytes.
+        let kept = Dir::new();
+        fs::hard_link(files.path(at(10), id(1)), kept.0.join("copy")).unwrap();
+        let others = [
+            "notes.txt".to_owned(),
+            "10.half".to_owned(),
+            "x.half".to_owned(),
+            format!("10.{}", id(4)),
+            format!("x.{}.half", id(4)),
+            "10.x.half".to_owned(),
+        ];
+        for other in &others {
+            fs::write(dir.0.join(other), "not ours").unwrap();
+        }
+
+        files.wipe_where(|file| file.ends_ms <= 10).unwrap();
+        let mut left = others.to_vec();
+        left.push(format!("11.{}.half", id(2)));
+        left.sort();
+        assert_eq!(dir.names(), left);
+        assert_eq!(fs::read(kept.0.join("copy")).unwrap(), [0; 32]);
+        // Wiping again finds nothing, which is fine.
+        wipe(&files.path(at(10), id(1))).unwrap();
+    }
+
+    #[test]
+    fn one_stuck_file_does_not_save_the_others() {
+        let dir = Dir::new();
+        let files = Files::open(dir.0.clone()).unwrap();
+        for number in 1..=8 {
+            let half = Half::new([7; 32]);
+            files.create(at(1), id(number), &half).unwrap();
+        }
+        // Neither writing to a directory nor removing it as a file works.
+        let stuck = format!("1.{}.half", id(9));
+        fs::create_dir(dir.0.join(&stuck)).unwrap();
+        assert!(files.wipe_where(|_| true).is_err());
+        assert_eq!(dir.names(), [stuck]);
+    }
+
+    #[test]
+    fn a_wiped_or_cut_file_gives_no_half() {
+        let dir = Dir::new();
+        let path = dir.0.join("half");
+        fs::write(&path, [0; 32]).unwrap();
+        assert_eq!(read_half(&path).unwrap(), None);
+        fs::write(&path, [1; 31]).unwrap();
+        assert!(read_half(&path).is_err());
+    }
+
+    #[test]
+    fn files_know_their_age() {
+        let dir = Dir::new();
+        let files = Files::open(dir.0.clone()).unwrap();
+        files.create(at(1), id(1), &Half::new([7; 32])).unwrap();
+        assert!(files.list().unwrap()[0].age < Duration::from_secs(60));
+        let set = |time| {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(files.path(at(1), id(1)))
+                .unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let now = std::time::SystemTime::now();
+        set(now - Duration::from_secs(600));
+        assert!(files.list().unwrap()[0].age >= Duration::from_secs(600));
+        set(now + Duration::from_secs(600));
+        assert_eq!(files.list().unwrap()[0].age, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_directory_must_be_private() {
+        let dir = Dir::new();
+        assert!(Files::open(dir.0.clone()).is_ok());
+        assert!(dir.names().is_empty());
+
+        let made = dir.0.join("made");
+        assert!(Files::open(made.clone()).is_ok());
+        let mode = fs::metadata(&made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        assert!(Files::open("halves".into()).is_err());
+        assert!(!Path::new("halves").exists());
+        assert!(Files::open(dir.0.join("missing/halves")).is_err());
+        fs::write(dir.0.join("file"), "").unwrap();
+        fs::set_permissions(dir.0.join("file"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Files::open(dir.0.join("file")).is_err());
+        for mode in [0o710, 0o701, 0o770, 0o755] {
+            fs::set_permissions(&made, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(Files::open(made.clone()).is_err(), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_half_is_never_printed() {
+        assert_eq!(format!("{:?}", Half::new([9; 32])), "Half(..)");
+    }
+
+    fn check(change: impl FnOnce(&mut StoryFacts), now: &str) -> Result<i64, AppError> {
+        let mut story = facts();
+        change(&mut story);
+        let now = DateTime::parse_from_rfc3339(now).unwrap().to_utc();
+        validate(&story, "did:plc:owner", now).map(|ends| ends.timestamp_millis())
+    }
+
+    #[test]
+    fn a_story_runs_at_most_a_day() {
+        let start = "2026-12-24T12:00:00.000Z";
+        let end_ms = 1_798_200_000_000;
+        assert_eq!(check(|_| {}, start).unwrap(), end_ms);
+        let ends = |end: &str| check(|s| s.expires_at = end.into(), start);
+        assert!(ends("2026-12-24T12:00:00.001Z").is_ok());
+        for end in [
+            "2026-12-25T12:00:00.001Z",
+            "2026-12-24T12:00:00.000Z",
+            "2026-12-24T11:59:59.999Z",
+        ] {
+            assert!(matches!(ends(end), Err(AppError::InvalidRequest(_))));
+        }
+        // It may start five minutes ahead, and is refused from the moment it ends.
+        assert!(check(|_| {}, "2026-12-24T11:55:00.000Z").is_ok());
+        assert!(check(|_| {}, "2026-12-24T11:54:59.999Z").is_err());
+        assert!(check(|_| {}, "2026-12-25T11:59:59.999Z").is_ok());
+        assert!(check(|_| {}, "2026-12-25T12:00:00.000Z").is_err());
+    }
+
+    #[test]
+    fn times_have_one_spelling() {
+        for time in [
+            "2026-12-24T12:00:00Z",
+            "2026-12-24T12:00:00.00Z",
+            "2026-12-24T12:00:00.0000Z",
+            "2026-12-24T12:00:00.0009Z",
+            "2026-12-24T12:00:00.000+00:00",
+            "2026-12-24t12:00:00.000z",
+            "2026-12-24 12:00:00.000Z",
+            "2026-12-24T11:59:60.000Z",
+            "2026-02-30T12:00:00.000Z",
+            "",
+        ] {
+            assert!(parse_time(time).is_err(), "{time}");
+        }
+    }
+
+    #[test]
+    fn a_story_belongs_to_its_circles_owner() {
+        let now = "2026-12-24T12:00:00.000Z";
+        for uri in [
+            "at://did:plc:alice/example.test.story/3kstory",
+            "at://did:plc:ownerx/example.test.story/3kstory",
+            "at://did:plc:owner/example.test.story",
+            "at://did:plc:owner/example.test.story/",
+            "at://did:plc:owner/example.test.story/a/b",
+            "at://did:plc:owner/story/3kstory",
+            "at://did:plc:owner//3kstory",
+            "did:plc:owner/example.test.story/3kstory",
+        ] {
+            assert!(
+                matches!(
+                    check(|s| s.story_uri = uri.into(), now),
+                    Err(AppError::InvalidRequest(_))
+                ),
+                "{uri}"
+            );
+        }
+        let other = "at:space/did:plc:alice/blue.catbird.circle.encrypted/3kcircle";
+        assert!(matches!(
+            check(|s| s.space_uri = other.into(), now),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+}
