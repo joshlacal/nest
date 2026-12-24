@@ -176,16 +176,30 @@ sudo chmod 0600 /etc/catbird-backup/journal-restic-password
 sudoedit /etc/catbird-backup/backup.env
 #   BACKUP_JOURNAL_DIR=<directory of LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE>
 #   BACKUP_JOURNAL_STOP_UNIT=catbird-mls-server
+#   BACKUP_JOURNAL_FILE=<file name of LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE>
 #   JOURNAL_RESTIC_REPOSITORY / JOURNAL_RESTIC_PASSWORD_FILE as in the example
 sudo sh -c 'set -a; . /etc/catbird-backup/backup.env;
   RESTIC_REPOSITORY=$JOURNAL_RESTIC_REPOSITORY RESTIC_PASSWORD_FILE=$JOURNAL_RESTIC_PASSWORD_FILE restic init'
 ```
 
 The nightly run then stops `catbird-mls-server` for the few seconds it takes to
-copy the journal directory, restarts it, and uploads the copy to its own
-repository with its own password. mls-ds `server/docs/recovery-shares.md`
-requires the copy to be taken with the writer stopped, and the journal to be
-kept apart from the database backups.
+copy the journal, starts it again, and uploads the copy to its own repository
+with its own password. mls-ds `server/docs/recovery-shares.md` requires the copy
+to be taken with the writer stopped, and the journal to be kept apart from the
+database backups.
+
+- **Only the journal files.** The run copies `BACKUP_JOURNAL_FILE` and its
+  segments, `<base>.segment.<UUID>` (including an unlinked header-only segment
+  left by a crash, which mls-ds says to keep), and nothing else from the
+  directory. The KEK may share the directory (`LABYRINTH_RECOVERY_SHARE_KEK_FILE`
+  often does) and is never uploaded, nor is any other file added there later.
+- **A stopped service stays stopped.** If `catbird-mls-server` is not running when
+  the backup starts, its journal is copied as it is and the service is not
+  started.
+- **Failures.** A journal step that fails (stop, copy, start or upload) does not
+  stop the Postgres dumps, the other directories or retention, but the run ends
+  as failed, and the log says whether the service started again.
+- `catbird-backup journal` does only this step, for example to test it.
 
 Store the KEK file's 32 bytes in the password manager (`base64 <
 "$LABYRINTH_RECOVERY_SHARE_KEK_FILE"`), not in the bucket. It never changes

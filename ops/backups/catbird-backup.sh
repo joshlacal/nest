@@ -9,7 +9,8 @@
 # grants are stored too (pg_dumpall --globals-only, no role passwords).
 #
 # Optionally (BACKUP_JOURNAL_DIR set) it also takes a consistent copy of the
-# mls-ds recovery-share erasure journal into a SECOND restic repository with
+# mls-ds recovery-share erasure journal (the base file and its segments only,
+# never other files in that directory, such as the KEK) into a SECOND restic repository with
 # its own password, as docs/recovery-shares.md in mls-ds requires.
 #
 # Optionally (BACKUP_SQLITE_DIRS set) it also stores service directories that
@@ -22,6 +23,8 @@
 #   backup  dump, upload extra dirs, and apply retention (default; what the timer runs)
 #   files   upload BACKUP_EXTRA_DIRS only (no Postgres dump or prune)
 #   sqlite  copy and upload BACKUP_SQLITE_DIRS only (no Postgres dump or prune)
+#   journal copy and upload the recovery-share journal only (stops and starts
+#           BACKUP_JOURNAL_STOP_UNIT for a few seconds; no prune)
 #   prune   apply retention only
 #   check   restic integrity check of a sample of the repository data
 #   verify  restore the newest dump of every database into a scratch database,
@@ -68,6 +71,9 @@ KEEP_MONTHLY="${BACKUP_KEEP_MONTHLY:-0}"
 # Optional mls-ds recovery-share erasure journal (see README.md).
 BACKUP_JOURNAL_DIR="${BACKUP_JOURNAL_DIR:-}"
 BACKUP_JOURNAL_STOP_UNIT="${BACKUP_JOURNAL_STOP_UNIT:-}"
+# The base journal file (LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE) in that
+# directory. Only it and its `<base>.segment.<UUID>` files are copied.
+BACKUP_JOURNAL_FILE="${BACKUP_JOURNAL_FILE:-recovery-share-tombstones.journal}"
 JOURNAL_RESTIC_REPOSITORY="${JOURNAL_RESTIC_REPOSITORY:-}"
 JOURNAL_RESTIC_PASSWORD_FILE="${JOURNAL_RESTIC_PASSWORD_FILE:-}"
 
@@ -90,6 +96,9 @@ BACKUP_MIN_FREE_GIB="${BACKUP_MIN_FREE_GIB:-20}"
 BACKUP_HEALTHCHECK_URL="${BACKUP_HEALTHCHECK_URL:-}"
 
 read -r -a PG_EXEC <<<"$BACKUP_PG_EXEC"
+
+# Set to 0 by any journal step that fails; checked at the end of a backup.
+JOURNAL_OK=1
 
 ping_health() {
   [[ -n "$BACKUP_HEALTHCHECK_URL" ]] || return 0
@@ -182,28 +191,80 @@ dump_globals() {
   rm -f -- "$out"
 }
 
+# Prints, one per line, the journal files in BACKUP_JOURNAL_DIR: the base file
+# and its segments, named `<base>.segment.<UUID>` as mls-ds
+# server/docs/recovery-shares.md documents. Only these names are ever listed, so
+# anything else in the directory (the recovery-share KEK, or a secret added
+# later) is never copied. Fails if the base file is missing.
+journal_files() {
+  local dir="$1" base="$2" path name
+  local uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+  [[ -f "$dir/$base" && ! -L "$dir/$base" ]] || { log "journal file $dir/$base is missing"; return 1; }
+  printf '%s\n' "$dir/$base"
+  for path in "$dir/$base".segment.*; do
+    [[ -e "$path" ]] || continue
+    name="${path##*/}"
+    [[ "$name" =~ ^"$base"\.segment\.${uuid}$ && -f "$path" && ! -L "$path" ]] || continue
+    printf '%s\n' "$path"
+  done
+}
+
+# Runs inside `if`, where `set -e` is off: every step checks for itself, and a
+# failure returns 1 instead of ending the run, so the other stores still run.
 backup_journal() {
-  [[ -n "$BACKUP_JOURNAL_DIR" ]] || return 0
   [[ -n "$JOURNAL_RESTIC_REPOSITORY" && -n "$JOURNAL_RESTIC_PASSWORD_FILE" ]] \
-    || die "BACKUP_JOURNAL_DIR is set but JOURNAL_RESTIC_REPOSITORY / JOURNAL_RESTIC_PASSWORD_FILE are not"
+    || { log "BACKUP_JOURNAL_DIR is set but JOURNAL_RESTIC_REPOSITORY / JOURNAL_RESTIC_PASSWORD_FILE are not"; return 1; }
   [[ -n "$BACKUP_JOURNAL_STOP_UNIT" ]] \
-    || die "BACKUP_JOURNAL_STOP_UNIT must name the mls-ds unit: the journal is copied with its writer stopped"
-  [[ -d "$BACKUP_JOURNAL_DIR" ]] || die "journal directory $BACKUP_JOURNAL_DIR does not exist"
+    || { log "BACKUP_JOURNAL_STOP_UNIT must name the mls-ds unit: the journal is copied with its writer stopped"; return 1; }
+  [[ -d "$BACKUP_JOURNAL_DIR" ]] || { log "journal directory $BACKUP_JOURNAL_DIR does not exist"; return 1; }
 
   # A fixed path, so every snapshot restores to the same place.
-  local copy="$BACKUP_STAGING_DIR/recovery-journal"
+  local copy="$BACKUP_STAGING_DIR/recovery-journal" was_active=0 copied=0 restarted=1 count=0 file
+  local -a files=()
   rm -rf -- "$copy"
-  log "stopping $BACKUP_JOURNAL_STOP_UNIT for a consistent journal copy"
-  systemctl stop "$BACKUP_JOURNAL_STOP_UNIT"
-  # Restart the service whatever happens to the copy.
-  local copied=0
-  if cp -a -- "$BACKUP_JOURNAL_DIR" "$copy"; then copied=1; fi
-  systemctl start "$BACKUP_JOURNAL_STOP_UNIT"
-  log "restarted $BACKUP_JOURNAL_STOP_UNIT"
-  (( copied )) || die "copying the journal directory failed"
+  mkdir -p -- "$copy" || return 1
+  chmod 0700 -- "$copy" || return 1
 
-  restic_journal backup --quiet --host "$BACKUP_HOST_TAG" --tag recovery-journal "$copy"
+  # Only a running writer is stopped and started again: a service that someone
+  # stopped on purpose stays stopped, and its journal is already at rest.
+  if systemctl is-active --quiet "$BACKUP_JOURNAL_STOP_UNIT"; then
+    was_active=1
+    log "stopping $BACKUP_JOURNAL_STOP_UNIT for a consistent journal copy"
+    if ! systemctl stop "$BACKUP_JOURNAL_STOP_UNIT"; then
+      log "could not stop $BACKUP_JOURNAL_STOP_UNIT; journal not copied"
+      systemctl start "$BACKUP_JOURNAL_STOP_UNIT" || log "ERROR: $BACKUP_JOURNAL_STOP_UNIT did not start again"
+      rm -rf -- "$copy"
+      return 1
+    fi
+  else
+    log "$BACKUP_JOURNAL_STOP_UNIT is not running; copying its journal without stopping it"
+  fi
+  # Copy, then start the service again whatever happened to the copy.
+  if mapfile -t files < <(journal_files "$BACKUP_JOURNAL_DIR" "$BACKUP_JOURNAL_FILE") \
+    && (( ${#files[@]} > 0 )) && [[ "${files[0]}" == "$BACKUP_JOURNAL_DIR/$BACKUP_JOURNAL_FILE" ]]; then
+    copied=1
+    for file in "${files[@]}"; do
+      if cp -p -- "$file" "$copy/"; then count=$((count + 1)); else copied=0; fi
+    done
+  fi
+  if (( was_active )); then
+    if systemctl start "$BACKUP_JOURNAL_STOP_UNIT"; then
+      log "restarted $BACKUP_JOURNAL_STOP_UNIT"
+    else
+      restarted=0
+      log "ERROR: $BACKUP_JOURNAL_STOP_UNIT did not start again after the journal copy"
+    fi
+  fi
+  if (( ! copied )); then
+    log "copying the journal files failed"; rm -rf -- "$copy"; return 1
+  fi
+  log "copied $count journal file(s): $BACKUP_JOURNAL_FILE and $((count - 1)) segment(s)"
+
+  local uploaded=0
+  if restic_journal backup --quiet --host "$BACKUP_HOST_TAG" --tag recovery-journal "$copy"; then uploaded=1; fi
   rm -rf -- "$copy"
+  (( uploaded )) || { log "journal upload failed"; return 1; }
+  (( restarted ))
 }
 
 backup_extra_dirs() {
@@ -403,7 +464,7 @@ apply_retention() {
   # restic stays, and the retention below still waits its turn behind it.
   restic_db unlock --quiet
   if [[ -n "$BACKUP_JOURNAL_DIR" ]]; then
-    restic_journal unlock --quiet
+    restic_journal unlock --quiet || { log "journal repository unlock failed"; JOURNAL_OK=0; }
   fi
   # --group-by host,tags keeps a separate history for each database.
   restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-db \
@@ -418,7 +479,8 @@ apply_retention() {
   fi
   if [[ -n "$BACKUP_JOURNAL_DIR" ]]; then
     restic_journal forget --quiet --host "$BACKUP_HOST_TAG" --tag recovery-journal \
-      --group-by host,tags "${keep[@]}" --prune
+      --group-by host,tags "${keep[@]}" --prune \
+      || { log "journal repository retention failed"; JOURNAL_OK=0; }
   fi
 }
 
@@ -439,15 +501,18 @@ run_backup() {
   for db in "${dbs[@]}"; do
     dump_database "$db"
   done
-  backup_journal
+  # A journal failure must not keep the other stores from being backed up.
+  if [[ -n "$BACKUP_JOURNAL_DIR" ]] && ! backup_journal; then JOURNAL_OK=0; fi
   backup_extra_dirs
   local sqlite_ok=1
   if ! backup_sqlite_dirs; then sqlite_ok=0; fi
   # Old snapshots must still age out on a night when one directory failed.
   apply_retention
-  if (( ! sqlite_ok )); then
+  if (( ! sqlite_ok || ! JOURNAL_OK )); then
     ping_health /fail
-    die "a SQLite directory was not backed up"
+    (( sqlite_ok )) || log "ERROR: a SQLite directory was not backed up"
+    (( JOURNAL_OK )) || log "ERROR: the recovery-share journal was not backed up"
+    die "backup incomplete"
   fi
   log "backup finished"
   ping_health
@@ -516,11 +581,16 @@ case "$MODE" in
   backup) run_backup ;;
   files)  backup_extra_dirs ;;
   sqlite) run_sqlite ;;
+  journal)
+    [[ -n "$BACKUP_JOURNAL_DIR" ]] || die "BACKUP_JOURNAL_DIR is not set"
+    mkdir -p -- "$BACKUP_STAGING_DIR"; chmod 0700 -- "$BACKUP_STAGING_DIR"
+    if ! backup_journal; then die "the recovery-share journal was not backed up"; fi
+    log "journal backup finished" ;;
   prune)  apply_retention ;;
   check)  restic_db check --read-data-subset=5% ;;
   verify) run_verify ;;
   verify-sqlite)
     if ! verify_sqlite_dirs; then die "a SQLite directory failed verification"; fi
     log "verify finished: every SQLite directory restored" ;;
-  *) die "unknown mode: $MODE (use backup, files, sqlite, prune, check, verify or verify-sqlite)" ;;
+  *) die "unknown mode: $MODE (use backup, files, sqlite, journal, prune, check, verify or verify-sqlite)" ;;
 esac
