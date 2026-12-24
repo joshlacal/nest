@@ -134,6 +134,7 @@ pub async fn revoke_app_access(
             inserted.0
         }
     };
+    crate::story_halves::destroy_for_space(&mut tx, space).await?;
 
     sqlx::query(
         r#"
@@ -376,6 +377,7 @@ pub async fn delete_space(
     .bind(space)
     .execute(&mut *tx)
     .await?;
+    crate::story_halves::destroy_for_space(&mut tx, space).await?;
     sqlx::query("DELETE FROM circle_member_cache_meta WHERE space_uri = $1")
         .bind(space)
         .execute(&mut *tx)
@@ -531,6 +533,7 @@ pub async fn purge_deleted_author(pool: &PgPool, author: &str) -> Result<(), Pur
             .await?;
         tx.commit().await?;
     }
+    crate::story_halves::delete_for_owner(pool, author).await?;
     for (table, predicate) in [
         ("circle_notifications", "actor_did=$1 OR recipient_did=$1"),
         ("circle_reports", "reporter_did=$1"),

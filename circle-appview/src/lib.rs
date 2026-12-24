@@ -25,6 +25,7 @@ pub mod space_mac;
 pub mod space_signature;
 pub mod space_star;
 pub mod space_uri;
+pub mod story_halves;
 pub mod sync;
 pub mod sync_primitives;
 pub mod thread;
@@ -181,6 +182,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let state = AppState::new(config.clone(), pool.clone());
+    let story_halves = story_halves::StoryHalves::from_env(pool.clone())?;
     let app = routes::create_router(state.clone());
     let addr: std::net::SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -195,6 +197,12 @@ where
         spawn_jti_cleanup_task(pool.clone(), std::time::Duration::from_secs(60));
     let (rejections_handle, rejections_shutdown_tx) =
         spawn_rejections_cleanup_task(pool.clone(), std::time::Duration::from_secs(3600), 7);
+    let (story_handle, story_shutdown_tx) =
+        story_halves::spawn_sweep_task(pool.clone(), story_halves, story_halves::SWEEP_INTERVAL);
+    let (story_check_handle, story_check_shutdown_tx) = story_halves::spawn_check_task(
+        story_halves::StoryChecks::new(state.clone()),
+        story_halves::CHECK_INTERVAL,
+    );
     let (tombstone_handle, tombstone_shutdown_tx) = spawn_tombstone_purge_task(
         pool,
         std::time::Duration::from_secs(3600),
@@ -211,6 +219,8 @@ where
     let _ = jti_shutdown_tx.send(true);
     let _ = rejections_shutdown_tx.send(true);
     let _ = tombstone_shutdown_tx.send(true);
+    let _ = story_shutdown_tx.send(true);
+    let _ = story_check_shutdown_tx.send(true);
     if let Some((_, sender)) = &identity_task {
         let _ = sender.send(true);
     }
@@ -221,6 +231,8 @@ where
     let jti_res = jti_handle.await;
     let rejections_res = rejections_handle.await;
     let tombstone_res = tombstone_handle.await;
+    let story_res = story_handle.await;
+    let story_check_res = story_check_handle.await;
     if let Some((handle, _)) = identity_task {
         handle.await?;
     }
@@ -233,28 +245,38 @@ where
         jti_res,
         rejections_res,
         tombstone_res,
+        story_res,
+        story_check_res,
     ) {
-        (Err(server_err), _, _, _, _) => {
+        (Err(server_err), _, _, _, _, _, _) => {
             tracing::error!(server_err = %server_err, "Server failed during execution");
             Err(server_err.into())
         }
-        (Ok(()), Err(join_err), _, _, _) => {
+        (Ok(()), Err(join_err), _, _, _, _, _) => {
             tracing::error!(join_err = %join_err, "Sweep task panicked or join failed");
             Err(join_err.into())
         }
-        (Ok(()), _, Err(join_err), _, _) => {
+        (Ok(()), _, Err(join_err), _, _, _, _) => {
             tracing::error!(join_err = %join_err, "JTI cleanup task panicked or join failed");
             Err(join_err.into())
         }
-        (Ok(()), _, _, Err(join_err), _) => {
+        (Ok(()), _, _, Err(join_err), _, _, _) => {
             tracing::error!(join_err = %join_err, "Rejections cleanup task panicked or join failed");
             Err(join_err.into())
         }
-        (Ok(()), _, _, _, Err(join_err)) => {
+        (Ok(()), _, _, _, Err(join_err), _, _) => {
             tracing::error!(join_err = %join_err, "Tombstone purge task panicked or join failed");
             Err(join_err.into())
         }
-        (Ok(()), Ok(()), Ok(()), Ok(()), Ok(())) => Ok(()),
+        (Ok(()), _, _, _, _, Err(join_err), _) => {
+            tracing::error!(join_err = %join_err, "Story half sweep panicked or join failed");
+            Err(join_err.into())
+        }
+        (Ok(()), _, _, _, _, _, Err(join_err)) => {
+            tracing::error!(join_err = %join_err, "Story check panicked or join failed");
+            Err(join_err.into())
+        }
+        (Ok(()), Ok(()), Ok(()), Ok(()), Ok(()), Ok(()), Ok(())) => Ok(()),
     }
 }
 

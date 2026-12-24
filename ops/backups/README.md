@@ -16,6 +16,7 @@ host that has a PostgreSQL cluster: it finds the databases by itself.
 | Nest gateway (`nest/catbird`, api.catbird.blue) | PostgreSQL, push database (`CATBIRD__PUSH__DATABASE_URL`): devices, push gateway keys, preferences, activity subscriptions, thread mutes, push queue | Yes | Nightly dump |
 | Nest gateway | Redis: OAuth sessions and sign-in flow state only, encrypted, 30-day TTL | Tokens only | **Not backed up**, on purpose (below) |
 | Circle AppView (`nest/circle-appview`, circles.catbird.blue) | PostgreSQL `circle_appview`: circles, member cache, posts, notifications, reports, sealed OAuth sessions. Media is proxied, not stored | Yes | Nightly dump |
+| Circle AppView | The service's halves of story keys (`CIRCLE_STORY_HALVES_DIR`), if set | Keys | **Never back up**, and never add to `BACKUP_EXTRA_DIRS`: stories end for good because no copy of these files exists |
 | Chat delivery service (`mls-ds`, chat.catbird.blue) | PostgreSQL `catbird`: conversations, members, devices, key packages, ciphertext queues, sealed recovery shares | Yes | Nightly dump |
 | Chat delivery service | Recovery-share erasure journal (`LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE` and its segments) | Yes (erasure records) | Nightly copy, separate repository (below) |
 | Chat delivery service | Recovery-share KEK (`LABYRINTH_RECOVERY_SHARE_KEK_FILE`, 32 bytes), signing keys | Keys | **Not** in the bucket: keep in the password manager / Doppler (below) |

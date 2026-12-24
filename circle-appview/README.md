@@ -23,16 +23,19 @@ Standalone Rust/Axum AppView (`did:web:circles.catbird.blue#atproto_circles`) fo
 | `sync::spawn_revision_sweep_task` | `REGISTRATION_REAUTH_INTERVAL_SECS` (5 min) | Reauthorizes active Spaces, refreshes `circle_space_notify_tokens`, and catches up missed writer revisions. |
 | `spawn_jti_cleanup_task` | Every 60 s | Deletes expired service-auth / credential JTI replay nonces (`auth_jti_nonce`). |
 | `spawn_rejections_cleanup_task` | Hourly, 7-day retention | Prunes expired Circle validation rejection records. |
+| `story_halves::spawn_sweep_task` | At startup, then every 60 s | Destroys the service's halves of Circle stories: of ended stories within about a minute, even if the database fails while the service runs, and of deleted Circles and stories within a few minutes of this service learning of the deletion. The service gives out no half after its story ends, whether or not the file is gone yet. |
+| `story_halves::spawn_check_task` | At startup, then every 2 min | Asks each story owner's own server whether the story's record still exists (`com.atproto.space.getRecord`), and gives up the half of a deleted one. The check has credentials of its own, obtained with the owner's sign-in or, without one, any member's. It asks 32 owners at a time, for at most 30 s each and 2 min in all. Owners it didn't reach come first the next time. A shutdown waits up to 20 s for a credential that is being obtained. A story that was deleted before this service saw it can take about 20 minutes from when its half was stored, since its owner may only be late to publish it. A half stays until its story ends while no credential can be obtained, or the owner's server can't be reached or gives any answer but that the record or repository isn't there. That answer counts only if the owner's DID document, fetched anew, still names that server. |
 | `spawn_tombstone_purge_task` | Hourly, **30-day** `TOMBSTONE_RETENTION_DAYS` | Retains deleted Circle tombstones for 30 days (so returning offline devices receive `AccessRemoved` and purge local caches) before permanent removal (`NotFound`). |
 
 ## Configuration
 
 Copy `.env.example` to `.env` for local runs. Key settings (`src/config.rs`):
 
-- `DATABASE_URL`: PostgreSQL 16 connection URL (15 migrations under `migrations/`, `20260824000001_initial.sql` through `20261125000001_space_uri_at_space.sql`).
+- `DATABASE_URL`: PostgreSQL 16 connection URL (16 migrations under `migrations/`, `20260824000001_initial.sql` through `20261224000001_story_halves.sql`).
 - `SESSION_ENCRYPTION_KEY`: 32-byte hex key (`openssl rand -hex 32`) sealing stored OAuth session material.
 - `APPVIEW_BASE_URL`: Public HTTPS origin (loopback HTTP allowed only in local development) receiving `com.atproto.space.confirmRegistration` and `com.atproto.space.notifySpaceUpdate` callbacks.
 - `CIRCLE_IDENTITY_RELAY_URL`: Trusted `wss://` relay origin for `#identity` and `#account` lifecycle events (required for `/xrpc/*` serving readiness and `getCapabilities.enabled`).
+- `CIRCLE_STORY_HALVES_DIR` (optional): Private directory for the service's halves of story keys, one file each (`src/story_halves.rs`). **Never back it up**: a story ends for good because these files exist nowhere else. The service makes the directory (mode 0700) if it's missing, and won't start if another account can use it. See `.env.example` for where to put it. Unset, the service stores no halves. No route uses them yet.
 - `HOST` / `PORT`: Bind address for the Axum listener.
 
 ## Build & Test
