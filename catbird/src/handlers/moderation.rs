@@ -210,6 +210,17 @@ pub(crate) fn proxy_targets_catbird_labeler(state: &AppState, normalized_proxy: 
         .any(|gw_did| gw_did == did_part)
 }
 
+/// Whether the target is Catbird's own Ozone labeler, which may receive private reports.
+fn proxy_targets_catbird_ozone(state: &AppState, normalized_proxy: &str) -> bool {
+    match (
+        state.config.moderation.labeler_did.as_deref(),
+        normalized_proxy.split_once('#'),
+    ) {
+        (Some(ours), Some((did, "atproto_labeler"))) => !ours.is_empty() && did == ours,
+        _ => false,
+    }
+}
+
 fn is_valid_did_string(did: &str) -> bool {
     !did.is_empty()
         && did.len() <= MAX_ID_FIELD_BYTES
@@ -702,7 +713,10 @@ pub async fn create_report_with_components(
         }
     }
 
-    if is_private_catbird_moderation_payload(&body) {
+    let for_our_ozone = normalized_proxy
+        .as_deref()
+        .is_some_and(|target| proxy_targets_catbird_ozone(&state, target));
+    if !for_our_ozone && is_private_catbird_moderation_payload(&body) {
         return Err(AppError::BadRequest(
             "Private Catbird Circle and encrypted chat reports must target Catbird moderation"
                 .into(),
@@ -812,10 +826,13 @@ mod tests {
         format!("{signing_input}.{sig_b64}")
     }
 
+    const OZONE_DID: &str = "did:plc:ozoneaaa2222bbbb3333cccc";
+
     async fn build_test_state(pds_url: &str) -> (Arc<AppState>, CatbirdSession, SessionDpopData) {
         let mut config = AppConfig::test_default();
         config.server.base_url = "https://api.catbird.blue".to_string();
         config.mls.gateway_did = Some("did:web:api.catbird.blue".to_string());
+        config.moderation.labeler_did = Some(OZONE_DID.to_string());
 
         let http_client = build_hardened_http_client().unwrap();
         let raw_http_client = build_hardened_raw_http_client().unwrap();
@@ -1096,6 +1113,69 @@ mod tests {
         }))
         .unwrap();
         assert!(is_private_catbird_moderation_payload(&partridge_subject));
+    }
+
+    #[tokio::test]
+    async fn private_reports_reach_the_configured_catbird_labeler() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let target = format!("{OZONE_DID}#atproto_labeler");
+        let pds = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.moderation.createReport"))
+            .and(header("atproto-proxy", target.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 7 })))
+            .expect(2)
+            .mount(&pds)
+            .await;
+
+        let circle = json!({
+            "reasonType": "com.atproto.moderation.defs#reasonSpam",
+            "reason": "Catbird Circle report. Circle: a-circle",
+            "subject": {
+                "$type": "com.atproto.repo.strongRef",
+                "uri": "at://did:plc:authorbbbb2222cccc333344/blue.catbird.circle.post/3lxyz123",
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            }
+        });
+        let chat = json!({
+            "reasonType": "com.atproto.moderation.defs#reasonSpam",
+            "reason": "Catbird encrypted chat report",
+            "subject": {
+                "$type": "chat.bsky.convo.defs#messageRef",
+                "did": "did:plc:authorbbbb2222cccc333344",
+                "convoId": "convo-1",
+                "messageId": "message-1"
+            }
+        });
+
+        for report in [circle, chat] {
+            let body = Bytes::from(serde_json::to_vec(&report).unwrap());
+            assert!(is_private_catbird_moderation_payload(&body));
+
+            let (state, session, dpop) = build_test_state(&pds.uri()).await;
+            let store = Arc::new(InMemoryReportStore::default());
+            let mut headers = HeaderMap::new();
+            headers.insert("atproto-proxy", HeaderValue::from_str(&target).unwrap());
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+
+            let resp = create_report_with_components(
+                state,
+                None,
+                None,
+                headers,
+                body,
+                Some(store.clone()),
+                Some((session, dpop)),
+                None,
+                None,
+            )
+            .await
+            .expect("a private report for the configured labeler is forwarded");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(store.rows.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
