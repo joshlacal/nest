@@ -181,8 +181,9 @@ pub async fn run_server_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let state = AppState::new(config.clone(), pool.clone());
+    let mut state = AppState::new(config.clone(), pool.clone());
     let story_halves = story_halves::StoryHalves::from_env(pool.clone())?;
+    state.story_halves = story_halves.clone();
     let app = routes::create_router(state.clone());
     let addr: std::net::SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;

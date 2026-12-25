@@ -27,8 +27,16 @@ pub trait SpaceRefParams {
 mod space_ref_params {
     use super::SpaceRefParams;
     use petrel_catbird::generated::blue::catbird::circle::{
-        get_feed, get_keys, get_post_thread, list_circles, list_notifications,
+        get_feed, get_keys, get_post_thread, get_story_half, list_circles, list_notifications,
+        list_stories,
     };
+
+    impl SpaceRefParams for get_story_half::Parameters {
+        const SPACE_REF_PARAMS: &'static [&'static str] = &["space"];
+    }
+    impl SpaceRefParams for list_stories::Parameters {
+        const SPACE_REF_PARAMS: &'static [&'static str] = &["space"];
+    }
 
     impl SpaceRefParams for get_feed::Parameters {
         const SPACE_REF_PARAMS: &'static [&'static str] = &["space"];

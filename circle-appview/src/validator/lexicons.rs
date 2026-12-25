@@ -18,6 +18,9 @@ const OVERLAY_LEXICONS: &[&str] = &[
     include_str!(
         "../../../../PetrelCatbird/lexicons/blue/catbird/circle/blue.catbird.circle.post.json"
     ),
+    include_str!(
+        "../../../../PetrelCatbird/lexicons/blue/catbird/circle/blue.catbird.circle.story.json"
+    ),
     include_str!("../../../../PetrelCatbird/lexicons/blue/catbird/partridge/blue.catbird.partridge.mek.json"),
     include_str!("../../../../PetrelCatbird/lexicons/blue/catbird/partridge/blue.catbird.partridge.defs.json"),
 ];
@@ -77,6 +80,7 @@ mod tests {
             "app.bsky.feed.like",
             "blue.catbird.circle.key",
             "blue.catbird.circle.post",
+            "blue.catbird.circle.story",
             "blue.catbird.partridge.mek",
         ] {
             assert!(catalog.document(nsid).is_some(), "{nsid}");

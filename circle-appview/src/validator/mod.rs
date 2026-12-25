@@ -12,6 +12,8 @@ pub const ENCRYPTED_SPACE_TYPE: &str = "blue.catbird.circle.encrypted";
 
 mod encrypted;
 mod lexicons;
+mod story;
+use crate::story_halves::STORY_COLLECTION;
 use encrypted::{validate_envelope_post, validate_key_record};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ pub enum InvalidRecord {
     EncryptedInPlaintextSpace,
     #[error("Key records must be authored by the Space owner")]
     KeyRecordAuthor,
+    #[error("Stories must be authored by the Space owner")]
+    StoryAuthor,
     #[error("Key version {got} is not monotone (latest is {latest})")]
     KeyVersionNotMonotone { got: i64, latest: i64 },
     #[error("Key record recipient count {0} is not an allowed bucket size")]
@@ -65,6 +69,7 @@ impl InvalidRecord {
             Self::PlaintextInEncryptedSpace => "plaintext_in_encrypted_space",
             Self::EncryptedInPlaintextSpace => "encrypted_in_plaintext_space",
             Self::KeyRecordAuthor => "key_record_author",
+            Self::StoryAuthor => "story_author",
             Self::KeyVersionNotMonotone { .. } => "key_version_not_monotone",
             Self::RecipientCountNotBucket(_) => "recipient_count_not_bucket",
             Self::KeyVersionAheadOfKeys { .. } => "key_version_ahead_of_keys",
@@ -409,6 +414,11 @@ pub fn validate_record(
     if candidate.collection == "blue.catbird.circle.key" {
         encrypted::precheck_recipients(&candidate.value)?;
     }
+    if candidate.collection == STORY_COLLECTION {
+        if let Some(sealed) = candidate.value.get("sealed") {
+            encrypted::precheck_recipients(sealed)?;
+        }
+    }
 
     // 1. Reject any floats or malformed JSON via IPLD converter
     crate::commit::json_to_ipld(&candidate.value)
@@ -432,6 +442,7 @@ pub fn validate_record(
     match candidate.collection.as_str() {
         "blue.catbird.circle.key" => validate_key_record(candidate, policy, norm_value),
         "blue.catbird.circle.post" => validate_envelope_post(candidate, policy, norm_value),
+        STORY_COLLECTION => story::validate_story_record(candidate, policy, norm_value),
         "app.bsky.feed.post" => {
             if policy.is_encrypted_space() {
                 return Err(InvalidRecord::PlaintextInEncryptedSpace);

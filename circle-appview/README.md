@@ -20,7 +20,7 @@ Standalone Rust/Axum AppView (`did:web:circles.catbird.blue#atproto_circles`) fo
 | Task | Interval / Window | Purpose |
 |---|---|---|
 | `identity_events::spawn` | Continuous `wss://` consumer + 60 s unconfirmed re-check | Confirms `#identity` / `#account` status against current PDSes under a PostgreSQL advisory lock. |
-| `sync::spawn_revision_sweep_task` | `REGISTRATION_REAUTH_INTERVAL_SECS` (5 min) | Reauthorizes active Spaces, refreshes `circle_space_notify_tokens`, and catches up missed writer revisions. |
+| `sync::spawn_revision_sweep_task` | `REGISTRATION_REAUTH_INTERVAL_SECS` (5 min) | Reauthorizes active Spaces, refreshes `circle_space_notify_tokens`, and catches up missed writer revisions. It then reads a few writing members' repos directly, because a member's server need not tell the Space host about a reply or like. |
 | `spawn_jti_cleanup_task` | Every 60 s | Deletes expired service-auth / credential JTI replay nonces (`auth_jti_nonce`). |
 | `spawn_rejections_cleanup_task` | Hourly, 7-day retention | Prunes expired Circle validation rejection records. |
 | `story_halves::spawn_sweep_task` | At startup, then every 60 s | Destroys the service's halves of Circle stories: of ended stories within about a minute, even if the database fails while the service runs, and of deleted Circles and stories within a few minutes of this service learning of the deletion. The service gives out no half after its story ends, whether or not the file is gone yet. |
@@ -35,8 +35,21 @@ Copy `.env.example` to `.env` for local runs. Key settings (`src/config.rs`):
 - `SESSION_ENCRYPTION_KEY`: 32-byte hex key (`openssl rand -hex 32`) sealing stored OAuth session material.
 - `APPVIEW_BASE_URL`: Public HTTPS origin (loopback HTTP allowed only in local development) receiving `com.atproto.space.confirmRegistration` and `com.atproto.space.notifySpaceUpdate` callbacks.
 - `CIRCLE_IDENTITY_RELAY_URL`: Trusted `wss://` relay origin for `#identity` and `#account` lifecycle events (required for `/xrpc/*` serving readiness and `getCapabilities.enabled`).
-- `CIRCLE_STORY_HALVES_DIR` (optional): Private directory for the service's halves of story keys, one file each (`src/story_halves.rs`). **Never back it up**: a story ends for good because these files exist nowhere else. The service makes the directory (mode 0700) if it's missing, and won't start if another account can use it. See `.env.example` for where to put it. Unset, the service stores no halves. No route uses them yet.
+- `CIRCLE_STORY_HALVES_DIR` (optional): Private directory for the service's halves of story keys, one file each (`src/story_halves.rs`). **Never back it up**: a story ends for good because these files exist nowhere else. The service makes the directory (mode 0700) if it's missing, and won't start if another account can use it. See `.env.example` for where to put it. Unset, the service stores no halves and stories are off.
 - `HOST` / `PORT`: Bind address for the Axum listener.
+
+## Circle stories
+
+A story is one `blue.catbird.circle.story` record in the repository of an encrypted Circle's owner: a picture that ends at most 24 hours after it was posted. Its key is split, and this service holds one half. Its address on these routes is `at://<owner>/blue.catbird.circle.story/<rkey>`.
+
+| Route | Who | What it does |
+|---|---|---|
+| `putStoryHalf` | Owner | Stores the half before the record is written. Sending the same request again is safe. |
+| `getStoryHalf` | Current members | Returns the half of a running story, with `Cache-Control: no-store, private`. |
+| `endStory` | Owner | Destroys the half. |
+| `listStories` | Current members | Running stories, oldest first within a Circle, in pages of at most 50 entries and about 8 MiB. |
+
+`CIRCLE_STORY_HALVES_DIR` is the single switch: unset, these routes answer `UnsupportedPDS` and `getCapabilities.supportsStories` is false. A sync that sees a story's record deleted destroys its half. While `supportsImages` is false, `getMedia` serves only the picture of a listed story.
 
 ## Build & Test
 

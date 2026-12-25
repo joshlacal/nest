@@ -289,6 +289,7 @@ async fn setup_privacy_test(pool: PgPool) -> PrivacyTestSetup {
         profile_hydrator: profile_hydrator.clone(),
         oauth_service,
         push_client: None,
+        story_halves: None,
     };
     let alice_session = circle_appview::oauth::UserOAuthSession {
         user_did: ALICE_DID.to_string(),

@@ -4121,3 +4121,422 @@ async fn sweep_resumes_a_budget_cut_listing_from_its_last_processed_space_rev(po
         "resume after the last processed spaceRev, then start over once finished"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Member repos that the Space host never heard about
+// ---------------------------------------------------------------------------------------
+
+/// Add a writing member whose server is reachable through the mock.
+async fn add_writer(setup: &SyncTestSetup, did: &str) {
+    support::healthy_identity_fixture(&setup.state.db, &[did]).await;
+    register_did_doc(
+        &setup.state.did_resolver,
+        did,
+        &SigningKey::random(&mut OsRng),
+        Some(vec![DidService {
+            id: "#atproto_pds".into(),
+            r#type: "AtprotoPersonalDataServer".into(),
+            service_endpoint: "https://pds.member.blue".into(),
+        }]),
+    );
+    sqlx::query(
+        "INSERT INTO circle_member_cache (space_uri, member_did, cached_at) VALUES ($1, $2, now()) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(SPACE_URI)
+    .bind(did)
+    .execute(&setup.state.db)
+    .await
+    .unwrap();
+}
+
+/// Have `did`'s server hold exactly `records`, given as (rkey, record).
+/// Returns the set hash.
+fn serve_repo(setup: &SyncTestSetup, did: &str, records: &[(&str, serde_json::Value)]) -> [u8; 32] {
+    let rev = "3l7pollreva22";
+    let mut lthash = LtHash::new();
+    let ops = records
+        .iter()
+        .map(|(rkey, record)| {
+            let collection = record["$type"].as_str().unwrap();
+            let cid = compute_dagcbor_cid(record).unwrap();
+            lthash.add(collection, rkey, &cid);
+            petrel_api::generated::com::atproto::space::list_repo_ops::OpEntry {
+                cid: Some(Cid::parse(cid).unwrap()),
+                collection: Nsid::parse(collection).unwrap(),
+                prev: None,
+                rev: Tid::parse(rev).unwrap(),
+                rkey: RecordKey::parse(*rkey).unwrap(),
+                value: Some(serde_json::from_value(record.clone()).unwrap()),
+                extra_data: None,
+            }
+        })
+        .collect();
+    setup.mock_transport.set_list_repo_ops_response(
+        &format!("{SPACE_URI}:{did}"),
+        petrel_api::generated::com::atproto::space::list_repo_ops::Output {
+            commit: fixture_commit(SPACE_URI, did, rev, lthash.as_bytes()),
+            cursor: None,
+            ops,
+        },
+    );
+    lthash.digest()
+}
+
+fn post_record(created_at: chrono::DateTime<Utc>) -> serde_json::Value {
+    json!({
+        "$type": "app.bsky.feed.post",
+        "text": "a post",
+        "createdAt": created_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
+fn reply_record(
+    parent: (&str, &str, &serde_json::Value),
+    root: (&str, &str, &serde_json::Value),
+    created_at: chrono::DateTime<Utc>,
+) -> serde_json::Value {
+    let reference = |(did, rkey, record): (&str, &str, &serde_json::Value)| {
+        json!({
+            "uri": format!("{SPACE_URI}/{did}/app.bsky.feed.post/{rkey}"),
+            "cid": compute_dagcbor_cid(record).unwrap(),
+        })
+    };
+    let mut record = post_record(created_at);
+    record["reply"] = json!({ "parent": reference(parent), "root": reference(root) });
+    record
+}
+
+/// The Space host lists only the owner's post.
+fn serve_owner_only(setup: &SyncTestSetup) -> serde_json::Value {
+    let post = post_record(Utc::now());
+    let digest = serve_repo(setup, OWNER_DID, &[("3l7ownerpost2", post.clone())]);
+    setup.mock_transport.set_list_writers_response(
+        SPACE_URI,
+        ListWritersOutput {
+            cursor: None,
+            repos: vec![WriterUpdate::RepoWrite(RepoWrite {
+                repo: OWNER_DID.into(),
+                repo_rev: "3l7pollreva22".into(),
+                data: bytes::Bytes::copy_from_slice(&digest),
+                space_rev: "3l7spacerev2a".into(),
+                prev_space_rev: None,
+            })],
+        },
+    );
+    post
+}
+
+async fn indexed_authors(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT author_did FROM circle_records WHERE deleted_at IS NULL ORDER BY author_did, rkey",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn polled_repos(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM circle_repo_sync_state WHERE author_did <> $1")
+        .bind(OWNER_DID)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_reply_the_space_host_never_heard_of_arrives_and_old_ones_stay_quiet(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    let owner_post = serve_owner_only(&setup);
+    let parent = (OWNER_DID, "3l7ownerpost2", &owner_post);
+    let new = reply_record(parent, parent, Utc::now());
+    let old = reply_record(parent, parent, Utc::now() - chrono::Duration::days(3));
+    let digest = serve_repo(
+        &setup,
+        BOB_DID,
+        &[("3l7bobnewrep2", new), ("3l7boboldrep2", old)],
+    );
+
+    let summary = sweep_once(&setup.state).await.unwrap();
+    assert_eq!(summary.repos_checked, 1);
+    assert_eq!((summary.members_polled, summary.members_failed), (1, 0));
+    assert_eq!(
+        indexed_authors(&pool).await,
+        vec![OWNER_DID, BOB_DID, BOB_DID]
+    );
+    let notified: Vec<String> = sqlx::query_scalar("SELECT source_uri FROM circle_notifications")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        notified,
+        vec![format!(
+            "{SPACE_URI}/{BOB_DID}/app.bsky.feed.post/3l7bobnewrep2"
+        )]
+    );
+
+    // The host now lists Bob as of an earlier write than the one already read.
+    setup.mock_transport.set_list_writers_response(
+        SPACE_URI,
+        ListWritersOutput {
+            cursor: None,
+            repos: vec![WriterUpdate::RepoWrite(RepoWrite {
+                repo: BOB_DID.into(),
+                repo_rev: "3l7pollreva21".into(),
+                data: bytes::Bytes::copy_from_slice(&[0x11; 32]),
+                space_rev: "3l7spacerev3a".into(),
+                prev_space_rev: None,
+            })],
+        },
+    );
+    assert_ne!(digest, [0x11; 32]);
+    let summary = sweep_once(&setup.state).await.unwrap();
+    assert_eq!(summary.repos_failed, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_reply_to_a_member_polled_later_is_not_lost(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    add_writer(&setup, DAVE_DID).await;
+    let owner_post = serve_owner_only(&setup);
+    let root = (OWNER_DID, "3l7ownerpost2", &owner_post);
+    let daves = reply_record(root, root, Utc::now());
+    let bobs = reply_record((DAVE_DID, "3l7davereply2", &daves), root, Utc::now());
+    // Bob sorts first, so his reply is read before the one it answers.
+    serve_repo(&setup, BOB_DID, &[("3l7bobnewrep2", bobs)]);
+    serve_repo(&setup, DAVE_DID, &[("3l7davereply2", daves)]);
+
+    let summary = sweep_once(&setup.state).await.unwrap();
+    assert_eq!((summary.members_polled, summary.members_failed), (2, 0));
+    assert_eq!(
+        indexed_authors(&pool).await,
+        vec![OWNER_DID, BOB_DID, DAVE_DID]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_reply_to_a_member_in_a_later_poll_batch_is_kept(pool: PgPool) {
+    use circle_appview::sync::MAX_MEMBER_POLLS_PER_SPACE;
+    let setup = setup_sync_test(pool.clone()).await;
+    let owner_post = serve_owner_only(&setup);
+    let root = (OWNER_DID, "3l7ownerpost2", &owner_post);
+    let last = format!("did:plc:poll-{:02}", MAX_MEMBER_POLLS_PER_SPACE);
+    for i in 0..=MAX_MEMBER_POLLS_PER_SPACE {
+        add_writer(&setup, &format!("did:plc:poll-{i:02}")).await;
+    }
+    let target = reply_record(root, root, Utc::now());
+    let bobs = reply_record((&last, "3l7lastreply2", &target), root, Utc::now());
+    serve_repo(&setup, BOB_DID, &[("3l7bobnewrep2", bobs)]);
+    serve_repo(&setup, &last, &[("3l7lastreply2", target)]);
+
+    sweep_once(&setup.state).await.unwrap();
+
+    assert_eq!(
+        indexed_authors(&pool).await,
+        vec![OWNER_DID, BOB_DID, &last]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_listed_reply_to_a_member_the_host_never_heard_of_is_kept(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    add_writer(&setup, DAVE_DID).await;
+    let owner_post = serve_owner_only(&setup);
+    let root = (OWNER_DID, "3l7ownerpost2", &owner_post);
+    let daves = reply_record(root, root, Utc::now());
+    let bobs = reply_record((DAVE_DID, "3l7davereply2", &daves), root, Utc::now());
+    let digest = serve_repo(&setup, BOB_DID, &[("3l7bobnewrep2", bobs)]);
+    serve_repo(&setup, DAVE_DID, &[("3l7davereply2", daves)]);
+    setup.mock_transport.set_list_writers_response(
+        SPACE_URI,
+        ListWritersOutput {
+            cursor: None,
+            repos: vec![WriterUpdate::RepoWrite(RepoWrite {
+                repo: BOB_DID.into(),
+                repo_rev: "3l7pollreva22".into(),
+                data: bytes::Bytes::copy_from_slice(&digest),
+                space_rev: "3l7spacerev2a".into(),
+                prev_space_rev: None,
+            })],
+        },
+    );
+
+    sweep_once(&setup.state).await.unwrap();
+
+    assert!(indexed_authors(&pool).await.contains(&BOB_DID.to_string()));
+}
+
+/// Two members who answer each other before either repo was read.
+#[sqlx::test(migrations = "./migrations")]
+async fn members_who_answer_each_other_both_arrive(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    add_writer(&setup, DAVE_DID).await;
+    let owner_post = serve_owner_only(&setup);
+    let root = (OWNER_DID, "3l7ownerpost2", &owner_post);
+    let first = reply_record(root, root, Utc::now());
+    let answer = reply_record((BOB_DID, "3l7bobfirst22", &first), root, Utc::now());
+    let again = reply_record((DAVE_DID, "3l7daveanswr2", &answer), root, Utc::now());
+    serve_repo(
+        &setup,
+        BOB_DID,
+        &[("3l7bobfirst22", first), ("3l7bobagain22", again)],
+    );
+    serve_repo(&setup, DAVE_DID, &[("3l7daveanswr2", answer)]);
+
+    // The mock answers a second read with the same ops, so forget nothing between
+    // sweeps that a real server would.
+    sweep_once(&setup.state).await.unwrap();
+    sweep_once(&setup.state).await.unwrap();
+
+    assert_eq!(
+        indexed_authors(&pool).await,
+        vec![OWNER_DID, BOB_DID, BOB_DID, DAVE_DID]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_member_poll_takes_turns_and_wraps_round(pool: PgPool) {
+    use circle_appview::sync::MAX_MEMBER_POLLS_PER_SPACE;
+    let setup = setup_sync_test(pool.clone()).await;
+    serve_owner_only(&setup);
+    let mut members = vec![BOB_DID.to_string()];
+    members.extend((0..MAX_MEMBER_POLLS_PER_SPACE + 4).map(|i| format!("did:plc:poll-{i:02}")));
+    for did in &members {
+        add_writer(&setup, did).await;
+        serve_repo(&setup, did, &[]);
+    }
+
+    let first = sweep_once(&setup.state).await.unwrap();
+    assert_eq!(first.members_polled, MAX_MEMBER_POLLS_PER_SPACE);
+    assert_eq!(polled_repos(&pool).await, MAX_MEMBER_POLLS_PER_SPACE as i64);
+
+    let second = sweep_once(&setup.state).await.unwrap();
+    assert_eq!(second.members_polled, MAX_MEMBER_POLLS_PER_SPACE);
+    assert_eq!(polled_repos(&pool).await, members.len() as i64);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_member_server_that_never_answers_holds_nobody_else_up(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    add_writer(&setup, DAVE_DID).await;
+    serve_owner_only(&setup);
+    setup
+        .mock_transport
+        .stall_list_repo_ops(&format!("{SPACE_URI}:{BOB_DID}"));
+    serve_repo(&setup, DAVE_DID, &[]);
+
+    let summary = sweep_once(&setup.state).await.unwrap();
+    assert_eq!((summary.members_polled, summary.members_failed), (1, 1));
+    assert_eq!(summary.repos_failed, 0);
+    assert_eq!(indexed_authors(&pool).await, vec![OWNER_DID]);
+    assert_eq!(polled_repos(&pool).await, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_removed_member_is_not_polled(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    add_writer(&setup, DAVE_DID).await;
+    serve_owner_only(&setup);
+    serve_repo(&setup, BOB_DID, &[]);
+    serve_repo(&setup, DAVE_DID, &[]);
+    setup.mock_transport.set_space_config(
+        SPACE_URI,
+        SpaceConfig {
+            authority: OWNER_DID.into(),
+            space_type: "blue.catbird.circle".into(),
+            skey: "3l7syncaaaaaa".into(),
+            app_access: SpaceAppAccess::AllowList(vec![setup
+                .state
+                .oauth_service
+                .client_id
+                .clone()]),
+            read_policy: SpacePolicy::MemberList,
+            write_policy: SpacePolicy::MemberList,
+            user_policy: None,
+            name: Some("Test Circle".into()),
+            description: None,
+        },
+    );
+    setup
+        .mock_transport
+        .set_space_members(SPACE_URI, vec![OWNER_DID.into(), DAVE_DID.into()]);
+    // Bob has been removed, which the cached list does not show yet.
+    sqlx::query(
+        "UPDATE circle_member_cache_meta SET last_refreshed_at = now() - INTERVAL '10 minutes'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let summary = sweep_once(&setup.state).await.unwrap();
+    assert_eq!((summary.members_polled, summary.members_failed), (1, 0));
+    let polled: Vec<String> =
+        sqlx::query_scalar("SELECT author_did FROM circle_repo_sync_state ORDER BY author_did")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(polled, vec![OWNER_DID, DAVE_DID]);
+}
+
+/// Likes of posts that do not exist, under more members than one might expect.
+#[sqlx::test(migrations = "./migrations")]
+async fn targets_that_never_resolve_do_not_keep_a_repo_from_advancing(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    let mut likes = Vec::new();
+    for i in 0..9 {
+        let did = format!("did:plc:gone-{i}");
+        add_writer(&setup, &did).await;
+        serve_repo(&setup, &did, &[]);
+        let like = json!({
+            "$type": "app.bsky.feed.like",
+            "subject": {
+                "uri": format!("{SPACE_URI}/{did}/app.bsky.feed.post/3l7nothing222"),
+                "cid": OWNER_POST_CID,
+            },
+            "createdAt": "2026-09-01T00:00:00.000Z",
+        });
+        likes.push((format!("3l7gonelike{i}22"), like));
+    }
+    let records: Vec<(&str, serde_json::Value)> = likes
+        .iter()
+        .map(|(rkey, like)| (rkey.as_str(), like.clone()))
+        .collect();
+    serve_repo(&setup, BOB_DID, &records);
+
+    SyncEngine::new(&setup.state)
+        .sync_repo(SPACE_URI, BOB_DID)
+        .await
+        .unwrap();
+
+    let advanced: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM circle_repo_sync_state WHERE author_did = $1")
+            .bind(BOB_DID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(advanced, 1);
+}
+
+/// One server that never answers costs only the records that answer its repo.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_hung_target_does_not_cost_the_poll_the_whole_repo(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    add_writer(&setup, DAVE_DID).await;
+    let owner_post = serve_owner_only(&setup);
+    let root = (OWNER_DID, "3l7ownerpost2", &owner_post);
+    let fine = reply_record(root, root, Utc::now());
+    let missing = post_record(Utc::now());
+    let toward_dave = reply_record((DAVE_DID, "3l7davegone22", &missing), root, Utc::now());
+    serve_repo(
+        &setup,
+        BOB_DID,
+        &[("3l7bobfine222", fine), ("3l7bobtodave2", toward_dave)],
+    );
+    setup
+        .mock_transport
+        .stall_list_repo_ops(&format!("{SPACE_URI}:{DAVE_DID}"));
+
+    sweep_once(&setup.state).await.unwrap();
+
+    assert_eq!(indexed_authors(&pool).await, vec![OWNER_DID, BOB_DID]);
+}

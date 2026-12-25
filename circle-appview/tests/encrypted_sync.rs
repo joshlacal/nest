@@ -585,3 +585,33 @@ async fn full_recovery_accepts_keys_listed_out_of_order(pool: PgPool) {
     let latest = latest_key_version(&pool, SPACE_URI).await.unwrap();
     assert_eq!(latest.map(|(v, _)| v), Some(2));
 }
+
+/// The member repo may be read before the rotated key of the owner is indexed.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_reply_ahead_of_the_indexed_keys_reads_the_owner_first(pool: PgPool) {
+    let setup = setup(&pool).await;
+    let post = envelope(1);
+    let owner = [
+        (KEY, "3l7keyaaaaaa1", key_record(1)),
+        (POST, "3l7ownerpost2", post.clone()),
+    ];
+    serve_ops(&setup, OWNER_DID, &owner);
+    sync(&setup, OWNER_DID).await;
+    sqlx::query("DELETE FROM circle_repo_sync_state")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The owner rotates, which this server has yet to read.
+    let [first_key, first_post] = owner;
+    let rotated = [first_key, first_post, (KEY, "3l7keyaaaaaa2", key_record(2))];
+    serve_ops(&setup, OWNER_DID, &rotated);
+    let parent = record_uri(OWNER_DID, POST, "3l7ownerpost2");
+    let reply = envelope_reply(2, &parent, &cid_of(&post));
+    serve_ops(&setup, BOB_DID, &[(POST, "3l7bobreply22", reply)]);
+
+    let result = sync(&setup, BOB_DID).await;
+
+    assert_eq!((result.records_accepted, result.records_rejected), (1, 0));
+    let uri = record_uri(BOB_DID, POST, "3l7bobreply22");
+    assert_eq!(record_row(&pool, &uri).await.0, Some(2));
+}

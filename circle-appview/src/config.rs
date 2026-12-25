@@ -281,6 +281,8 @@ pub struct AppState {
     pub profile_hydrator: Arc<crate::hydration::ProfileHydrator>,
     pub oauth_service: Arc<OAuthService>,
     pub push_client: Option<Arc<crate::push::CirclePushClient>>,
+    /// `None` when no directory is configured: stories are then off.
+    pub story_halves: Option<crate::story_halves::StoryHalves>,
 }
 
 impl AppState {
@@ -375,6 +377,7 @@ impl AppState {
             profile_hydrator,
             oauth_service,
             push_client,
+            story_halves: None,
         }
     }
     pub fn with_did_resolver(config: Config, db: PgPool, did_resolver: Arc<DidResolver>) -> Self {

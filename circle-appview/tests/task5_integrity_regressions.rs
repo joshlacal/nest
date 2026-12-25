@@ -198,6 +198,7 @@ async fn setup_test(pool: PgPool) -> TestSetup {
         profile_hydrator,
         oauth_service,
         push_client: None,
+        story_halves: None,
     };
 
     // Populate DIDs in resolver

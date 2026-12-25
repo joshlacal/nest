@@ -194,7 +194,8 @@ pub fn create_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/:lexicon",
             get(atproto::proxy_xrpc).post(atproto::proxy_xrpc),
         )
-        .layer(DefaultBodyLimit::max(11 * 1024 * 1024)) // 11 MB for blob uploads (10 MB + overhead)
+        // `proxy_xrpc` reads its body itself, up to `proxy_body_limit`.
+        .layer(DefaultBodyLimit::max(11 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             rate_limit_state.clone(),
             session_rate_limit,

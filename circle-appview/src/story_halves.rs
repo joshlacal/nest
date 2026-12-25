@@ -12,8 +12,6 @@
 //! The directory must never be backed up. The best place is a directory in
 //! memory (tmpfs), since overwriting a file on an SSD may leave the old bytes
 //! behind. A lost file ends its story early and does no other harm.
-//!
-//! No route uses this module yet.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -45,6 +43,9 @@ use crate::config::AppState;
 use crate::error::AppError;
 use crate::validator::ENCRYPTED_SPACE_TYPE;
 
+/// The collection of story records.
+pub const STORY_COLLECTION: &str = "blue.catbird.circle.story";
+
 /// Names the directory for the halves. Unset, no half can be stored.
 pub const DIR_VAR: &str = "CIRCLE_STORY_HALVES_DIR";
 
@@ -64,7 +65,7 @@ const STORE_TIMEOUT: Duration = Duration::from_secs(60);
 const STORE_GRACE: Duration = Duration::from_secs(120);
 
 /// The longest a story may last: 24 hours.
-const MAX_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const MAX_LIFETIME_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// How far a story's start may lie ahead of this server's clock.
 const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
@@ -334,6 +335,21 @@ impl StoryHalves {
         Ok(())
     }
 
+    /// Which of these halves are still there. A lost file ends its story early.
+    pub(crate) async fn held(
+        &self,
+        halves: Vec<(DateTime<Utc>, Uuid)>,
+    ) -> Result<Vec<bool>, AppError> {
+        let files = self.files.clone();
+        blocking(move || {
+            halves
+                .into_iter()
+                .map(|(ends_at, id)| files.path(ends_at, id).try_exists())
+                .collect()
+        })
+        .await
+    }
+
     /// `None` when the half was destroyed or lost.
     async fn read(&self, ends_at: DateTime<Utc>, file_id: Uuid) -> Result<Option<Half>, AppError> {
         let files = self.files.clone();
@@ -386,6 +402,26 @@ pub async fn delete_for_owner(db: &PgPool, owner: &str) -> sqlx::Result<()> {
          ) \
          DELETE FROM circle_story_halves h USING locked WHERE h.story_uri = locked.story_uri",
     )
+    .bind(owner)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Notes that a story's record was seen, so that its absence later means that
+/// it was deleted.
+pub(crate) async fn mark_published(
+    db: &PgPool,
+    owner: &str,
+    space_uri: &str,
+    story_uri: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE circle_story_halves SET published = true \
+         WHERE story_uri = $1 AND space_uri = $2 AND owner_did = $3 AND NOT published",
+    )
+    .bind(story_uri)
+    .bind(space_uri)
     .bind(owner)
     .execute(db)
     .await?;
@@ -1031,8 +1067,8 @@ fn validate(
         return Err(invalid("The story must be a record of the Circle's owner"));
     }
     let (starts, ends) = (
-        parse_time(&story.created_at)?,
-        parse_time(&story.expires_at)?,
+        story_time(&story.created_at)?,
+        story_time(&story.expires_at)?,
     );
     let (starts_ms, ends_ms) = (starts.timestamp_millis(), ends.timestamp_millis());
     if !(1..=MAX_LIFETIME_MS).contains(&(ends_ms - starts_ms)) {
@@ -1047,14 +1083,17 @@ fn validate(
     Ok(ends)
 }
 
+fn story_time(text: &str) -> Result<DateTime<Utc>, AppError> {
+    parse_time(text).ok_or_else(|| invalid("Story times must be UTC with milliseconds"))
+}
+
 /// Accepts the one spelling that a moment has in a story.
-fn parse_time(text: &str) -> Result<DateTime<Utc>, AppError> {
+pub(crate) fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text)
         .ok()
         // Through milliseconds, so that a leap second can't keep its spelling.
         .and_then(|time| DateTime::from_timestamp_millis(time.timestamp_millis()))
         .filter(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true) == text)
-        .ok_or_else(|| invalid("Story times must be UTC with milliseconds"))
 }
 
 /// Every field with its length in front, so no two lists read alike.
@@ -1345,7 +1384,7 @@ mod tests {
             "2026-02-30T12:00:00.000Z",
             "",
         ] {
-            assert!(parse_time(time).is_err(), "{time}");
+            assert!(parse_time(time).is_none(), "{time}");
         }
     }
 

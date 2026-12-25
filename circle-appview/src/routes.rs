@@ -99,6 +99,22 @@ pub fn create_router(state: AppState) -> Router {
             "/xrpc/blue.catbird.circle.activateCircle",
             post(activate_circle_handler),
         )
+        .route(
+            "/xrpc/blue.catbird.circle.putStoryHalf",
+            post(crate::handlers::stories::put_story_half_handler),
+        )
+        .route(
+            "/xrpc/blue.catbird.circle.getStoryHalf",
+            get(crate::handlers::stories::get_story_half_handler),
+        )
+        .route(
+            "/xrpc/blue.catbird.circle.endStory",
+            post(crate::handlers::stories::end_story_handler),
+        )
+        .route(
+            "/xrpc/blue.catbird.circle.listStories",
+            get(crate::handlers::stories::list_stories_handler),
+        )
         // Innermost: runs after `authenticate` has set the caller's DID.
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -217,6 +233,7 @@ async fn get_capabilities(State(state): State<AppState>) -> Json<GetCapabilities
         protocol_revision: CIRCLE_PROTOCOL_REVISION.into(),
         supports_images: crate::SUPPORTS_IMAGES,
         supports_encrypted_posts: Some(true),
+        supports_stories: Some(state.story_halves.is_some()),
     })
 }
 

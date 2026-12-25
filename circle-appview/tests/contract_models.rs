@@ -169,6 +169,7 @@ fn test_get_capabilities_output_contract() {
         protocol_revision: String::from("1f510f8e36a973f6fd055da349b586918805ae66"),
         supports_images: false,
         supports_encrypted_posts: None,
+        supports_stories: None,
     };
 
     let serialized = serde_json::to_value(&output).unwrap();
