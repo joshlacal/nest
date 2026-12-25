@@ -404,10 +404,10 @@ pub const MAX_AGGREGATE_PUBLIC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 /// Budget class distinguishing unauthenticated public flows from authenticated Space transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteBudget {
-    /// Unauthenticated public flows (OAuth metadata discovery, PAR, token exchange/refresh,
+    /// Unauthenticated public flows (OAuth metadata discovery, PAR, token exchange,
     /// DID resolution, JWKS) subject to the 16 MiB aggregate public memory budget (`MAX_AGGREGATE_PUBLIC_BYTES`).
     PublicFlow,
-    /// Authenticated Space-host transfers (CAR files, blobs, space RPC responses) bounded by
+    /// Authenticated transfers (CAR files, blobs, space RPC responses, refreshed tokens) bounded by
     /// their own per-response limits (e.g. 50 MiB CAR, 20 MiB blob) without consuming the public budget.
     AuthenticatedSpace,
 }
