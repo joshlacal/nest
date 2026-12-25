@@ -533,6 +533,7 @@ impl ThreeUserEnv {
             profile_hydrator: profile_hydrator.clone(),
             oauth_service,
             push_client: None,
+            story_halves: None,
         };
 
         // Register DID documents

@@ -1754,6 +1754,16 @@ async fn atomic_getdel(
 }
 
 const MAX_CIRCLE_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
+/// A story picture may be up to 20,000,000 bytes, which `getMedia` returns whole.
+const MAX_CIRCLE_MEDIA_SIZE: usize = 20 * 1024 * 1024;
+
+fn circle_response_limit(lexicon: &str) -> usize {
+    if lexicon == "blue.catbird.circle.getMedia" {
+        MAX_CIRCLE_MEDIA_SIZE
+    } else {
+        MAX_CIRCLE_RESPONSE_SIZE
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn proxy_circle_request(
@@ -1785,6 +1795,7 @@ async fn proxy_circle_request(
         request = request.body(body);
     }
 
+    let limit = circle_response_limit(lexicon);
     let response = request.send().await?;
     let status = response.status().as_u16();
     let mut headers = response.headers().clone();
@@ -1798,9 +1809,9 @@ async fn proxy_circle_request(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<usize>().ok())
     };
-    if content_length.is_some_and(|length| length > MAX_CIRCLE_RESPONSE_SIZE) {
+    if content_length.is_some_and(|length| length > limit) {
         return Err(AppError::ResponseTooLarge(
-            "Circle AppView response exceeds 10 MiB".into(),
+            "Circle AppView response is too large".into(),
         ));
     }
 
@@ -1824,9 +1835,9 @@ async fn proxy_circle_request(
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if bytes.len() + chunk.len() > MAX_CIRCLE_RESPONSE_SIZE {
+        if bytes.len() + chunk.len() > limit {
             return Err(AppError::ResponseTooLarge(
-                "Circle AppView response exceeds 10 MiB".into(),
+                "Circle AppView response is too large".into(),
             ));
         }
         if held_permit.is_none() && bytes.len() + chunk.len() > crate::services::STREAM_THRESHOLD {
@@ -3910,6 +3921,13 @@ mod tests {
 #[cfg(test)]
 mod query_logging_tests {
     use super::{query_param_names, should_log_xrpc_payload_metadata};
+
+    #[test]
+    fn only_circle_media_may_exceed_the_usual_response_size() {
+        let limit = super::circle_response_limit;
+        assert!(limit("blue.catbird.circle.getMedia") >= 20_000_000);
+        assert_eq!(limit("blue.catbird.circle.listStories"), 10 * 1024 * 1024);
+    }
 
     #[test]
     fn logs_parameter_names_but_never_values() {

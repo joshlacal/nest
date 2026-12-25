@@ -60,7 +60,17 @@ pub async fn get_media_handler(
     query: MediaQuery,
     State(state): State<AppState>,
 ) -> Result<Response, AppError> {
-    if !crate::SUPPORTS_IMAGES {
+    // The one exception while images are off: the picture of a listed story.
+    if !crate::SUPPORTS_IMAGES
+        && !crate::handlers::stories::is_story_picture(
+            &state,
+            &user.did,
+            query.space.as_str(),
+            query.did.as_str(),
+            &query.cid,
+        )
+        .await?
+    {
         return Err(AppError::Forbidden(
             "Circle images are not available on this protocol profile".into(),
         ));

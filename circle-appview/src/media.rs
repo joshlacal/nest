@@ -104,9 +104,10 @@ pub async fn get_media(
     // 4. Local active-accepted-record CID authorization before any Space media request.
     // Must match either exact record CID or an exact blob reference in record_json.
     // If unauthorized, unknown, or removed, return uniform 404 without hitting upstream.
-    let record_exists: Option<(String,)> = sqlx::query_as(
+    let record: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
         r#"
-        SELECT uri FROM circle_records
+        SELECT jsonb_path_query_first(record_json, '$.** ? (@.ref."$link" == $cid).size', jsonb_build_object('cid', $3))
+        FROM circle_records
         WHERE space_uri = $1
           AND author_did = $2
           AND deleted_at IS NULL
@@ -125,9 +126,16 @@ pub async fn get_media(
     .await
     .map_err(AppError::Database)?;
 
-    if record_exists.is_none() {
+    let Some((declared_size,)) = record else {
         return Err(AppError::NotFound("Not Found".into()));
-    }
+    };
+    // What the record says the blob weighs, so that small ones don't each hold
+    // the room of the largest. The fetch is cut off there.
+    let max_bytes = declared_size
+        .and_then(|size| size.as_u64())
+        .and_then(|size| usize::try_from(size).ok())
+        .filter(|size| *size > 0)
+        .map_or(MAX_MEDIA_BLOB_BYTES, |size| size.min(MAX_MEDIA_BLOB_BYTES));
 
     // Blobs of an encrypted Circle are ciphertext: never let an upstream media type
     // make a client treat them as renderable content.
@@ -157,15 +165,15 @@ pub async fn get_media(
             AppError::TooManyRequests("Aggregate concurrent media transfer limit reached".into())
         })?;
 
-    // Pre-reserve maximum blob byte budget before fetching to bound peak resident memory
-    let prev_bytes = ACTIVE_MEDIA_BYTES.fetch_add(MAX_MEDIA_BLOB_BYTES, Ordering::SeqCst);
-    if prev_bytes + MAX_MEDIA_BLOB_BYTES > MAX_AGGREGATE_MEDIA_BYTES {
-        ACTIVE_MEDIA_BYTES.fetch_sub(MAX_MEDIA_BLOB_BYTES, Ordering::SeqCst);
+    // Pre-reserve the blob's byte budget before fetching to bound peak resident memory
+    let prev_bytes = ACTIVE_MEDIA_BYTES.fetch_add(max_bytes, Ordering::SeqCst);
+    if prev_bytes + max_bytes > MAX_AGGREGATE_MEDIA_BYTES {
+        ACTIVE_MEDIA_BYTES.fetch_sub(max_bytes, Ordering::SeqCst);
         return Err(AppError::TooManyRequests(
             "Aggregate active media byte budget exceeded".into(),
         ));
     }
-    let mut byte_guard = MediaByteGuard(MAX_MEDIA_BLOB_BYTES);
+    let mut byte_guard = MediaByteGuard(max_bytes);
 
     // 7. Resolve exact author #atproto_pds endpoint
     let author_doc = match state.did_resolver.resolve(did).await {
@@ -189,6 +197,7 @@ pub async fn get_media(
             cid,
             &credential.token,
             &credential.signing_key,
+            max_bytes,
         )
         .await
     {
@@ -201,12 +210,17 @@ pub async fn get_media(
                 &e,
             )
             .await;
-            return Err(AppError::NotFound("Not Found".into()));
+            // The caller may try a failed transfer again; anything else is
+            // the same 404 as a blob that isn't there.
+            return Err(match e {
+                AppError::Internal(_) => AppError::Internal("Media transfer failed".into()),
+                _ => AppError::NotFound("Not Found".into()),
+            });
         }
     };
 
     // 9. Layered enforcement: per-response streaming cap and release unused byte budget
-    if bytes.len() > MAX_MEDIA_BLOB_BYTES {
+    if bytes.len() > max_bytes {
         return Err(AppError::InvalidRequest(
             "Media blob size exceeds maximum permitted size".into(),
         ));
@@ -219,7 +233,7 @@ pub async fn get_media(
     }
 
     let byte_len = bytes.len();
-    let unused = MAX_MEDIA_BLOB_BYTES.saturating_sub(byte_len);
+    let unused = max_bytes.saturating_sub(byte_len);
     if unused > 0 {
         ACTIVE_MEDIA_BYTES.fetch_sub(unused, Ordering::SeqCst);
         byte_guard.0 = byte_len;

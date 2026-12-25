@@ -21,7 +21,7 @@ const REPLY_FIELDS: [&str; 3] = ["$type", "parent", "root"];
 /// The only `$type` a reply object may carry (Petrel's `ReplyRef.encode` always writes it).
 const REPLY_TYPE: &str = "app.bsky.feed.post#replyRef";
 const STRONG_REF_FIELDS: [&str; 3] = ["$type", "uri", "cid"];
-const BLOB_FIELDS: [&str; 4] = ["$type", "ref", "mimeType", "size"];
+pub(super) const BLOB_FIELDS: [&str; 4] = ["$type", "ref", "mimeType", "size"];
 const POST_SIG_LEN: usize = 64;
 const POST_EPOCH_HEAD_LEN: usize = 32;
 const POST_ATTACHMENTS_MAX: usize = 4;
@@ -43,7 +43,7 @@ const SENDER_TYPE: &str = "blue.catbird.partridge.mek#partridgeSender";
 /// `{"$bytes": <base64>}` entries, each the length of one Hawk wrap.
 pub(super) fn precheck_recipients(value: &serde_json::Value) -> Result<(), InvalidRecord> {
     use base64::Engine;
-    let malformed = |m: &str| InvalidRecord::MalformedRecord(format!("circle.key recipients: {m}"));
+    let malformed = |m: &str| InvalidRecord::MalformedRecord(format!("recipients: {m}"));
     if let Some(items) = value.get("recipients").and_then(|r| r.as_array()) {
         if !KEY_RECIPIENT_BUCKETS.contains(&items.len()) {
             return Err(InvalidRecord::RecipientCountNotBucket(items.len()));
@@ -68,12 +68,12 @@ pub(super) fn precheck_recipients(value: &serde_json::Value) -> Result<(), Inval
     Ok(())
 }
 
-fn malformed(m: impl Into<String>) -> InvalidRecord {
+pub(super) fn malformed(m: impl Into<String>) -> InvalidRecord {
     InvalidRecord::MalformedRecord(m.into())
 }
 
 /// `value` is an object whose keys are all in `allowed`.
-fn only_fields(
+pub(super) fn only_fields(
     value: &serde_json::Value,
     allowed: &[&str],
     what: &str,
@@ -88,7 +88,7 @@ fn only_fields(
 }
 
 /// The record's `circleId` must be the Space's Circle when the policy knows it.
-fn check_circle_id(
+pub(super) fn check_circle_id(
     candidate: &RecordCandidate,
     policy: &ValidationPolicy,
 ) -> Result<(), InvalidRecord> {

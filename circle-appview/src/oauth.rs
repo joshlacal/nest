@@ -3540,6 +3540,7 @@ mod tests {
             )),
             oauth_service: service,
             push_client: None,
+            story_halves: None,
         };
 
         let result = oauth_start_handler(

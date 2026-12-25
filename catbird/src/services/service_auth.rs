@@ -21,12 +21,16 @@ pub const CIRCLE_APPVIEW_SERVICE_REF: &str = "did:web:circles.catbird.blue#atpro
 pub const INTEL_APPVIEW_SERVICE_REF: &str = "did:web:intel.catbird.blue#catbird_intel";
 pub const CIRCLE_ENDPOINTS: &[&str] = &[
     "blue.catbird.circle.activateCircle",
+    "blue.catbird.circle.endStory",
     "blue.catbird.circle.getFeed",
     "blue.catbird.circle.getKeys",
     "blue.catbird.circle.getMedia",
     "blue.catbird.circle.getPostThread",
+    "blue.catbird.circle.getStoryHalf",
     "blue.catbird.circle.listCircles",
     "blue.catbird.circle.listNotifications",
+    "blue.catbird.circle.listStories",
+    "blue.catbird.circle.putStoryHalf",
     "blue.catbird.circle.reportRecord",
     "blue.catbird.circle.updatePreferences",
 ];
@@ -708,12 +712,16 @@ mod tests {
             CIRCLE_ENDPOINTS,
             &[
                 "blue.catbird.circle.activateCircle",
+                "blue.catbird.circle.endStory",
                 "blue.catbird.circle.getFeed",
                 "blue.catbird.circle.getKeys",
                 "blue.catbird.circle.getMedia",
                 "blue.catbird.circle.getPostThread",
+                "blue.catbird.circle.getStoryHalf",
                 "blue.catbird.circle.listCircles",
                 "blue.catbird.circle.listNotifications",
+                "blue.catbird.circle.listStories",
+                "blue.catbird.circle.putStoryHalf",
                 "blue.catbird.circle.reportRecord",
                 "blue.catbird.circle.updatePreferences",
             ]

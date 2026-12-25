@@ -248,6 +248,9 @@ pub struct SpaceConfig {
 }
 
 pub const MAX_SPACE_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB
+/// A key or story record can be close to 1 MiB, so a `listRepoOps` page needs
+/// room for several. Larger pages fall back to `getRepo`.
+pub const MAX_REPO_OPS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SPACE_CREDENTIAL_BYTES: usize = 256 * 1024; // 256 KiB
 pub const MAX_LIST_MEMBERS_PAGES: usize = 50;
 pub const MAX_LIST_MEMBERS_TOTAL: usize = 10_000;
@@ -420,6 +423,7 @@ pub trait SpaceHostTransport: Send + Sync {
         _space_uri: &'a str,
         _repo: &'a str,
         _cid: &'a str,
+        _max_bytes: usize,
     ) -> Pin<Box<dyn Future<Output = Result<(Option<String>, Vec<u8>), AppError>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -488,6 +492,8 @@ pub const PINNED_CLIENT_TTL: std::time::Duration = std::time::Duration::from_sec
 const SPACE_HOST_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Bound on opening a connection to a Space host.
 const SPACE_HOST_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const GET_BLOB_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const GET_BLOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_CACHED_PINNED_CLIENTS: usize = 512;
 
 /// Pinned `reqwest::Client`s keyed by scheme, host and port. Each client is
@@ -888,7 +894,7 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .ok_or(AppError::Unauthorized(AuthReason::InvalidSpaceMac))?;
             let body_bytes = crate::auth::read_bounded_authenticated_response_bytes(
                 response,
-                MAX_SPACE_RESPONSE_BYTES,
+                MAX_REPO_OPS_RESPONSE_BYTES,
             )
             .await?;
             let output: petrel_api::generated::com::atproto::space::list_repo_ops::Output =
@@ -1109,6 +1115,7 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
         space_uri: &'a str,
         repo: &'a str,
         cid: &'a str,
+        max_bytes: usize,
     ) -> Pin<Box<dyn Future<Output = Result<(Option<String>, Vec<u8>), AppError>> + Send + 'a>>
     {
         let target_url = target_url.clone();
@@ -1122,14 +1129,25 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
 
             let req_url = xrpc_query::get_blob(&target_url, &space_uri, &repo, &cid)?;
 
-            let response = auth
+            // A large blob needs longer than other calls. A server that doesn't
+            // start to answer gets no longer than usual.
+            let request = auth
                 .apply(client.get(req_url.as_str()))
-                .send()
+                .timeout(GET_BLOB_TIMEOUT);
+            let response = tokio::time::timeout(GET_BLOB_ANSWER_TIMEOUT, request.send())
                 .await
+                .map_err(|_| AppError::Internal("Space host did not answer getBlob".into()))?
                 .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
 
-            if !response.status().is_success() {
-                return Err(credential_use_error(response, "getBlob").await);
+            let status = response.status();
+            if !status.is_success() {
+                return Err(match credential_use_error(response, "getBlob").await {
+                    // A refusal, whatever it says, is not a failed transfer.
+                    AppError::Internal(_) if status.is_client_error() => {
+                        AppError::NotFound("NotFound".into())
+                    }
+                    error => error,
+                });
             }
 
             let content_type = response
@@ -1138,7 +1156,6 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            let max_bytes: usize = 20 * 1024 * 1024; // 20 MiB streaming cap
             let bytes =
                 crate::auth::read_bounded_authenticated_response_bytes(response, max_bytes).await?;
             Ok((content_type, bytes))
@@ -1191,12 +1208,15 @@ pub struct MockSpaceHostTransport {
     list_repo_ops_responses:
         Mutex<HashMap<String, petrel_api::generated::com::atproto::space::list_repo_ops::Output>>,
     list_repo_ops_not_found: Mutex<HashSet<String>>,
+    list_repo_ops_stalls: Mutex<HashSet<String>>,
     get_repo_responses: Mutex<HashMap<String, Vec<u8>>>,
     latest_commits:
         Mutex<HashMap<String, petrel_api::generated::com::atproto::space::defs::Commit>>,
     calls: Mutex<Vec<RecordedSpaceHostCall>>,
     #[allow(clippy::type_complexity)]
     blob_responses: Mutex<HashMap<String, (Option<String>, Vec<u8>)>>,
+    blob_delay: std::sync::Mutex<std::time::Duration>,
+    blob_failures: std::sync::Mutex<std::collections::HashSet<String>>,
     blob_calls: Mutex<Vec<String>>,
     records: Mutex<HashMap<String, MockRecord>>,
     record_calls: Mutex<Vec<String>>,
@@ -1229,10 +1249,13 @@ impl MockSpaceHostTransport {
             list_writers_responses: Mutex::new(HashMap::new()),
             list_repo_ops_responses: Mutex::new(HashMap::new()),
             list_repo_ops_not_found: Mutex::new(HashSet::new()),
+            list_repo_ops_stalls: Mutex::new(HashSet::new()),
             get_repo_responses: Mutex::new(HashMap::new()),
             latest_commits: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
             blob_responses: Mutex::new(HashMap::new()),
+            blob_delay: Default::default(),
+            blob_failures: Default::default(),
             blob_calls: Mutex::new(Vec::new()),
             records: Mutex::new(HashMap::new()),
             record_calls: Mutex::new(Vec::new()),
@@ -1331,6 +1354,14 @@ impl MockSpaceHostTransport {
             .insert(space_and_repo.to_string());
     }
 
+    /// Never answer listRepoOps for this repo, as an unreachable server does.
+    pub fn stall_list_repo_ops(&self, space_and_repo: &str) {
+        self.list_repo_ops_stalls
+            .lock()
+            .unwrap()
+            .insert(space_and_repo.to_string());
+    }
+
     pub fn set_get_repo_response(&self, space_and_repo: &str, output: Vec<u8>) {
         let mut lock = self.get_repo_responses.lock().unwrap();
         lock.insert(space_and_repo.to_string(), output);
@@ -1343,6 +1374,16 @@ impl MockSpaceHostTransport {
     ) {
         let mut lock = self.latest_commits.lock().unwrap();
         lock.insert(space_and_repo.to_string(), commit);
+    }
+
+    /// Makes every getBlob answer only after `delay`.
+    pub fn set_blob_delay(&self, delay: std::time::Duration) {
+        *self.blob_delay.lock().unwrap() = delay;
+    }
+
+    /// Has the transfer of this blob break off, as a failing network does.
+    pub fn fail_blob(&self, key: &str) {
+        self.blob_failures.lock().unwrap().insert(key.to_string());
     }
 
     pub fn set_blob_response(&self, key: &str, content_type: Option<String>, data: Vec<u8>) {
@@ -1545,6 +1586,14 @@ impl SpaceHostTransport for MockSpaceHostTransport {
             return Box::pin(async move { Err(e) });
         }
         let base_key = format!("{space_uri}:{repo_did}");
+        if self
+            .list_repo_ops_stalls
+            .lock()
+            .unwrap()
+            .contains(&base_key)
+        {
+            return Box::pin(std::future::pending());
+        }
         let repo_not_found = self
             .list_repo_ops_not_found
             .lock()
@@ -1680,6 +1729,7 @@ impl SpaceHostTransport for MockSpaceHostTransport {
         space_uri: &'a str,
         did: &'a str,
         cid: &'a str,
+        max_bytes: usize,
     ) -> Pin<Box<dyn Future<Output = Result<(Option<String>, Vec<u8>), AppError>> + Send + 'a>>
     {
         if let Err(e) = self.use_credential("com.atproto.space.getBlob", space_uri, auth) {
@@ -1693,11 +1743,16 @@ impl SpaceHostTransport for MockSpaceHostTransport {
         }
         let lock = self.blob_responses.lock().unwrap();
         let res = lock.get(&key).or_else(|| lock.get(&alt_key)).cloned();
+        let delay = *self.blob_delay.lock().unwrap();
+        let fails = self.blob_failures.lock().unwrap().contains(&key);
         Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            if fails {
+                return Err(AppError::Internal("Transfer broke off".into()));
+            }
             let (content_type, bytes) = res.ok_or_else(|| {
                 AppError::NotFound(format!("No mock get_blob configured for {key}"))
             })?;
-            let max_bytes: usize = 20 * 1024 * 1024;
             if bytes.len() > max_bytes {
                 return Err(AppError::InvalidRequest(format!(
                     "Blob stream exceeds maximum size limit of {max_bytes} bytes"
@@ -2326,6 +2381,7 @@ impl SpaceClient {
 
     /// `com.atproto.space.getBlob` on the repo's host; audience is the repo
     /// owner's DID.
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_blob(
         &self,
         service_endpoint: &str,
@@ -2334,11 +2390,12 @@ impl SpaceClient {
         cid: &str,
         space_credential: &str,
         signing_key: &p256::ecdsa::SigningKey,
+        max_bytes: usize,
     ) -> Result<(Option<String>, Vec<u8>), AppError> {
         let xrpc_url = construct_xrpc_url(service_endpoint, "com.atproto.space.getBlob")?;
         let auth = credential_headers(signing_key, space_credential, repo);
         self.transport
-            .get_blob(&xrpc_url, &auth, space_uri, repo, cid)
+            .get_blob(&xrpc_url, &auth, space_uri, repo, cid, max_bytes)
             .await
     }
 }
@@ -3222,6 +3279,34 @@ mod tests {
     /// The real transport must put `repo` on the wire for getBlob. A capturing
     /// HTTP server records the exact query the Space host receives.
     #[tokio::test]
+    async fn default_transport_get_blob_waits_for_a_slow_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Answers at once, then takes its time over the body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await.unwrap();
+            let head = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n";
+            socket.write_all(head).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            let _ = socket.write_all(b"png-bytes").await;
+        });
+
+        let transport = DefaultSpaceHostTransport::with_loopback(true);
+        let target =
+            url::Url::parse(&format!("http://{address}/xrpc/com.atproto.space.getBlob")).unwrap();
+        let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+        let auth = credential_headers(&key, "cred", REPO);
+        let (_, bytes) = transport
+            .get_blob(&target, &auth, SPACE, REPO, CID, 1024)
+            .await
+            .expect("getBlob succeeds");
+        assert_eq!(bytes, b"png-bytes");
+    }
+
+    #[tokio::test]
     async fn default_transport_get_blob_sends_repo_on_the_wire() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3243,7 +3328,7 @@ mod tests {
         let key = p256::ecdsa::SigningKey::random(&mut OsRng);
         let auth = credential_headers(&key, "cred", REPO);
         let (content_type, bytes) = transport
-            .get_blob(&target, &auth, SPACE, REPO, CID)
+            .get_blob(&target, &auth, SPACE, REPO, CID, 1024)
             .await
             .expect("getBlob succeeds against the capturing host");
         assert_eq!(content_type.as_deref(), Some("image/png"));
@@ -3464,7 +3549,9 @@ mod tests {
         let _ = client
             .list_repo_ops(ep, SPACE, REPO, None, None, "cred", &key)
             .await;
-        let _ = client.get_blob(ep, SPACE, REPO, CID, "cred", &key).await;
+        let _ = client
+            .get_blob(ep, SPACE, REPO, CID, "cred", &key, 1024)
+            .await;
 
         let audiences: Vec<(&str, Option<String>)> = mock
             .recorded_credential_uses()

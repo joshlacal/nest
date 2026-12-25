@@ -1,5 +1,6 @@
+use crate::story_halves::{StoryHalves, STORY_COLLECTION};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -13,7 +14,8 @@ use crate::config::AppState;
 use crate::error::AppError;
 use crate::space_client::{SpaceClient, WriterUpdate};
 use crate::validator::{
-    validate_record, InvalidRecord, RecordCandidate, ValidatedRecord, ValidationPolicy,
+    to_space_form, validate_record, InvalidRecord, RecordCandidate, ValidatedRecord,
+    ValidationPolicy,
 };
 
 pub const MAX_PAGES_PER_SWEEP: usize = 50;
@@ -26,6 +28,69 @@ pub const MAX_OPS_PER_REPO_SYNC: usize = 5_000;
 pub const MAX_BYTES_PER_REPO_SYNC: usize = 10 * 1024 * 1024;
 pub const MAX_TIME_PER_REPO_SYNC_SECS: u64 = 30;
 pub const REGISTRATION_REAUTH_INTERVAL_SECS: u64 = 240;
+// Member repos are polled apart from the listWriters pass, on a small budget of
+// their own, so a slow member server delays neither owners nor other Spaces for long.
+pub const MAX_MEMBER_POLLS_PER_SPACE: usize = 20;
+pub const MAX_MEMBER_POLLS_PER_SWEEP: usize = 100;
+pub const MAX_MEMBER_POLL_TIME_SECS: u64 = 15;
+pub const MEMBER_POLL_TIMEOUT_SECS: u64 = 5;
+/// A poll can turn up replies and likes written long ago. They are indexed, but
+/// only those younger than this notify anyone.
+pub const MEMBER_POLL_NOTIFY_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// How long one sync may spend on other repos to find what replies and likes
+/// answer. Well under [`MEMBER_POLL_TIMEOUT_SECS`], so that a slow server
+/// leaves a poll the time to commit what it can.
+const MAX_TARGET_READ_TIME_SECS: u64 = 3;
+/// Why a sync committed nothing: it has other repos to read first.
+const TARGET_NOT_INDEXED: &str = "TargetNotIndexed";
+
+/// What one read of a repo does with a reply or like whose target isn't indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unindexed {
+    /// Commit nothing and say which members' repos to read first.
+    Hold,
+    /// The target isn't there: reject the record for good.
+    Reject,
+    /// The target may still arrive: commit the rest, but keep the repo's sync
+    /// state so that everything is read and judged again.
+    ReadAgain,
+}
+
+/// The repos to read before `value` can be judged for good: those of the other
+/// members it answers, where their records aren't indexed, and the owner's if
+/// it is sealed with a key not yet seen.
+fn add_unread_repos(
+    wanted: &mut BTreeSet<String>,
+    policy: &ValidationPolicy,
+    author_did: &str,
+    invalid: &InvalidRecord,
+    value: &serde_json::Value,
+) {
+    match invalid {
+        InvalidRecord::CrossSpaceReference => {}
+        InvalidRecord::KeyVersionAheadOfKeys { .. } if author_did != policy.owner_did => {
+            wanted.insert(policy.owner_did.clone());
+            return;
+        }
+        _ => return,
+    }
+    for pointer in ["/reply/parent/uri", "/reply/root/uri", "/subject/uri"] {
+        let Some(uri) = value.pointer(pointer).and_then(|uri| uri.as_str()) else {
+            continue;
+        };
+        let uri = to_space_form(uri, &policy.space_uri);
+        if policy.known_posts.contains_key(&uri) {
+            continue;
+        }
+        let did = uri
+            .strip_prefix(&policy.space_uri)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split('/').next());
+        if let Some(did) = did.filter(|did| *did != author_did && policy.has_membership(did)) {
+            wanted.insert(did.to_owned());
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
@@ -58,6 +123,10 @@ pub struct SyncResult {
 #[derive(Default)]
 pub struct ListingResumePoints {
     space_revs: std::sync::Mutex<HashMap<String, String>>,
+    /// Where the member poll resumes: the last Space polled, and the last
+    /// member DID polled in each Space. Also lost on restart.
+    member_space: std::sync::Mutex<String>,
+    member_dids: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl ListingResumePoints {
@@ -83,6 +152,18 @@ impl ListingResumePoints {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    fn member_space(&self) -> std::sync::MutexGuard<'_, String> {
+        self.member_space
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn member_dids(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.member_dids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +174,16 @@ pub struct SweepSummary {
     pub repos_failed: usize,
     /// Spaces whose credential exchange returned SpaceDeleted and were purged.
     pub spaces_purged: usize,
+    /// Member repos read by the member poll, and those it could not read.
+    pub members_polled: usize,
+    pub members_failed: usize,
+}
+
+/// What sets a sync made by the member poll apart from other syncs.
+#[derive(Default)]
+struct MemberPoll {
+    /// Push recipients and a Space each was notified in, sent once per poll.
+    recipients: std::sync::Mutex<HashMap<String, String>>,
 }
 
 pub struct SyncEngine {
@@ -106,6 +197,24 @@ pub struct SyncEngine {
     http_client: reqwest::Client,
     push_client: Option<Arc<crate::push::CirclePushClient>>,
     total_bytes_processed: Arc<std::sync::atomic::AtomicUsize>,
+    story_halves: Option<StoryHalves>,
+    member_poll: Option<MemberPoll>,
+    /// Repos read in full because another repo's records answered theirs.
+    read_as_targets: std::sync::Mutex<HashSet<(String, String)>>,
+}
+
+/// What one sync learned about story records, as the addresses that the half
+/// store knows them by. Applied only after the sync has committed.
+#[derive(Default)]
+struct StoryChanges {
+    seen: Vec<String>,
+    deleted: Vec<String>,
+}
+
+/// The address of the story that the record at `uri` holds, if it is one.
+fn story_address(space_uri: &str, author_did: &str, uri: &str) -> Option<String> {
+    let rkey = uri.strip_prefix(&format!("{space_uri}/{author_did}/{STORY_COLLECTION}/"))?;
+    Some(format!("at://{author_did}/{STORY_COLLECTION}/{rkey}"))
 }
 
 enum StagedMutation {
@@ -239,6 +348,9 @@ impl SyncEngine {
             http_client: state.http_client.clone(),
             push_client: state.push_client.clone(),
             total_bytes_processed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            story_halves: state.story_halves.clone(),
+            member_poll: None,
+            read_as_targets: Default::default(),
         }
     }
 
@@ -260,6 +372,9 @@ impl SyncEngine {
             http_client: reqwest::Client::new(),
             push_client: None,
             total_bytes_processed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            story_halves: None,
+            member_poll: None,
+            read_as_targets: Default::default(),
         }
     }
 
@@ -271,6 +386,122 @@ impl SyncEngine {
         self.push_client = Some(push_client);
         self
     }
+    /// The records are committed, so a failure here doesn't fail the sync. The
+    /// story check finds a deleted record again.
+    async fn apply_story_changes(&self, space_uri: &str, author_did: &str, changes: StoryChanges) {
+        for story in changes.seen {
+            if let Err(error) =
+                crate::story_halves::mark_published(&self.db, author_did, space_uri, &story).await
+            {
+                tracing::warn!(%error, "A story could not be marked as published");
+            }
+        }
+        let Some(halves) = &self.story_halves else {
+            return;
+        };
+        for story in changes.deleted {
+            if let Err(error) = halves.destroy(author_did, space_uri, &story).await {
+                tracing::warn!(%error, "A deleted story's half was not destroyed yet");
+            }
+        }
+    }
+
+    /// Whether a reply or like with this `createdAt` may notify anyone.
+    fn announces(&self, created_at: chrono::DateTime<chrono::Utc>) -> bool {
+        self.member_poll.is_none()
+            || chrono::Utc::now() - created_at
+                < chrono::Duration::seconds(MEMBER_POLL_NOTIFY_WINDOW_SECS)
+    }
+
+    fn check_targets(unindexed: Unindexed, wanted: &BTreeSet<String>) -> Result<(), AppError> {
+        if unindexed == Unindexed::Hold && !wanted.is_empty() {
+            return Err(AppError::Conflict(TARGET_NOT_INDEXED.into()));
+        }
+        Ok(())
+    }
+
+    /// An owner who moved away leaves a server without the repo, and we may
+    /// have remembered that server from before the move. A destroyed story half
+    /// doesn't come back, so ask again first.
+    async fn confirm_repo_server(
+        &self,
+        space_uri: &str,
+        author_did: &str,
+        asked: &str,
+    ) -> Result<(), AppError> {
+        let at_stake: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM circle_story_halves \
+             WHERE space_uri = $1 AND owner_did = $2 AND file_id IS NOT NULL)",
+        )
+        .bind(space_uri)
+        .bind(author_did)
+        .fetch_one(&self.db)
+        .await?;
+        if !at_stake {
+            return Ok(());
+        }
+        self.did_resolver.invalidate_cached(author_did);
+        let document = self.did_resolver.resolve(author_did).await;
+        let (server, _) = resolve_pds_endpoint(
+            &document.map_err(|_| AppError::Internal("The repo's server is unknown".into()))?,
+            author_did,
+        )?;
+        if server != asked {
+            return Err(AppError::Internal(
+                "The repo's owner moved to another server".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Send the generic activity push, after commit, to recipients who can
+    /// still read the Space.
+    async fn push_activity(&self, recipients: Vec<(String, String)>) {
+        let Some(push_client) = &self.push_client else {
+            return;
+        };
+        for (recipient, space_uri) in &recipients {
+            let is_valid_recipient: Option<(String,)> = sqlx::query_as(
+                r#"
+                SELECT m.member_did FROM circle_member_cache m
+                JOIN circles c ON c.space_uri = m.space_uri AND c.deleted_at IS NULL AND c.app_access_granted = true
+                JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
+                WHERE m.space_uri = $1 AND m.member_did = $2 AND m.can_read = true
+                  AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
+                  AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN (m.member_did, c.authority_did))
+                "#,
+            )
+            .bind(space_uri)
+            .bind(recipient)
+            .fetch_optional(&self.db)
+            .await
+            .unwrap_or(None);
+
+            if is_valid_recipient.is_some() {
+                if let Err(_e) = push_client.deliver_circle_activity(recipient).await {
+                    tracing::warn!(
+                        "Failed to deliver circle activity push notification: dispatch error"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Push now, or leave the recipients for the end of the member poll.
+    async fn announce(&self, space_uri: &str, recipients: HashSet<String>) {
+        let pairs = recipients
+            .into_iter()
+            .map(|recipient| (recipient, space_uri.to_string()));
+        match &self.member_poll {
+            Some(poll) => poll
+                .recipients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(pairs),
+            None => self.push_activity(pairs.collect()).await,
+        }
+    }
+
     pub fn total_bytes_processed(&self) -> usize {
         self.total_bytes_processed
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -299,13 +530,117 @@ impl SyncEngine {
             .await
     }
 
-    #[allow(clippy::type_complexity)]
+    /// A rejected record is never read again, but what it answers may be in a
+    /// repo that hasn't been read: a member's server need not tell the Space
+    /// host, and polls go in batches. So read those repos first.
     pub async fn sync_repo_with_expected_commit(
         &self,
         space_uri: &str,
         author_did: &str,
         expected_authority_hash: Option<&[u8]>,
         expected_authority_rev: Option<&str>,
+    ) -> Result<SyncResult, AppError> {
+        // Repos to read before the one below them, `author_did` being lowest.
+        let mut waiting: Vec<String> = Vec::new();
+        // Those read at least once: asking for one again is going round.
+        let mut started = HashSet::new();
+        let mut complete = HashSet::new();
+        // Shared by all of them, and set when the first is wanted.
+        let mut deadline = None;
+        loop {
+            let target = waiting.last().cloned();
+            let repo = target.as_deref().unwrap_or(author_did);
+            started.insert(repo.to_owned());
+            let (hash, rev) = match target {
+                Some(_) => (None, None),
+                None => (expected_authority_hash, expected_authority_rev),
+            };
+            let mut unindexed = Unindexed::Hold;
+            let mut wanted = BTreeSet::new();
+            let until = target.as_ref().and(deadline);
+            let mut result = self
+                .read_repo_until(until, space_uri, repo, hash, rev, unindexed, &mut wanted)
+                .await;
+            if result.is_err() && !wanted.is_empty() {
+                let first: Vec<String> = wanted
+                    .iter()
+                    .filter(|did| !started.contains(*did))
+                    .cloned()
+                    .collect();
+                if !first.is_empty() {
+                    deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now()
+                            + std::time::Duration::from_secs(MAX_TARGET_READ_TIME_SECS)
+                    });
+                    // One already waiting further down is now needed sooner.
+                    waiting.retain(|did| !first.contains(did));
+                    waiting.extend(first);
+                    continue;
+                }
+                // Members who answer each other, or a repo that couldn't be
+                // read in time: try again another time.
+                unindexed = if wanted.iter().all(|did| complete.contains(did)) {
+                    Unindexed::Reject
+                } else {
+                    Unindexed::ReadAgain
+                };
+                result = self
+                    .read_repo_until(until, space_uri, repo, hash, rev, unindexed, &mut wanted)
+                    .await;
+            }
+            let Some(target) = target else {
+                return result;
+            };
+            waiting.pop();
+            match result {
+                Ok(_) if unindexed != Unindexed::ReadAgain => {
+                    self.read_as_targets
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((space_uri.to_owned(), target.clone()));
+                    complete.insert(target);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::debug!(%error, "An answered repo could not be read"),
+            }
+        }
+    }
+
+    /// [`Self::read_repo`], giving up at `deadline`: that of a repo read only
+    /// for what another answers.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_repo_until(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        space_uri: &str,
+        repo: &str,
+        hash: Option<&[u8]>,
+        rev: Option<&str>,
+        unindexed: Unindexed,
+        wanted: &mut BTreeSet<String>,
+    ) -> Result<SyncResult, AppError> {
+        let read = self.read_repo(space_uri, repo, hash, rev, unindexed, wanted);
+        let Some(deadline) = deadline else {
+            return read.await;
+        };
+        let too_long = || Err(AppError::Internal("Reading a repo took too long".into()));
+        if tokio::time::Instant::now() >= deadline {
+            return too_long();
+        }
+        tokio::time::timeout_at(deadline, read)
+            .await
+            .unwrap_or_else(|_| too_long())
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn read_repo(
+        &self,
+        space_uri: &str,
+        author_did: &str,
+        expected_authority_hash: Option<&[u8]>,
+        expected_authority_rev: Option<&str>,
+        unindexed: Unindexed,
+        wanted: &mut BTreeSet<String>,
     ) -> Result<SyncResult, AppError> {
         let circle_active: Option<(bool, String, String)> = sqlx::query_as(
             "SELECT app_access_granted, space_type, circle_id FROM circles WHERE space_uri = $1 AND deleted_at IS NULL",
@@ -521,6 +856,8 @@ impl SyncEngine {
                 Err(AppError::NotFound(reason)) if reason == "RepoNotFound" => {
                     // A never-written or garbage-collected empty repo has no
                     // commit or cursor. Mirror an empty recovery locally.
+                    self.confirm_repo_server(space_uri, author_did, &repo_service_endpoint)
+                        .await?;
                     let mut tx = self.db.begin().await?;
                     sqlx::query(
                         "DELETE FROM circle_likes \
@@ -540,13 +877,14 @@ impl SyncEngine {
                     .bind(author_did)
                     .execute(&mut *tx)
                     .await?;
-                    sqlx::query(
+                    let gone: Vec<String> = sqlx::query_scalar(
                         "UPDATE circle_records SET deleted_at = now() \
-                         WHERE space_uri = $1 AND author_did = $2 AND deleted_at IS NULL",
+                         WHERE space_uri = $1 AND author_did = $2 AND deleted_at IS NULL \
+                         RETURNING uri",
                     )
                     .bind(space_uri)
                     .bind(author_did)
-                    .execute(&mut *tx)
+                    .fetch_all(&mut *tx)
                     .await?;
                     sqlx::query(
                         "DELETE FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2",
@@ -556,6 +894,16 @@ impl SyncEngine {
                     .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
+                    let deleted = gone
+                        .iter()
+                        .filter_map(|uri| story_address(space_uri, author_did, uri))
+                        .collect();
+                    let changes = StoryChanges {
+                        seen: Vec::new(),
+                        deleted,
+                    };
+                    self.apply_story_changes(space_uri, author_did, changes)
+                        .await;
                     return Ok(SyncResult {
                         mode: SyncMode::Incremental,
                         commit_verified: true,
@@ -660,6 +1008,13 @@ impl SyncEngine {
                             ));
                         }
                         Err(invalid) => {
+                            add_unread_repos(
+                                wanted,
+                                &current_policy,
+                                author_did,
+                                &invalid,
+                                &candidate.value,
+                            );
                             records_rejected += 1;
                             current_policy.remove_post(&uri);
                             staged_mutations.push(StagedMutation::Rejection {
@@ -715,6 +1070,8 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
+                    unindexed,
+                    wanted,
                 )
                 .await;
         }
@@ -730,6 +1087,8 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
+                    unindexed,
+                    wanted,
                 )
                 .await;
         };
@@ -753,15 +1112,29 @@ impl SyncEngine {
                     &policy,
                     expected_authority_hash,
                     expected_authority_rev,
+                    unindexed,
+                    wanted,
                 )
                 .await;
         }
 
+        Self::check_targets(unindexed, wanted)?;
+
         // Execute staged mutations in exact sequential order in a single transaction
         let mut tx = self.db.begin().await?;
         let mut new_notification_recipients: HashSet<String> = HashSet::new();
+        let mut stories = StoryChanges::default();
 
         for mutation in staged_mutations {
+            match &mutation {
+                StagedMutation::UpsertRecord { valid, .. } => stories
+                    .seen
+                    .extend(story_address(space_uri, author_did, &valid.uri)),
+                StagedMutation::DeleteRecord { uri } => stories
+                    .deleted
+                    .extend(story_address(space_uri, author_did, uri)),
+                StagedMutation::UpsertKey { .. } | StagedMutation::Rejection { .. } => {}
+            }
             match mutation {
                 StagedMutation::UpsertRecord { valid, cid } => {
                     let existing_rec_cid: Option<String> = sqlx::query_as::<_, (String,)>(
@@ -869,21 +1242,23 @@ impl SyncEngine {
                                     .execute(&mut *tx)
                                     .await?;
 
-                                    sqlx::query(
-                                        r#"
-                                        INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
-                                        VALUES ($1, $2, $3, $4, 'like', $5, $6, false, now())
-                                        "#,
-                                    )
-                                    .bind(Uuid::new_v4())
-                                    .bind(&recipient)
-                                    .bind(space_uri)
-                                    .bind(&valid.author_did)
-                                    .bind(post_uri)
-                                    .bind(&valid.uri)
-                                    .execute(&mut *tx)
-                                    .await?;
-                                    new_notification_recipients.insert(recipient);
+                                    if self.announces(valid.created_at) {
+                                        sqlx::query(
+                                            r#"
+                                            INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
+                                            VALUES ($1, $2, $3, $4, 'like', $5, $6, false, now())
+                                            "#,
+                                        )
+                                        .bind(Uuid::new_v4())
+                                        .bind(&recipient)
+                                        .bind(space_uri)
+                                        .bind(&valid.author_did)
+                                        .bind(post_uri)
+                                        .bind(&valid.uri)
+                                        .execute(&mut *tx)
+                                        .await?;
+                                        new_notification_recipients.insert(recipient);
+                                    }
                                 }
                             } else {
                                 sqlx::query(
@@ -962,21 +1337,23 @@ impl SyncEngine {
                                     .execute(&mut *tx)
                                     .await?;
 
-                                    sqlx::query(
-                                        r#"
-                                        INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
-                                        VALUES ($1, $2, $3, $4, 'reply', $5, $6, false, now())
-                                        "#,
-                                    )
-                                    .bind(Uuid::new_v4())
-                                    .bind(&recipient)
-                                    .bind(space_uri)
-                                    .bind(&valid.author_did)
-                                    .bind(&valid.uri)
-                                    .bind(&valid.uri)
-                                    .execute(&mut *tx)
-                                    .await?;
-                                    new_notification_recipients.insert(recipient);
+                                    if self.announces(valid.created_at) {
+                                        sqlx::query(
+                                            r#"
+                                            INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
+                                            VALUES ($1, $2, $3, $4, 'reply', $5, $6, false, now())
+                                            "#,
+                                        )
+                                        .bind(Uuid::new_v4())
+                                        .bind(&recipient)
+                                        .bind(space_uri)
+                                        .bind(&valid.author_did)
+                                        .bind(&valid.uri)
+                                        .bind(&valid.uri)
+                                        .execute(&mut *tx)
+                                        .await?;
+                                        new_notification_recipients.insert(recipient);
+                                    }
                                 }
                             } else {
                                 sqlx::query(
@@ -1065,7 +1442,9 @@ impl SyncEngine {
             }
         }
         // Atomic CAS update on circle_repo_sync_state (Finding 3)
-        if let Some((prev_rev, prev_hash)) = &existing_sync {
+        if unindexed == Unindexed::ReadAgain {
+            // Not advanced, so that these records are read again.
+        } else if let Some((prev_rev, prev_hash)) = &existing_sync {
             let prev_hash_matches = prev_hash == lthash.state().as_slice()
                 || (prev_hash.len() == 32 && prev_hash == lthash.digest().as_slice());
             if latest_rev.as_str() < prev_rev.as_str()
@@ -1155,35 +1534,10 @@ impl SyncEngine {
             ));
         }
         tx.commit().await?;
+        self.apply_story_changes(space_uri, author_did, stories)
+            .await;
 
-        // Dispatch generic push notifications to distinct recipients after commit
-        if let Some(push_client) = &self.push_client {
-            for recipient in &new_notification_recipients {
-                let is_valid_recipient: Option<(String,)> = sqlx::query_as(
-                    r#"
-                    SELECT m.member_did FROM circle_member_cache m
-                    JOIN circles c ON c.space_uri = m.space_uri AND c.deleted_at IS NULL AND c.app_access_granted = true
-                    JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
-                    WHERE m.space_uri = $1 AND m.member_did = $2 AND m.can_read = true
-                      AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
-                      AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN (m.member_did, c.authority_did))
-                    "#,
-                )
-                .bind(space_uri)
-                .bind(recipient)
-                .fetch_optional(&self.db)
-                .await
-                .unwrap_or(None);
-
-                if is_valid_recipient.is_some() {
-                    if let Err(_e) = push_client.deliver_circle_activity(recipient).await {
-                        tracing::warn!(
-                            "Failed to deliver circle activity push notification: dispatch error"
-                        );
-                    }
-                }
-            }
-        }
+        self.announce(space_uri, new_notification_recipients).await;
         Ok(SyncResult {
             mode: SyncMode::Incremental,
             commit_verified: true,
@@ -1205,6 +1559,8 @@ impl SyncEngine {
         policy: &ValidationPolicy,
         expected_authority_hash: Option<&[u8]>,
         expected_authority_rev: Option<&str>,
+        unindexed: Unindexed,
+        wanted: &mut BTreeSet<String>,
     ) -> Result<SyncResult, AppError> {
         let existing_sync: Option<(String, Vec<u8>)> = sqlx::query_as(
             "SELECT last_rev, last_hash FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2",
@@ -1346,7 +1702,8 @@ impl SyncEngine {
                 }
             }
             if !progress {
-                for (_rec, uri, err) in remaining {
+                for ((_, _, _, value), uri, err) in remaining {
+                    add_unread_repos(wanted, &current_policy, author_did, &err, &value);
                     records_rejected += 1;
                     staged_rejections.push((uri, err));
                 }
@@ -1355,6 +1712,8 @@ impl SyncEngine {
                 pending_records = remaining.into_iter().map(|(r, _, _)| r).collect();
             }
         }
+
+        Self::check_targets(unindexed, wanted)?;
 
         let latest_rev = commit.rev.to_string();
         let mut recovered_uris: HashSet<String> = HashSet::new();
@@ -1374,8 +1733,12 @@ impl SyncEngine {
         .bind(&kept_key_uris)
         .execute(&mut *tx)
         .await?;
+        let mut stories = StoryChanges::default();
         for (valid, cid_str) in staged_valid_records {
             recovered_uris.insert(valid.uri.clone());
+            stories
+                .seen
+                .extend(story_address(space_uri, author_did, &valid.uri));
 
             let existing_rec_cid: Option<String> = sqlx::query_as::<_, (String,)>(
                 "SELECT cid FROM circle_records WHERE uri = $1 AND deleted_at IS NULL",
@@ -1460,21 +1823,23 @@ impl SyncEngine {
                                 .execute(&mut *tx)
                                 .await?;
 
-                            sqlx::query(
-                                r#"
-                                INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
-                                VALUES ($1, $2, $3, $4, 'like', $5, $6, false, now())
-                                "#,
-                            )
-                            .bind(Uuid::new_v4())
-                            .bind(&recipient)
-                            .bind(space_uri)
-                            .bind(&valid.author_did)
-                            .bind(post_uri)
-                            .bind(&valid.uri)
-                            .execute(&mut *tx)
-                            .await?;
-                            new_notification_recipients.insert(recipient);
+                            if self.announces(valid.created_at) {
+                                sqlx::query(
+                                    r#"
+                                    INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
+                                    VALUES ($1, $2, $3, $4, 'like', $5, $6, false, now())
+                                    "#,
+                                )
+                                .bind(Uuid::new_v4())
+                                .bind(&recipient)
+                                .bind(space_uri)
+                                .bind(&valid.author_did)
+                                .bind(post_uri)
+                                .bind(&valid.uri)
+                                .execute(&mut *tx)
+                                .await?;
+                                new_notification_recipients.insert(recipient);
+                            }
                         }
                     } else {
                         sqlx::query("DELETE FROM circle_notifications WHERE source_uri = $1")
@@ -1529,21 +1894,23 @@ impl SyncEngine {
                                 .execute(&mut *tx)
                                 .await?;
 
-                            sqlx::query(
-                                r#"
-                                INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
-                                VALUES ($1, $2, $3, $4, 'reply', $5, $6, false, now())
-                                "#,
-                            )
-                            .bind(Uuid::new_v4())
-                            .bind(&recipient)
-                            .bind(space_uri)
-                            .bind(&valid.author_did)
-                            .bind(&valid.uri)
-                            .bind(&valid.uri)
-                            .execute(&mut *tx)
-                            .await?;
-                            new_notification_recipients.insert(recipient);
+                            if self.announces(valid.created_at) {
+                                sqlx::query(
+                                    r#"
+                                    INSERT INTO circle_notifications (id, recipient_did, space_uri, actor_did, reason, subject_uri, source_uri, is_read, created_at)
+                                    VALUES ($1, $2, $3, $4, 'reply', $5, $6, false, now())
+                                    "#,
+                                )
+                                .bind(Uuid::new_v4())
+                                .bind(&recipient)
+                                .bind(space_uri)
+                                .bind(&valid.author_did)
+                                .bind(&valid.uri)
+                                .bind(&valid.uri)
+                                .execute(&mut *tx)
+                                .await?;
+                                new_notification_recipients.insert(recipient);
+                            }
                         }
                     } else {
                         sqlx::query("DELETE FROM circle_notifications WHERE source_uri = $1")
@@ -1576,6 +1943,15 @@ impl SyncEngine {
 
         for (existing_uri,) in existing_records {
             if !recovered_uris.contains(&existing_uri) {
+                // A rejected record is still in the repo, so it wasn't deleted.
+                if staged_rejections
+                    .iter()
+                    .all(|(uri, _)| *uri != existing_uri)
+                {
+                    stories
+                        .deleted
+                        .extend(story_address(space_uri, author_did, &existing_uri));
+                }
                 sqlx::query("UPDATE circle_records SET deleted_at = now() WHERE uri = $1")
                     .bind(&existing_uri)
                     .execute(&mut *tx)
@@ -1660,7 +2036,9 @@ impl SyncEngine {
         }
 
         // Atomic CAS update on circle_repo_sync_state in full recovery (Finding 3 / Item 1)
-        if let Some((prev_rev, prev_hash)) = &existing_sync {
+        if unindexed == Unindexed::ReadAgain {
+            // Not advanced, so that these records are read again.
+        } else if let Some((prev_rev, prev_hash)) = &existing_sync {
             let cas_res = sqlx::query(
                 r#"
                 UPDATE circle_repo_sync_state
@@ -1718,35 +2096,10 @@ impl SyncEngine {
             ));
         }
         tx.commit().await?;
+        self.apply_story_changes(space_uri, author_did, stories)
+            .await;
 
-        // Dispatch generic push notifications to distinct recipients after commit
-        if let Some(push_client) = &self.push_client {
-            for recipient in &new_notification_recipients {
-                let is_valid_recipient: Option<(String,)> = sqlx::query_as(
-                    r#"
-                    SELECT m.member_did FROM circle_member_cache m
-                    JOIN circles c ON c.space_uri = m.space_uri AND c.deleted_at IS NULL AND c.app_access_granted = true
-                    JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
-                    WHERE m.space_uri = $1 AND m.member_did = $2 AND m.can_read = true
-                      AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
-                      AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN (m.member_did, c.authority_did))
-                    "#,
-                )
-                .bind(space_uri)
-                .bind(recipient)
-                .fetch_optional(&self.db)
-                .await
-                .unwrap_or(None);
-
-                if is_valid_recipient.is_some() {
-                    if let Err(_e) = push_client.deliver_circle_activity(recipient).await {
-                        tracing::warn!(
-                            "Failed to deliver circle activity push notification: dispatch error"
-                        );
-                    }
-                }
-            }
-        }
+        self.announce(space_uri, new_notification_recipients).await;
         Ok(SyncResult {
             mode: SyncMode::FullRecovery,
             commit_verified: true,
@@ -1783,6 +2136,7 @@ async fn sweep_space(
     sweep_start: std::time::Instant,
     total_bytes_processed: &mut usize,
     shutdown_rx: &mut Option<&mut tokio::sync::watch::Receiver<bool>>,
+    synced: &mut HashSet<(String, String)>,
 ) -> Result<(), AppError> {
     let sync_engine = SyncEngine::new(state);
     summary.spaces_checked += 1;
@@ -1904,10 +2258,13 @@ async fn sweep_space(
             }
 
             let (applied, space_rev) = match repo {
-                WriterUpdate::RepoRemoved(update) => (
-                    apply_repo_removed(&state.db, &space_uri, &update.repo).await,
-                    update.space_rev.as_str(),
-                ),
+                WriterUpdate::RepoRemoved(update) => {
+                    synced.insert((space_uri.clone(), update.repo.clone()));
+                    (
+                        apply_repo_removed(&state.db, &space_uri, &update.repo).await,
+                        update.space_rev.as_str(),
+                    )
+                }
                 WriterUpdate::RepoWrite(update) => {
                     let db_sync: Option<(String, Vec<u8>)> = sqlx::query_as(
                         "SELECT last_rev, last_hash FROM circle_repo_sync_state WHERE space_uri = $1 AND author_did = $2",
@@ -1918,6 +2275,8 @@ async fn sweep_space(
                     .await
                     .unwrap_or(None);
                     let needs_sync = match db_sync {
+                        // The member poll read further than the host has heard.
+                        Some((ref last_rev, _)) if *last_rev > update.repo_rev => false,
                         Some((last_rev, last_hash)) if last_hash.len() == LTHASH_SIZE => {
                             let digest: [u8; 32] = Sha256::digest(&last_hash).into();
                             last_rev != update.repo_rev || &digest[..] != update.data.as_ref()
@@ -1936,6 +2295,7 @@ async fn sweep_space(
                             .map(|_| ());
                         if result.is_ok() {
                             summary.repos_synced += 1;
+                            synced.insert((space_uri.clone(), update.repo.clone()));
                         }
                         *total_bytes_processed = sync_engine.total_bytes_processed();
                         result
@@ -2076,6 +2436,7 @@ pub async fn sweep_once_with_shutdown(
         .await?;
     }
 
+    let mut synced = HashSet::new();
     for (space_uri,) in active_spaces {
         // Cooperative shutdown check
         if let Some(rx) = &mut shutdown_rx {
@@ -2105,11 +2466,166 @@ pub async fn sweep_once_with_shutdown(
             sweep_start,
             &mut total_bytes_processed,
             &mut shutdown_rx,
+            &mut synced,
         )
         .await?;
     }
 
+    // After every Space's listing, so that no member server holds one up.
+    poll_member_repos(state, &mut summary, &shutdown_rx, &synced).await?;
+
     Ok(summary)
+}
+
+fn shutting_down(shutdown_rx: &Option<&mut tokio::sync::watch::Receiver<bool>>) -> bool {
+    shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+/// A member's server need not tell the Space host about a write, so listWriters
+/// can miss replies and likes. Read the writing members' repos directly, a few
+/// per sweep, resuming where the last poll stopped.
+///
+/// Only the periodic sweep does this, not a notification catch-up. No Space
+/// checkpoint moves, because these reads say nothing about the listing.
+async fn poll_member_repos(
+    state: &AppState,
+    summary: &mut SweepSummary,
+    shutdown_rx: &Option<&mut tokio::sync::watch::Receiver<bool>>,
+    synced: &HashSet<(String, String)>,
+) -> Result<(), AppError> {
+    let mut engine = SyncEngine::new(state);
+    engine.member_poll = Some(MemberPoll::default());
+    let start = std::time::Instant::now();
+    let after = state.listing_resume.member_space().clone();
+    let spaces: Vec<String> = sqlx::query_scalar(
+        "SELECT space_uri FROM circles WHERE deleted_at IS NULL AND app_access_granted = true          ORDER BY (space_uri <= $1), space_uri",
+    )
+    .bind(&after)
+    .fetch_all(&state.db)
+    .await?;
+
+    let spent = |summary: &SweepSummary| {
+        shutting_down(shutdown_rx)
+            || start.elapsed().as_secs() >= MAX_MEMBER_POLL_TIME_SECS
+            || summary.members_polled + summary.members_failed >= MAX_MEMBER_POLLS_PER_SWEEP
+            || engine.total_bytes_processed() >= MAX_BYTES_PER_SWEEP
+    };
+    for space in spaces {
+        if spent(summary) {
+            break;
+        }
+        // The listing pass obtains credentials. Without one, or after a host
+        // rejected it, leave the Space until the next sweep.
+        let Some(cred) = state.credential_store.get(&space).await else {
+            continue;
+        };
+        let pending = members_to_poll(state, &space).await?;
+        if pending.is_empty() {
+            continue;
+        }
+        *state.listing_resume.member_space() = space.clone();
+
+        for member in pending {
+            if spent(summary) {
+                break;
+            }
+            state
+                .listing_resume
+                .member_dids()
+                .insert(space.clone(), member.clone());
+            let repo = (space.clone(), member.clone());
+            if synced.contains(&repo) {
+                continue;
+            }
+            // Read a moment ago for what another member answered.
+            let read = engine
+                .read_as_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&repo);
+            if read {
+                summary.members_polled += 1;
+                continue;
+            }
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(MEMBER_POLL_TIMEOUT_SECS),
+                engine.sync_repo(&space, &member),
+            )
+            .await;
+            match result {
+                Ok(Ok(_)) => summary.members_polled += 1,
+                Ok(Err(error)) => {
+                    summary.members_failed += 1;
+                    if crate::access::evict_rejected_credential(
+                        &state.credential_store,
+                        &space,
+                        &cred.token,
+                        &error,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(_) => summary.members_failed += 1,
+            }
+        }
+    }
+
+    let recipients = engine.member_poll.take().map(|poll| {
+        poll.recipients
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    engine
+        .push_activity(recipients.unwrap_or_default().into_iter().collect())
+        .await;
+    Ok(())
+}
+
+/// The next writing members of `space` to poll, in DID order from the cursor
+/// and wrapping round. Empty also when the member list is stale and cannot be
+/// refreshed, so that a removed member is not polled.
+async fn members_to_poll(state: &AppState, space: &str) -> Result<Vec<String>, AppError> {
+    let after = state
+        .listing_resume
+        .member_dids()
+        .get(space)
+        .cloned()
+        .unwrap_or_default();
+    let authority = extract_authority_did(space)?;
+    let select = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT member_did FROM circle_member_cache              WHERE space_uri = $1 AND can_write = true AND member_did <> $2                AND member_did NOT IN (SELECT did FROM circle_inactive_dids)              ORDER BY (member_did <= $3), member_did LIMIT $4",
+        )
+        .bind(space)
+        .bind(&authority)
+        .bind(&after)
+        .bind(MAX_MEMBER_POLLS_PER_SPACE as i64)
+        .fetch_all(&state.db)
+    };
+    let members = select().await?;
+    if members.is_empty() {
+        return Ok(members);
+    }
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM circle_member_cache_meta meta          JOIN circles c ON c.space_uri = meta.space_uri AND c.access_epoch = meta.access_epoch          WHERE meta.space_uri = $1 AND meta.app_access_granted = true            AND meta.last_refreshed_at > now() - INTERVAL '120 seconds')",
+    )
+    .bind(space)
+    .fetch_one(&state.db)
+    .await?;
+    if fresh {
+        return Ok(members);
+    }
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(MEMBER_POLL_TIMEOUT_SECS),
+        crate::access::refresh_member_cache_unless_backing_off(state, space),
+    )
+    .await;
+    if !matches!(refreshed, Ok(Ok(_))) {
+        return Ok(Vec::new());
+    }
+    Ok(select().await?)
 }
 
 async fn reauthorize_active_spaces_at(
@@ -2188,6 +2704,8 @@ pub fn spawn_revision_sweep_task(
                                 repos_synced = summary.repos_synced,
                                 repos_failed = summary.repos_failed,
                                 spaces_purged = summary.spaces_purged,
+                                members_polled = summary.members_polled,
+                                members_failed = summary.members_failed,
                                 "Completed scheduled revision sweep"
                             );
                         }
@@ -2279,6 +2797,7 @@ fn queue_catchup(state: AppState, space: String, reauthorize: bool) {
                     std::time::Instant::now(),
                     &mut total_bytes_processed,
                     &mut shutdown_rx,
+                    &mut HashSet::new(),
                 )
                 .await
                 {

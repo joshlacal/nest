@@ -133,6 +133,7 @@ async fn setup_test(pool: PgPool) -> TestSetup {
         profile_hydrator,
         oauth_service,
         push_client: None,
+        story_halves: None,
     };
     // Register DID documents
     register_did_doc(&state.did_resolver, ALICE_DID, &alice_signing_key, None);

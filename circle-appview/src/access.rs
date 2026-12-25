@@ -2322,6 +2322,7 @@ mod tests {
             profile_hydrator,
             oauth_service,
             push_client: None,
+            story_halves: None,
         };
 
         // Spawn 5 concurrent tasks requesting the same space credential
@@ -2431,6 +2432,7 @@ mod tests {
             listing_resume: Default::default(),
             oauth_service,
             push_client: None,
+            story_halves: None,
         }
     }
 
@@ -2858,6 +2860,7 @@ mod tests {
             profile_hydrator,
             oauth_service,
             push_client: None,
+            story_halves: None,
         };
 
         (state, pds_endpoint, _mock_pds_handle)
@@ -3124,6 +3127,7 @@ mod tests {
             profile_hydrator,
             oauth_service,
             push_client: None,
+            story_halves: None,
         };
 
         let err = activate_circle(&state, TEST_USER_DID, TEST_SPACE_URI)
