@@ -168,6 +168,11 @@ impl UserLockManager {
     }
 }
 
+/// How long a shutdown waits for running token refreshes.
+const REFRESHES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+const STORE_REFRESH_ATTEMPTS: u32 = 4;
+const STORE_REFRESH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 const ENVELOPE_VERSION_V1: u8 = 1;
 const NONCE_SIZE: usize = 12;
 const TAG_SIZE: usize = 16;
@@ -323,6 +328,8 @@ pub struct OAuthService {
     pub db: PgPool,
     pub session_encryption_key: [u8; 32],
     user_locks: UserLockManager,
+    /// Held for reading by every token refresh that is running.
+    refreshes: Arc<tokio::sync::RwLock<()>>,
     pub pending_states: Arc<RwLock<HashMap<String, PendingOAuthState>>>,
     pub transport: Arc<crate::space_client::DefaultSpaceHostTransport>,
 }
@@ -436,6 +443,7 @@ impl OAuthService {
             db,
             session_encryption_key,
             user_locks: UserLockManager::new(),
+            refreshes: Arc::default(),
             pending_states: Arc::new(RwLock::new(HashMap::new())),
             transport,
         }
@@ -913,17 +921,30 @@ impl OAuthService {
         // authorize again, so the refresh runs to its end in its own task. The lock is
         // taken before the task starts: callers that leave while waiting for it start
         // nothing, and each user has at most one refresh running.
+        let running = self.refreshes.clone().read_owned().await;
         let service = self.clone();
         let user_did = user_did.to_string();
         tokio::spawn(
             async move {
                 let _guard = guard;
+                let _running = running;
                 service.refresh_session_under_lock(&user_did).await
             }
             .in_current_span(),
         )
         .await
         .map_err(|e| AppError::Internal(format!("Token refresh task failed: {e}")))?
+    }
+
+    /// Waits a while for refreshes that are still running, so that a shutdown doesn't
+    /// lose tokens the authorization server has already rotated.
+    pub async fn finish_refreshes(&self) {
+        if tokio::time::timeout(REFRESHES_TIMEOUT, self.refreshes.write())
+            .await
+            .is_err()
+        {
+            tracing::warn!("A token refresh was still running at shutdown");
+        }
     }
 
     async fn refresh_session_under_lock(
@@ -1012,9 +1033,13 @@ impl OAuthService {
                 // The authorization server no longer honors this grant, so no retry
                 // can succeed. Drop the dead session and ask the caller to authorize
                 // again; a new authorization stores a new session.
-                self.remove_session_version(user_did, &stored_version)
-                    .await?;
-                return Err(AppError::Unauthorized(AuthReason::Expired));
+                if self
+                    .remove_session_version(user_did, &stored_version)
+                    .await?
+                {
+                    return Err(AppError::Unauthorized(AuthReason::Expired));
+                }
+                return self.usable_session(user_did).await;
             }
             return Err(AppError::Internal(format!(
                 "Token refresh returned {status}: {redacted_desc}"
@@ -1056,15 +1081,33 @@ impl OAuthService {
             dpop_key: dpop_key.clone(),
         };
 
-        if self
-            .replace_session_version(updated_session, &stored_version)
-            .await?
-        {
+        // These tokens exist nowhere else, so a passing database problem must not lose them.
+        let mut attempt = 1;
+        let stored = loop {
+            match self
+                .replace_session_version(&updated_session, &stored_version)
+                .await
+            {
+                Err(error) if attempt < STORE_REFRESH_ATTEMPTS => {
+                    tracing::warn!(%error, attempt, "Storing refreshed tokens failed; trying again");
+                    tokio::time::sleep(STORE_REFRESH_RETRY_DELAY * attempt).await;
+                    attempt += 1;
+                }
+                result => break result?,
+            }
+        };
+        if stored {
             return Ok((new_token, dpop_key));
         }
+        self.usable_session(user_did).await
+    }
 
-        // The row changed while the refresh was running. Use what a new sign-in stored;
-        // if the account was erased, its tokens must not come back.
+    /// The session to use after the row changed while a refresh was running: what a new
+    /// sign-in stored, or none if the account was erased.
+    async fn usable_session(
+        &self,
+        user_did: &str,
+    ) -> Result<(String, p256::ecdsa::SigningKey), AppError> {
         match self.get_session(user_did).await? {
             Some(current)
                 if current
@@ -1178,7 +1221,7 @@ impl OAuthService {
     /// false if that row is gone (account erased) or was replaced (new sign-in).
     async fn replace_session_version(
         &self,
-        session: UserOAuthSession,
+        session: &UserOAuthSession,
         version: &[u8],
     ) -> Result<bool, AppError> {
         let encrypt = |secret: &str| {
@@ -1215,17 +1258,22 @@ impl OAuthService {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Remove a session the authorization server no longer honors, unless a new sign-in
-    /// has replaced it meanwhile.
-    async fn remove_session_version(&self, user_did: &str, version: &[u8]) -> Result<(), AppError> {
-        sqlx::query("DELETE FROM oauth_sessions WHERE user_did = $1 AND access_token = $2")
-            .bind(user_did)
-            .bind(version)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to remove oauth session: {e}")))?;
+    /// Remove a session the authorization server no longer honors. Returns false if a new
+    /// sign-in has replaced it meanwhile, or it is already gone.
+    async fn remove_session_version(
+        &self,
+        user_did: &str,
+        version: &[u8],
+    ) -> Result<bool, AppError> {
+        let result =
+            sqlx::query("DELETE FROM oauth_sessions WHERE user_did = $1 AND access_token = $2")
+                .bind(user_did)
+                .bind(version)
+                .execute(&self.db)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to remove oauth session: {e}")))?;
 
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     /// Store or update a user OAuth session in Postgres.
@@ -1252,7 +1300,9 @@ impl OAuthService {
             &raw_dpop_key,
         )?;
 
-        sqlx::query(
+        // An authorization that was under way while the account was erased must not
+        // bring anything of it back.
+        let result = sqlx::query(
             r#"
             INSERT INTO oauth_sessions (
                 user_did,
@@ -1265,7 +1315,10 @@ impl OAuthService {
                 dpop_key,
                 updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, now()
+            WHERE NOT EXISTS (
+                SELECT 1 FROM circle_account_status WHERE did = $1 AND status = 'deleted'
+            )
             ON CONFLICT (user_did) DO UPDATE SET
                 access_token = EXCLUDED.access_token,
                 refresh_token = EXCLUDED.refresh_token,
@@ -1288,6 +1341,10 @@ impl OAuthService {
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Internal(format!("Failed to store oauth session: {e}")))?;
+
+        if result.rows_affected() == 0 {
+            return Err(AppError::Unauthorized(AuthReason::MissingOAuthSession));
+        }
 
         Ok(())
     }
@@ -2937,7 +2994,7 @@ mod tests {
             .and(path("/oauth/token"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_delay(std::time::Duration::from_secs(1))
                     .set_body_json(serde_json::json!({
                         "access_token": "newly-refreshed-access-token",
                         "refresh_token": "rotated-next-refresh-token",
@@ -2981,8 +3038,8 @@ mod tests {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
 
-        // The next caller waits for the running refresh instead of spending the old
-        // token a second time.
+        // A shutdown waits for it, and the next caller uses what it stored.
+        service.finish_refreshes().await;
         let (token, _) = service
             .get_valid_token(user_did, &reqwest::Client::new())
             .await
@@ -3027,21 +3084,41 @@ mod tests {
         expired_session(&service, &mock_server, user_did).await;
         mount_slow_refresh(&mock_server).await;
 
+        assert_new_sign_in_wins(&service, &mock_server, user_did).await;
+    }
+
+    /// Another device signs in while the old session's refresh is running and the
+    /// authorization server ends the old grant. The caller gets the new session.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn refresh_refused_after_a_new_sign_in_uses_the_new_session(pool: PgPool) {
+        let mock_server = MockServer::start().await;
+        let service = refresh_test_service(pool);
+        let user_did = "did:plc:refresh-refused-new-sign-in";
+        expired_session(&service, &mock_server, user_did).await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_delay(std::time::Duration::from_secs(1))
+                    .set_body_json(serde_json::json!({"error": "invalid_grant"})),
+            )
+            .mount(&mock_server)
+            .await;
+
+        assert_new_sign_in_wins(&service, &mock_server, user_did).await;
+    }
+
+    async fn assert_new_sign_in_wins(
+        service: &OAuthService,
+        mock_server: &MockServer,
+        user_did: &str,
+    ) {
         let new_key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
         let http = reqwest::Client::new();
         let (result, ()) = tokio::join!(service.get_valid_token(user_did, &http), async {
-            wait_for_refresh_request(&mock_server).await;
+            wait_for_refresh_request(mock_server).await;
             service
-                .store_session(UserOAuthSession {
-                    user_did: user_did.to_string(),
-                    access_token: "new-sign-in-access-token".to_string(),
-                    refresh_token: Some("new-sign-in-refresh-token".to_string()),
-                    token_endpoint: format!("{}/oauth/token", mock_server.uri()),
-                    auth_server_iss: mock_server.uri(),
-                    expires_at: Some(Utc::now() + Duration::hours(1)),
-                    scope: CIRCLE_SCOPE.to_string(),
-                    dpop_key: new_key.clone(),
-                })
+                .store_session(new_sign_in(mock_server, user_did, &new_key))
                 .await
                 .unwrap();
         });
@@ -3053,6 +3130,82 @@ mod tests {
             stored.refresh_token.as_deref(),
             Some("new-sign-in-refresh-token")
         );
+    }
+
+    fn new_sign_in(
+        mock_server: &MockServer,
+        user_did: &str,
+        dpop_key: &p256::ecdsa::SigningKey,
+    ) -> UserOAuthSession {
+        UserOAuthSession {
+            user_did: user_did.to_string(),
+            access_token: "new-sign-in-access-token".to_string(),
+            refresh_token: Some("new-sign-in-refresh-token".to_string()),
+            token_endpoint: format!("{}/oauth/token", mock_server.uri()),
+            auth_server_iss: mock_server.uri(),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            scope: CIRCLE_SCOPE.to_string(),
+            dpop_key: dpop_key.clone(),
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn refresh_survives_a_passing_database_failure(pool: PgPool) {
+        let mock_server = MockServer::start().await;
+        let service = refresh_test_service(pool.clone());
+        let user_did = "did:plc:refresh-database-failure";
+        expired_session(&service, &mock_server, user_did).await;
+        mount_slow_refresh(&mock_server).await;
+        // The first two writes fail. A sequence keeps counting when a statement fails.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE failed_writes;
+             CREATE FUNCTION fail_twice() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF nextval('failed_writes') <= 2 THEN RAISE EXCEPTION 'passing failure'; END IF;
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER fail_twice BEFORE UPDATE ON oauth_sessions
+               FOR EACH ROW EXECUTE FUNCTION fail_twice();",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (token, _) = service
+            .get_valid_token(user_did, &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(token, "newly-refreshed-access-token");
+        let stored = service.get_session(user_did).await.unwrap().unwrap();
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("rotated-next-refresh-token")
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_sign_in_is_not_stored_for_an_erased_account(pool: PgPool) {
+        let mock_server = MockServer::start().await;
+        let service = refresh_test_service(pool.clone());
+        let user_did = "did:plc:sign-in-after-erasure";
+        sqlx::query(
+            "INSERT INTO circle_account_status(did,active,status,pds_url,source_seq,relay_url) \
+             VALUES($1,false,'deleted','https://unresolvable.invalid',10,'wss://relay.invalid')",
+        )
+        .bind(user_did)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let key = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        let result = service
+            .store_session(new_sign_in(&mock_server, user_did, &key))
+            .await;
+        assert!(matches!(
+            result,
+            Err(AppError::Unauthorized(AuthReason::MissingOAuthSession))
+        ));
+        assert!(service.get_session(user_did).await.unwrap().is_none());
     }
 
     #[sqlx::test(migrations = "./migrations")]

@@ -233,6 +233,7 @@ where
     let tombstone_res = tombstone_handle.await;
     let story_res = story_handle.await;
     let story_check_res = story_check_handle.await;
+    state.oauth_service.finish_refreshes().await;
     if let Some((handle, _)) = identity_task {
         handle.await?;
     }
