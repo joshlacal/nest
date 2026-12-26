@@ -638,8 +638,12 @@ pub struct OAuthConfig {
     pub scopes: Vec<String>,
     /// Scopes added to `initial_scopes` at sign-in when the account's server implements
     /// `com.atproto.space.*` (default: the encrypted-chat set). Empty turns this off, and
-    /// sign-in then requests `initial_scopes` for every server.
+    /// sign-in then leaves the Spaces scopes out for every server.
     pub spaces_sign_in_scopes: Vec<String>,
+    /// Scopes added to a granular `initial_scopes` at sign-in on every server, so that no
+    /// feature needs a second consent screen (default: [`default_extra_sign_in_scopes`]).
+    /// Never added to a legacy `initial_scopes`. Empty turns this off.
+    pub extra_sign_in_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -662,6 +666,8 @@ struct RawOAuthConfig {
     scopes: Option<Vec<String>>,
     #[serde(default)]
     spaces_sign_in_scopes: Option<Vec<String>>,
+    #[serde(default)]
+    extra_sign_in_scopes: Option<Vec<String>>,
 }
 
 fn expand_initial_scope_preset(scopes: Vec<String>) -> (Vec<String>, bool) {
@@ -772,8 +778,18 @@ impl TryFrom<RawOAuthConfig> for OAuthConfig {
         }
         let scopes = max_scopes.clone();
 
-        let spaces_sign_in_scopes =
-            resolve_spaces_sign_in_scopes(raw.spaces_sign_in_scopes, &max_scopes)?;
+        let spaces_sign_in_scopes = resolve_added_sign_in_scopes(
+            "spaces_sign_in_scope",
+            raw.spaces_sign_in_scopes,
+            default_spaces_sign_in_scopes(),
+            &max_scopes,
+        )?;
+        let extra_sign_in_scopes = resolve_added_sign_in_scopes(
+            "extra_sign_in_scope",
+            raw.extra_sign_in_scopes,
+            default_extra_sign_in_scopes(),
+            &max_scopes,
+        )?;
 
         Ok(Self {
             client_id: raw.client_id,
@@ -786,45 +802,50 @@ impl TryFrom<RawOAuthConfig> for OAuthConfig {
             max_scopes,
             scopes,
             spaces_sign_in_scopes,
+            extra_sign_in_scopes,
         })
     }
 }
 
-/// The scopes sign-in adds for a server that implements Spaces.
+/// A list of scopes that sign-in adds to `initial_scopes`; `setting` names it in errors.
 ///
 /// The authorization server only grants scopes the client metadata declares, so each one
 /// must be in `max_scopes`. A list the operator set that breaks this is a startup error. The
 /// built-in default is dropped instead: a deployment that pins a narrower `max_scopes` keeps
-/// signing in with `initial_scopes` alone rather than failing to start.
-fn resolve_spaces_sign_in_scopes(
+/// signing in with `initial_scopes` alone rather than failing to start. An environment
+/// variable set to nothing arrives as one empty entry and means "none".
+fn resolve_added_sign_in_scopes(
+    setting: &str,
     configured: Option<Vec<String>>,
+    defaults: Vec<String>,
     max_scopes: &[String],
 ) -> Result<Vec<String>, String> {
     let declared = OAuthConfig::parse_and_normalize_scopes(max_scopes)?;
     let first_undeclared = |scopes: &[String]| -> Result<Option<String>, String> {
         for scope in scopes {
             let normalized = OAuthConfig::parse_and_normalize_scopes(std::slice::from_ref(scope))
-                .map_err(|e| format!("Invalid OAuth spaces_sign_in_scope: {e}"))?;
+                .map_err(|e| format!("Invalid OAuth {setting}: {e}"))?;
             if !declared.contains(&normalized[0]) {
                 return Ok(Some(scope.clone()));
             }
         }
         Ok(None)
     };
+    let configured = configured.map(|mut scopes| {
+        scopes.retain(|scope| !scope.trim().is_empty());
+        scopes
+    });
     match configured {
         Some(scopes) => match first_undeclared(&scopes)? {
             Some(scope) => Err(format!(
-                "OAuth spaces_sign_in_scope '{scope}' is not declared in max_scopes"
+                "OAuth {setting} '{scope}' is not declared in max_scopes"
             )),
             None => Ok(scopes),
         },
-        None => {
-            let defaults = default_spaces_sign_in_scopes();
-            Ok(match first_undeclared(&defaults)? {
-                Some(_) => Vec::new(),
-                None => defaults,
-            })
-        }
+        None => Ok(match first_undeclared(&defaults)? {
+            Some(_) => Vec::new(),
+            None => defaults,
+        }),
     }
 }
 
@@ -1016,6 +1037,24 @@ pub fn default_spaces_sign_in_scopes() -> Vec<String> {
     ]
 }
 
+/// Default scopes added at sign-in on every server: handle changes, email and account status
+/// management, Web Tile publishing, and the Blacksky and Eurosky AppViews. Together with
+/// [`GRANULAR_INITIAL_SCOPES`] and [`default_spaces_sign_in_scopes`] this is every scope in
+/// [`default_optional_scopes`], so sign-in asks for everything the app can use and the
+/// progressive upgrade is left for sessions signed in before this and for servers that
+/// refused the wider request. Kept apart from [`GRANULAR_INITIAL_SCOPES`] so that such a
+/// server still gets the granular request before the legacy one.
+pub fn default_extra_sign_in_scopes() -> Vec<String> {
+    vec![
+        "identity:handle".to_string(),
+        "account:email?action=manage".to_string(),
+        "account:status?action=manage".to_string(),
+        crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
+        crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
+        crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+    ]
+}
+
 /// Encrypted-chat scopes a catmos-web session declares in `CATMOS_OAUTH_MAX_SCOPES` when
 /// unset, and bundles upfront at sign-in when the account's server implements Spaces (so fresh
 /// catmos-web sign-ins on Spaces PDSes need no second consent screen). Servers that do not
@@ -1033,7 +1072,7 @@ pub fn default_catmos_upgrade_scopes() -> Vec<String> {
 
 /// Returns the Spaces/Partridge scopes catmos-web should bundle upfront at sign-in on a
 /// Spaces-capable server: `default_catmos_upgrade_scopes()` if every scope in that set is
-/// declared in `catmos_upgrade_scopes`, otherwise empty (matching `resolve_spaces_sign_in_scopes`
+/// declared in `catmos_upgrade_scopes`, otherwise empty (matching `resolve_added_sign_in_scopes`
 /// so a narrower `CATMOS_OAUTH_MAX_SCOPES` override never asks for undeclared scopes).
 pub fn catmos_spaces_sign_in_scopes(catmos_upgrade_scopes: &[String]) -> Vec<String> {
     let Ok(declared) = OAuthConfig::parse_and_normalize_scopes(catmos_upgrade_scopes) else {
@@ -1117,6 +1156,7 @@ impl AppConfig {
             .with_list_parse_key("oauth.initial_scopes")
             .with_list_parse_key("oauth.max_scopes")
             .with_list_parse_key("oauth.spaces_sign_in_scopes")
+            .with_list_parse_key("oauth.extra_sign_in_scopes")
             .list_separator(",")
             .try_parsing(true)
     }
@@ -1787,6 +1827,7 @@ mod session_key_and_chat_scope_tests {
             max_scopes: max_scopes.map(|v| v.into_iter().map(String::from).collect()),
             scopes: legacy.map(|v| v.into_iter().map(String::from).collect()),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         })
         .expect("valid oauth config")
     }
@@ -1998,6 +2039,7 @@ pub(crate) mod tests {
             max_scopes: default_max_scopes(),
             scopes: default_max_scopes(),
             spaces_sign_in_scopes: default_spaces_sign_in_scopes(),
+            extra_sign_in_scopes: default_extra_sign_in_scopes(),
         };
         assert_eq!(
             OAuthConfig::parse_and_normalize_scopes(&legacy_initial_scopes()).unwrap(),
@@ -2090,6 +2132,7 @@ pub(crate) mod tests {
                 "transition:generic".to_string(),
             ]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config = OAuthConfig::try_from(raw).expect("valid scopes must succeed");
         assert_eq!(
@@ -2117,6 +2160,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: Some(vec!["transition:generic".to_string()]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config = OAuthConfig::try_from(raw).expect("valid scopes must succeed");
         assert_eq!(config.initial_scopes, vec!["atproto".to_string()]);
@@ -2279,6 +2323,7 @@ pub(crate) mod tests {
             max_scopes: Some(vec!["identity:handle".to_string()]),
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config = OAuthConfig::try_from(raw).expect("valid scopes must succeed");
         assert_eq!(
@@ -2309,6 +2354,7 @@ pub(crate) mod tests {
             max_scopes: Some(vec!["identity:handle".to_string()]),
             scopes: Some(vec!["atproto".to_string()]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config = OAuthConfig::try_from(raw).expect("valid scopes must succeed");
         assert_eq!(config.initial_scopes, vec!["atproto".to_string()]);
@@ -2331,6 +2377,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config = OAuthConfig::try_from(raw).expect("valid defaults must succeed");
         assert_eq!(config.initial_scopes, default_initial_scopes());
@@ -2351,6 +2398,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "invalid initial_scope must fail");
@@ -2369,6 +2417,7 @@ pub(crate) mod tests {
             max_scopes: Some(vec!["invalid:::scope".to_string()]),
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "invalid max_scope must fail");
@@ -2387,6 +2436,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: Some(vec!["invalid:::scope".to_string()]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "invalid legacy scope must fail");
@@ -2405,6 +2455,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "empty initial_scopes must fail");
@@ -2423,6 +2474,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: Some(vec![]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "empty legacy scopes must fail");
@@ -2441,6 +2493,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: Some(vec![]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(
@@ -2462,6 +2515,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "initial_scopes lacking atproto must fail");
@@ -2480,6 +2534,7 @@ pub(crate) mod tests {
             max_scopes: None,
             scopes: Some(vec!["transition:generic".to_string()]),
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let res = OAuthConfig::try_from(raw);
         assert!(res.is_err(), "legacy scopes lacking atproto must fail");
@@ -2498,6 +2553,7 @@ pub(crate) mod tests {
             max_scopes: Some(vec![]),
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config =
             OAuthConfig::try_from(raw).expect("empty max_scopes with valid initial must succeed");
@@ -2522,6 +2578,7 @@ pub(crate) mod tests {
             max_scopes: Some(vec!["identity:handle".to_string()]),
             scopes: None,
             spaces_sign_in_scopes: None,
+            extra_sign_in_scopes: None,
         };
         let config = OAuthConfig::try_from(raw)
             .expect("atproto-less configured max_scopes must succeed via derivation");
@@ -3011,6 +3068,7 @@ mod spaces_sign_in_scope_tests {
             max_scopes: max,
             scopes: None,
             spaces_sign_in_scopes: spaces,
+            extra_sign_in_scopes: None,
         }
     }
 
@@ -3048,5 +3106,57 @@ mod spaces_sign_in_scope_tests {
     fn an_empty_list_turns_spaces_sign_in_off() {
         let config = OAuthConfig::try_from(raw(None, Some(vec![]))).unwrap();
         assert!(config.spaces_sign_in_scopes.is_empty());
+    }
+
+    #[test]
+    fn sign_in_on_a_spaces_server_covers_every_default_optional_scope() {
+        let config = OAuthConfig::try_from(raw(None, None)).unwrap();
+        let requested = derive_max_scopes(
+            &derive_max_scopes(&config.initial_scopes, &config.spaces_sign_in_scopes),
+            &config.extra_sign_in_scopes,
+        );
+        for scope in default_optional_scopes() {
+            assert!(requested.contains(&scope), "sign-in leaves out {scope}");
+        }
+        assert!(config
+            .extra_sign_in_scopes
+            .iter()
+            .all(|scope| config.is_scope_allowed(scope).unwrap()));
+        assert!(!config
+            .extra_sign_in_scopes
+            .iter()
+            .any(|scope| scope.starts_with("space:")));
+    }
+
+    #[test]
+    fn extra_sign_in_scopes_follow_the_declared_maximum() {
+        let narrow = Some(vec!["identity:handle".to_string()]);
+        let config = OAuthConfig::try_from(raw(narrow.clone(), None)).unwrap();
+        assert!(config.extra_sign_in_scopes.is_empty());
+
+        let mut undeclared = raw(narrow, None);
+        undeclared.extra_sign_in_scopes = Some(vec!["account:email?action=manage".to_string()]);
+        let err = OAuthConfig::try_from(undeclared).unwrap_err();
+        assert!(err.contains("extra_sign_in_scope"), "{err}");
+
+        let mut off = raw(None, None);
+        off.extra_sign_in_scopes = Some(vec![]);
+        let config = OAuthConfig::try_from(off).unwrap();
+        assert!(config.extra_sign_in_scopes.is_empty());
+    }
+
+    #[test]
+    fn an_empty_environment_value_turns_extra_sign_in_scopes_off() {
+        std::env::set_var("CATBIRD_EXTRA_UNIT__OAUTH__EXTRA_SIGN_IN_SCOPES", "");
+        let parsed = config::Config::builder()
+            .add_source(AppConfig::env_source("CATBIRD_EXTRA_UNIT"))
+            .build()
+            .unwrap()
+            .get::<Vec<String>>("oauth.extra_sign_in_scopes");
+        std::env::remove_var("CATBIRD_EXTRA_UNIT__OAUTH__EXTRA_SIGN_IN_SCOPES");
+        let mut off = raw(None, None);
+        off.extra_sign_in_scopes = Some(parsed.unwrap());
+        let config = OAuthConfig::try_from(off).unwrap();
+        assert!(config.extra_sign_in_scopes.is_empty());
     }
 }

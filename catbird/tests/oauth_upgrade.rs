@@ -690,30 +690,31 @@ async fn test_initial_login_still_sends_core_subset() {
     let par_scope = par_params.get("scope").expect("scope in PAR request");
 
     let actual_scopes: Vec<&str> = par_scope.split_whitespace().collect();
-    let expected_core = catbird::config::GRANULAR_INITIAL_SCOPES;
+    let expected = default_core_and_extra_scopes();
 
-    for scope in expected_core {
+    for scope in &expected {
         assert!(
-            actual_scopes.contains(scope),
-            "PAR scope must contain core scope '{scope}', got: {par_scope}"
+            actual_scopes.contains(&scope.as_str()),
+            "PAR scope must contain sign-in scope '{scope}', got: {par_scope}"
         );
     }
     assert_eq!(
         actual_scopes.len(),
-        expected_core.len(),
-        "PAR scope must contain exactly the core scopes, got: {par_scope}"
+        expected.len(),
+        "PAR scope must contain exactly the sign-in scopes, got: {par_scope}"
     );
 
-    // Assert initial login excludes optional upgrade scopes beyond the core set
-    // (blob:*/* is intentionally in both GRANULAR_INITIAL_SCOPES and the upgrade allowlist
-    // so legacy sessions can acquire it on upgrade).
+    // This server does not implement Spaces, so the upgrade scopes left out are the ones only
+    // such a server can grant.
     for optional_scope in ALLOWLISTED_UPGRADE_SCOPES {
-        if expected_core.contains(optional_scope) {
+        if expected.contains(*optional_scope) {
             continue;
         }
         assert!(
-            !actual_scopes.contains(optional_scope),
-            "PAR scope must exclude progressive upgrade scope '{optional_scope}'"
+            catbird::config::default_spaces_sign_in_scopes()
+                .iter()
+                .any(|scope| scope == optional_scope),
+            "sign-in leaves out '{optional_scope}', which does not need Spaces"
         );
     }
 }
@@ -1986,7 +1987,7 @@ async fn setup_test_server_with_granular_initial_scopes(
 }
 
 #[tokio::test]
-async fn test_granular_login_par_invalid_scope_retries_once_with_legacy_scopes() {
+async fn test_granular_login_par_invalid_scope_ends_with_legacy_scopes() {
     let mock = MockServer::start().await;
     let did = FIXED_TEST_DID;
     let provider_url = ISSUER;
@@ -2092,8 +2093,8 @@ async fn test_granular_login_par_invalid_scope_retries_once_with_legacy_scopes()
         .collect();
     assert_eq!(
         par_reqs.len(),
-        2,
-        "Expected exactly 2 PAR requests (granular attempt + 1 legacy retry), got {}",
+        3,
+        "Expected exactly 3 PAR requests (everything, granular, then legacy), got {}",
         par_reqs.len()
     );
 
@@ -2112,15 +2113,25 @@ async fn test_granular_login_par_invalid_scope_retries_once_with_legacy_scopes()
         url::form_urlencoded::parse(&par_reqs[1].body)
             .into_owned()
             .collect();
-    let second_scopes: BTreeSet<&str> = second_params["scope"].split_whitespace().collect();
+    let second_scopes: BTreeSet<String> = second_params["scope"]
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(second_scopes, default_core_scopes());
+
+    let third_params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&par_reqs[2].body)
+            .into_owned()
+            .collect();
+    let third_scopes: BTreeSet<&str> = third_params["scope"].split_whitespace().collect();
     let expected_legacy: BTreeSet<&str> = ["atproto", "transition:generic", "transition:chat.bsky"]
         .into_iter()
         .collect();
-    assert_eq!(second_scopes, expected_legacy);
+    assert_eq!(third_scopes, expected_legacy);
 }
 
 #[tokio::test]
-async fn test_granular_login_par_invalid_scope_stops_after_one_retry() {
+async fn test_granular_login_par_invalid_scope_stops_after_legacy_retry() {
     let mock = MockServer::start().await;
     let did = FIXED_TEST_DID;
     let provider_url = ISSUER;
@@ -2194,7 +2205,7 @@ async fn test_granular_login_par_invalid_scope_stops_after_one_retry() {
     assert_status(
         &login_resp,
         StatusCode::BAD_REQUEST,
-        "Repeated invalid_scope must fail cleanly after one fallback attempt",
+        "Repeated invalid_scope must fail cleanly after the legacy attempt",
     );
     let par_reqs: Vec<_> = mock
         .received_requests()
@@ -2205,8 +2216,8 @@ async fn test_granular_login_par_invalid_scope_stops_after_one_retry() {
         .collect();
     assert_eq!(
         par_reqs.len(),
-        2,
-        "Must attempt granular PAR + at most 1 legacy retry"
+        3,
+        "Must attempt the widest and granular PARs + at most 1 legacy retry"
     );
 }
 
@@ -2679,6 +2690,34 @@ fn default_core_scopes() -> BTreeSet<String> {
         .collect()
 }
 
+/// What sign-in asks for first on a server without Spaces.
+fn default_core_and_extra_scopes() -> BTreeSet<String> {
+    let mut scopes = default_core_scopes();
+    scopes.extend(catbird::config::default_extra_sign_in_scopes());
+    scopes
+}
+
+/// Refuses, with `invalid_scope`, every PAR whose scope contains `refused`. The narrower rule
+/// and the priority put it ahead of the provider's accepting PAR mock.
+async fn mount_par_refusing(mock: &MockServer, refused: &'static str) {
+    Mock::given(method("POST"))
+        .and(path("/oauth/par"))
+        .and(move |req: &WiremockRequest| {
+            url::form_urlencoded::parse(&req.body).any(|(k, v)| k == "scope" && v.contains(refused))
+        })
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("DPoP-Nonce", "mock-par-nonce-1")
+                .set_body_json(json!({
+                    "error": "invalid_scope",
+                    "error_description": "scope not declared in client metadata"
+                })),
+        )
+        .with_priority(1)
+        .mount(mock)
+        .await;
+}
+
 #[tokio::test]
 async fn test_login_on_spaces_server_adds_encrypted_chat_scopes_byte_exact() {
     let mock = MockServer::start().await;
@@ -2689,12 +2728,15 @@ async fn test_login_on_spaces_server_adds_encrypted_chat_scopes_byte_exact() {
 
     let pars = login_par_scopes(&mock, &server).await;
     assert_eq!(pars.len(), 1, "one PAR for a Spaces server");
-    let mut expected = default_core_scopes();
+    let mut expected = default_core_and_extra_scopes();
     expected.extend(state.config.oauth.spaces_sign_in_scopes.iter().cloned());
     assert_eq!(
         pars[0], expected,
-        "PAR must carry the sign-in scopes plus the Spaces scopes, each as written"
+        "PAR must carry the sign-in, Spaces and extra scopes, each as written"
     );
+    for scope in catbird::config::default_optional_scopes() {
+        assert!(pars[0].contains(&scope), "sign-in leaves out {scope}");
+    }
     assert!(pars[0]
         .iter()
         .any(|s| s == catbird::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE));
@@ -2822,7 +2864,7 @@ async fn test_catmos_login_spaces_scopes_rejected_with_invalid_scope_retries_wit
 }
 
 #[tokio::test]
-async fn test_login_on_servers_without_spaces_sends_unchanged_request() {
+async fn test_login_on_servers_without_spaces_requests_everything_but_spaces_scopes() {
     for (status, body) in [
         (
             401,
@@ -2841,8 +2883,8 @@ async fn test_login_on_servers_without_spaces_sends_unchanged_request() {
         let pars = login_par_scopes(&mock, &server).await;
         assert_eq!(
             pars,
-            vec![default_core_scopes()],
-            "probe answer {status} {body} must leave the sign-in request unchanged"
+            vec![default_core_and_extra_scopes()],
+            "probe answer {status} {body} must leave the Spaces scopes out"
         );
         let probes = mock
             .received_requests()
@@ -2860,36 +2902,68 @@ async fn test_login_spaces_scopes_rejected_with_invalid_scope_retries_without_th
     let mock = MockServer::start().await;
     setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
     mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
-    // Refuse any PAR that carries a Spaces scope; this mock is matched before the
-    // provider's accepting PAR mock because it was mounted later with a narrower rule.
-    Mock::given(method("POST"))
-        .and(path("/oauth/par"))
-        .and(|req: &WiremockRequest| {
-            url::form_urlencoded::parse(&req.body)
-                .any(|(k, v)| k == "scope" && v.contains("space:"))
-        })
-        .respond_with(
-            ResponseTemplate::new(400)
-                .insert_header("DPoP-Nonce", "mock-par-nonce-1")
-                .set_body_json(json!({
-                    "error": "invalid_scope",
-                    "error_description": "scope not declared in client metadata"
-                })),
-        )
-        .with_priority(1)
-        .mount(&mock)
-        .await;
+    mount_par_refusing(&mock, "space:").await;
     let (_state, server, _upgrade_service, _redis) =
         setup_test_server_with_provider(Some(&mock)).await;
 
     let pars = login_par_scopes(&mock, &server).await;
-    assert_eq!(pars.len(), 2, "Spaces attempt, then one plain retry");
-    assert!(pars[0].iter().any(|s| s.starts_with("space:")));
+    assert_eq!(pars.len(), 3, "two Spaces attempts, then one plain retry");
+    assert!(pars[..2]
+        .iter()
+        .all(|par| par.iter().any(|s| s.starts_with("space:"))));
     assert_eq!(
-        pars[1],
+        pars[2],
         default_core_scopes(),
-        "the retry is the unchanged sign-in request"
+        "the last retry is the plain sign-in request"
     );
+}
+
+#[tokio::test]
+async fn test_login_extra_scope_rejected_with_invalid_scope_keeps_granular_and_spaces_scopes() {
+    for (probe_status, probe_body, spaces) in [
+        (401, json!({"error": "AuthMissing"}), false),
+        (400, json!({"error": "InvalidRequest"}), true),
+    ] {
+        let mock = MockServer::start().await;
+        setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+        mount_spaces_probe(&mock, probe_status, probe_body).await;
+        mount_par_refusing(&mock, "identity:handle").await;
+        let (state, server, _upgrade_service, _redis) =
+            setup_test_server_with_provider(Some(&mock)).await;
+
+        let pars = login_par_scopes(&mock, &server).await;
+        let mut expected = default_core_scopes();
+        if spaces {
+            expected.extend(state.config.oauth.spaces_sign_in_scopes.iter().cloned());
+        }
+        assert_eq!(pars.len(), 2, "the widest request, then one without extras");
+        assert_eq!(
+            pars[1], expected,
+            "a refused extra scope must not cost the granular or Spaces scopes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_login_with_legacy_initial_scopes_never_adds_extra_scopes() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 401, json!({"error": "AuthMissing"})).await;
+    let (state, _server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+    let mut cfg = (*state.config).clone();
+    cfg.oauth.initial_scopes = catbird::config::legacy_initial_scopes();
+    let mut cloned_state = (*state).clone();
+    cloned_state.config = Arc::new(cfg);
+    let updated_state = Arc::new(cloned_state);
+    let app = create_router(updated_state.clone()).with_state(updated_state.clone());
+    let server = TestServer::new(app).expect("create TestServer");
+
+    let pars = login_par_scopes(&mock, &server).await;
+    let legacy: BTreeSet<String> = catbird::config::legacy_initial_scopes()
+        .into_iter()
+        .collect();
+    assert_eq!(pars, vec![legacy]);
 }
 
 #[tokio::test]
@@ -2908,7 +2982,7 @@ async fn test_login_spaces_sign_in_turned_off_never_probes() {
     let server = TestServer::new(app).expect("create TestServer");
 
     let pars = login_par_scopes(&mock, &server).await;
-    assert_eq!(pars, vec![default_core_scopes()]);
+    assert_eq!(pars, vec![default_core_and_extra_scopes()]);
     assert!(!mock
         .received_requests()
         .await
