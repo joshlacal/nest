@@ -92,12 +92,13 @@ mod tests {
         assert_eq!(proof_claims.ath, calculate_ath(token));
         assert_eq!(proof_claims.iat, now);
 
-        // 3. Verify the complete 44-procedure `blue.catbird.chat.authFull` registry,
+        // 3. Verify the complete 45-procedure `blue.catbird.chat.authFull` registry,
         //    including Wave-1b device approval, push gateway registration, Space relays,
         //    encrypted direct-request procedures, and invite-link/join-request procedures.
-        assert_eq!(CHAT_ENDPOINTS.len(), 44);
+        assert_eq!(CHAT_ENDPOINTS.len(), 45);
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.acknowledgeEntries"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.approveDevice"));
+        assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.deleteAccountData"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.registerPushGateway"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.relaySpaceCredential"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.relaySpaceRead"));

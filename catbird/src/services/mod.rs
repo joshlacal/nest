@@ -40,10 +40,11 @@ pub use atproto_client::{
 pub use crypto::KeyStore;
 pub use dpop_nonce_cache::DpopNonceCache;
 pub use mls_auth::{
-    calculate_ath, calculate_rfc7638_jkt, generate_dpop_proof, p256_jwk_thumbprint,
-    p256_verifying_key_thumbprint, parse_p256_signing_key, proxy_body_limit,
+    account_deletion_headers, calculate_ath, calculate_rfc7638_jkt, generate_dpop_proof,
+    p256_jwk_thumbprint, p256_verifying_key_thumbprint, parse_p256_signing_key, proxy_body_limit,
     public_p256_jwk_from_signing_key, public_p256_jwk_from_verifying_key, verify_dpop_proof,
-    DpopProofClaims, DpopProofHeader, MlsAuthService, PublicP256Jwk, CHAT_ENDPOINTS,
+    DpopProofClaims, DpopProofHeader, MlsAuthService, PublicP256Jwk, ACCOUNT_DELETION_HEADERS,
+    CHAT_ENDPOINTS, DELETE_ACCOUNT_DATA_NSID,
 };
 pub use oauth_upgrade::{
     is_allowed_upgrade_scope, is_valid_browser_nonce, validate_additional_scopes,

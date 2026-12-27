@@ -14,7 +14,7 @@ Apps using the gateway authenticate to `catbird` with an opaque Nest session ide
 
 ## Route encrypted chat (`#74`, `#75`)
 
-MLS sequencing and ephemeral ciphertext storage live in **`mls-ds`**, while `catbird` proxies the **44 authenticated `blue.catbird.chat.*` HTTP XRPC methods** (`CHAT_ENDPOINTS`, matching `blue.catbird.chat.authFull`) whenever chat routing is enabled:
+MLS sequencing and ephemeral ciphertext storage live in **`mls-ds`**, while `catbird` proxies the **45 authenticated `blue.catbird.chat.*` HTTP XRPC methods** (`CHAT_ENDPOINTS`, matching `blue.catbird.chat.authFull`) whenever chat routing is enabled:
 
 - Resolves each account's home delivery service primarily from their public PDS record `blue.catbird.chat.declaration/self` (`#75`, failing closed on malformed or unavailable declarations and falling back to `#atproto_mls` only on `RecordNotFound`).
 - Enforces pre-mint body limits (`16 MiB` direct-request publication, `64 KiB` direct-request preparation, `10 MiB` default), mints a short-lived PDS `getServiceAuth` JWT (`aud = <ds_did>#atproto_mls`, `lxm = <method>`), and forwards client device signatures and `x-catbird-chat-device-id` ([`catbird/src/services/mls_auth.rs`](catbird/src/services/mls_auth.rs)).
