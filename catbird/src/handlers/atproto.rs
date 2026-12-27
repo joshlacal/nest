@@ -2644,7 +2644,7 @@ pub async fn proxy_xrpc(
         let (status, response_headers, response_body) =
             if MlsAuthService::is_clean_chat_lexicon(&lexicon) {
                 mls_service
-                    .proxy_clean_chat_request_with_read_headers(
+                    .proxy_clean_chat_request_with_signed_headers(
                         &session,
                         method.try_into().unwrap_or(reqwest::Method::GET),
                         &lexicon,
@@ -2654,6 +2654,7 @@ pub async fn proxy_xrpc(
                         device_id_header,
                         dpop_data.as_ref().map(|ext| &ext.0),
                         Some((chat_read_claim, chat_read_sig)),
+                        crate::services::account_deletion_headers(&lexicon, &headers),
                     )
                     .await?
             } else {

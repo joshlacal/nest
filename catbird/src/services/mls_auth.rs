@@ -23,8 +23,38 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Erases the account's data on its delivery service.
+pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.chat.deleteAccountData";
+
+/// Headers that carry a [`DELETE_ACCOUNT_DATA_NSID`] request's device signature and repository
+/// proofs, and its request for confirmed erasure. The delivery service refuses a deletion whose
+/// write headers are missing, so the proxy passes these on unchanged.
+pub const ACCOUNT_DELETION_HEADERS: [&str; 5] = [
+    "catbird-partridge-write",
+    "catbird-partridge-write-signature",
+    "catbird-partridge-key-proof",
+    "catbird-partridge-revocation-proof",
+    "catbird-require-erasure-completion",
+];
+
+/// The [`ACCOUNT_DELETION_HEADERS`] of a client's deletion request. Empty for every other method.
+pub fn account_deletion_headers(
+    lexicon: &str,
+    client_headers: &reqwest::header::HeaderMap,
+) -> reqwest::header::HeaderMap {
+    let mut forwarded = reqwest::header::HeaderMap::new();
+    if lexicon == DELETE_ACCOUNT_DATA_NSID {
+        for name in ACCOUNT_DELETION_HEADERS {
+            for value in client_headers.get_all(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+    }
+    forwarded
+}
+
 /// Every authenticated clean-chat procedure the delivery service serves under `blue.catbird.chat.*`
-/// (`D-01` + `Wave-1b` + invite links: exact 44 live RPCs from `blue.catbird.chat.authFull`;
+/// (`D-01` + `Wave-1b` + invite links: exact 45 live RPCs from `blue.catbird.chat.authFull`;
 /// public unauthenticated `blue.catbird.chat.getInviteLinkPreview` and WS-only
 /// `blue.catbird.chat.subscribeEvents` are intentionally excluded).
 pub const CHAT_ENDPOINTS: &[&str] = &[
@@ -39,6 +69,7 @@ pub const CHAT_ENDPOINTS: &[&str] = &[
     "blue.catbird.chat.closeConversation",
     "blue.catbird.chat.createConversation",
     "blue.catbird.chat.createInviteLink",
+    DELETE_ACCOUNT_DATA_NSID,
     "blue.catbird.chat.enrollDevice",
     "blue.catbird.chat.getConversationState",
     "blue.catbird.chat.getConversations",
@@ -566,7 +597,7 @@ impl MlsAuthService {
         device_id_override: Option<&str>,
         dpop_data: Option<&crate::middleware::SessionDpopData>,
     ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
-        self.proxy_clean_chat_request_with_read_headers(
+        self.proxy_clean_chat_request_with_signed_headers(
             session,
             method,
             lexicon,
@@ -576,14 +607,16 @@ impl MlsAuthService {
             device_id_override,
             dpop_data,
             None,
+            reqwest::header::HeaderMap::new(),
         )
         .await
     }
 
     /// Make a clean-chat authenticated request while preserving optional Ed25519
-    /// `catbird-chat-read` / `catbird-chat-read-signature` headers (`M-F07`).
+    /// `catbird-chat-read` / `catbird-chat-read-signature` headers (`M-F07`) and the signed
+    /// headers of an account deletion ([`account_deletion_headers`]).
     #[allow(clippy::too_many_arguments)]
-    pub async fn proxy_clean_chat_request_with_read_headers(
+    pub async fn proxy_clean_chat_request_with_signed_headers(
         &self,
         session: &CatbirdSession,
         method: reqwest::Method,
@@ -594,6 +627,7 @@ impl MlsAuthService {
         device_id_override: Option<&str>,
         dpop_data: Option<&crate::middleware::SessionDpopData>,
         chat_read_headers: Option<(Option<&str>, Option<&str>)>,
+        deletion_headers: reqwest::header::HeaderMap,
     ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
         let service_url = self
             .service_url()
@@ -650,7 +684,8 @@ impl MlsAuthService {
             .http_client
             .request(method, &url)
             .header("Authorization", format!("Bearer {}", token))
-            .header("x-catbird-chat-device-id", &device_id);
+            .header("x-catbird-chat-device-id", &device_id)
+            .headers(deletion_headers);
 
         if let Some((read_claim, read_sig)) = chat_read_headers {
             if let Some(claim) = read_claim {
@@ -1226,7 +1261,7 @@ mod tests {
 
     #[test]
     fn invite_link_and_join_request_procedures_are_allowlisted_and_sorted() {
-        assert_eq!(CHAT_ENDPOINTS.len(), 44);
+        assert_eq!(CHAT_ENDPOINTS.len(), 45);
         assert!(
             CHAT_ENDPOINTS.windows(2).all(|pair| pair[0] < pair[1]),
             "CHAT_ENDPOINTS must be strictly sorted and deduplicated"
@@ -1254,6 +1289,29 @@ mod tests {
     }
 
     #[test]
+    fn only_account_deletion_forwards_the_signed_deletion_headers() {
+        let mut client = reqwest::header::HeaderMap::new();
+        for name in ACCOUNT_DELETION_HEADERS {
+            client.insert(name, "signed".parse().unwrap());
+        }
+        client.insert("cookie", "catbird_session=secret".parse().unwrap());
+        client.insert("authorization", "Bearer session".parse().unwrap());
+
+        let forwarded = account_deletion_headers(DELETE_ACCOUNT_DATA_NSID, &client);
+        assert_eq!(forwarded.len(), ACCOUNT_DELETION_HEADERS.len());
+        assert!(ACCOUNT_DELETION_HEADERS
+            .iter()
+            .all(|name| forwarded.get(*name).is_some_and(|value| value == "signed")));
+
+        for nsid in CHAT_ENDPOINTS
+            .iter()
+            .filter(|nsid| **nsid != DELETE_ACCOUNT_DATA_NSID)
+        {
+            assert!(account_deletion_headers(nsid, &client).is_empty(), "{nsid}");
+        }
+    }
+
+    #[test]
     fn test_is_mls_lexicon_recognition() {
         // Legacy v1 MLS endpoints must NOT be routed as active MLS endpoints
         assert!(!MlsAuthService::is_mls_lexicon(
@@ -1272,7 +1330,7 @@ mod tests {
             "blue.catbird.mlsChat.getConvos"
         ));
 
-        // All 44 authenticated clean-chat procedures
+        // All 45 authenticated clean-chat procedures
         for endpoint in CHAT_ENDPOINTS {
             assert!(
                 MlsAuthService::is_mls_lexicon(endpoint),

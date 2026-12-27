@@ -876,6 +876,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_deletion_reaches_the_delivery_service_with_its_signed_headers() {
+        use crate::services::{
+            account_deletion_headers, MlsAuthService, ACCOUNT_DELETION_HEADERS,
+            DELETE_ACCOUNT_DATA_NSID,
+        };
+
+        let pds = MockPds::new().await;
+        let chat_ds = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&chat_ds)
+            .await;
+        let mut config = AppConfig::load().unwrap();
+        config.chat.enabled = true;
+        config.chat.ds_internal_url = chat_ds.uri();
+        let mut state = Arc::into_inner(test_state().await).expect("sole owner");
+        state.config = Arc::new(config);
+        let mls = MlsAuthService::new(Arc::new(state));
+        let session = test_session("did:plc:alice-deletes", &pds.uri());
+        let dpop = test_dpop_data();
+
+        let mut client_headers = reqwest::header::HeaderMap::new();
+        for name in ACCOUNT_DELETION_HEADERS {
+            client_headers.insert(name, "signed".parse().unwrap());
+        }
+        for nsid in [DELETE_ACCOUNT_DATA_NSID, "blue.catbird.chat.revokeDevice"] {
+            let (status, _, _) = mls
+                .proxy_clean_chat_request_with_signed_headers(
+                    &session,
+                    reqwest::Method::POST,
+                    nsid,
+                    None,
+                    Some(bytes::Bytes::from_static(b"{}")),
+                    Some("application/json"),
+                    Some("device-valid-1"),
+                    Some(&dpop),
+                    None,
+                    account_deletion_headers(nsid, &client_headers),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+        }
+
+        let requests = chat_ds.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let (deletion, revocation) = (&requests[0], &requests[1]);
+        assert!(deletion.url.path().ends_with(DELETE_ACCOUNT_DATA_NSID));
+        assert_eq!(deletion.body, b"{}");
+        for name in ACCOUNT_DELETION_HEADERS {
+            assert_eq!(deletion.headers.get(name).unwrap(), "signed", "{name}");
+            assert!(revocation.headers.get(name).is_none(), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn missing_dpop_data_fails_closed_instead_of_random_key() {
         let pds = MockPds::new().await;
         let provider = ServiceAuthProvider::new(test_state().await);
