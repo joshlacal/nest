@@ -153,6 +153,7 @@ async fn make_test_app_state(
             max_scopes: vec!["atproto".into()],
             scopes: vec!["atproto".into()],
             spaces_sign_in_scopes: Vec::new(),
+            extra_sign_in_scopes: Vec::new(),
         },
         mls: Default::default(),
         push: Default::default(),

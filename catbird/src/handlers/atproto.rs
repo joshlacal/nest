@@ -79,30 +79,107 @@ fn direct_browser_nonce_compatibility_preserves_binding_when_present() {
     assert!(validate_direct_browser_nonce(None, Some("nonce"), true).is_ok());
 }
 
-/// The wider sign-in request for an account whose server implements Spaces: the sign-in
-/// scopes plus the configured Spaces ones, raw spellings kept byte-exact. For Catmos
-/// (`catmos-web`), bundles the encrypted-chat/Partridge Spaces scopes declared in
-/// `catmos_oauth_upgrade_scopes` (omitting Circle scopes) so fresh logins on Spaces servers
-/// need no second consent screen. Returns `None` when the feature is off (`spaces_sign_in_scopes`
-/// empty), when the profile's declared maximum scopes omit the Spaces set, or for any server
-/// the probe does not positively identify. See [`crate::services::spaces_probe`].
-async fn spaces_sign_in_request(
+/// One set of scopes to ask an authorization server for: the raw spellings sent byte-exact in
+/// the PAR, and the same list parsed.
+struct SignInRequest {
+    raw: Vec<String>,
+    parsed: Vec<crate::services::gateway_scope::Scope>,
+    is_legacy: bool,
+}
+
+impl SignInRequest {
+    fn new(raw: Vec<String>, is_legacy: bool) -> Result<Self, AppError> {
+        let parsed = crate::config::OAuthConfig::parse_and_validate_scopes(&raw)
+            .map_err(|e| AppError::Internal(format!("Invalid sign-in OAuth scopes: {e}")))?;
+        Ok(Self {
+            raw,
+            parsed,
+            is_legacy,
+        })
+    }
+}
+
+/// The sign-in requests to try, widest first. Each later one is sent only when the
+/// authorization server refuses the one before it with `invalid_scope`:
+///
+/// 1. everything the app can use: the sign-in scopes, the Spaces scopes when the account's
+///    server implements Spaces, and `extra_sign_in_scopes`;
+/// 2. the same without `extra_sign_in_scopes`;
+/// 3. the same without the Spaces scopes, so a server that refuses only those still grants
+///    the extra ones;
+/// 4. the sign-in scopes alone;
+/// 5. the legacy scopes, for a server that does not know granular ones.
+///
+/// A step equal to an earlier one is left out. For Catmos (`catmos-web`) the Spaces scopes
+/// are the encrypted-chat/Partridge ones declared in `catmos_oauth_upgrade_scopes` (no Circle
+/// scopes) and there are no extra ones. A legacy `initial_scopes` (the operator's rollback)
+/// gets no extra ones either.
+async fn sign_in_requests(
     state: &AppState,
     is_catmos: bool,
     oauth_client: &crate::services::petrel_oauth::GatewayOAuth,
     identifier: &str,
-    raw_requested_scopes: &[String],
-) -> Result<Option<(Vec<String>, Vec<crate::services::gateway_scope::Scope>)>, AppError> {
-    if state.config.oauth.spaces_sign_in_scopes.is_empty() {
-        return Ok(None);
+    raw_requested_scopes: Vec<String>,
+    parsed_requested_scopes: &[crate::services::gateway_scope::Scope],
+) -> Result<Vec<SignInRequest>, AppError> {
+    let with_spaces = match spaces_sign_in_scopes(state, is_catmos, oauth_client, identifier).await
+    {
+        Some(spaces) => crate::config::derive_max_scopes(&raw_requested_scopes, &spaces),
+        None => raw_requested_scopes.clone(),
+    };
+    let takes_extra = !is_catmos
+        && crate::services::oauth_authorize::is_granular_sign_in_scopes(parsed_requested_scopes);
+    let with_extra = |scopes: &[String]| {
+        if takes_extra {
+            crate::config::derive_max_scopes(scopes, &state.config.oauth.extra_sign_in_scopes)
+        } else {
+            scopes.to_vec()
+        }
+    };
+
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    for list in [
+        with_extra(&with_spaces),
+        with_spaces,
+        with_extra(&raw_requested_scopes),
+        raw_requested_scopes,
+    ] {
+        if !lists.contains(&list) {
+            lists.push(list);
+        }
     }
-    let extra = if is_catmos {
+    let mut requests = lists
+        .into_iter()
+        .map(|raw| SignInRequest::new(raw, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(legacy) =
+        legacy_fallback_scopes_for_login(state, is_catmos, parsed_requested_scopes)
+    {
+        requests.push(SignInRequest::new(legacy, true)?);
+    }
+    Ok(requests)
+}
+
+/// The scopes to add for an account whose server implements Spaces, or `None` when the
+/// feature is off (`spaces_sign_in_scopes` empty), when the profile's declared maximum scopes
+/// omit the Spaces set, or for any server the probe does not positively identify. See
+/// [`crate::services::spaces_probe`].
+async fn spaces_sign_in_scopes(
+    state: &AppState,
+    is_catmos: bool,
+    oauth_client: &crate::services::petrel_oauth::GatewayOAuth,
+    identifier: &str,
+) -> Option<Vec<String>> {
+    if state.config.oauth.spaces_sign_in_scopes.is_empty() {
+        return None;
+    }
+    let spaces = if is_catmos {
         crate::config::catmos_spaces_sign_in_scopes(&state.catmos_oauth_upgrade_scopes)
     } else {
         state.config.oauth.spaces_sign_in_scopes.clone()
     };
-    if extra.is_empty() {
-        return Ok(None);
+    if spaces.is_empty() {
+        return None;
     }
     let supported = oauth_client.account_supports_spaces(identifier).await;
     tracing::info!(
@@ -110,13 +187,7 @@ async fn spaces_sign_in_request(
         is_catmos = is_catmos,
         "Sign-in scope selection by server Spaces support"
     );
-    if !supported {
-        return Ok(None);
-    }
-    let raw = crate::config::derive_max_scopes(raw_requested_scopes, &extra);
-    let parsed = crate::config::OAuthConfig::parse_and_validate_scopes(&raw)
-        .map_err(|e| AppError::Internal(format!("Invalid Spaces sign-in OAuth scopes: {e}")))?;
-    Ok(Some((raw, parsed)))
+    supported.then_some(spaces)
 }
 
 fn direct_callback_redirect(session_id: &str, is_catmos: bool, legacy_handoff: bool) -> String {
@@ -356,111 +427,57 @@ pub async fn login(
     // Generate a correlation ID for this login before Petrel creates its single-use state.
     let mut session_nonce = uuid::Uuid::new_v4().to_string();
 
-    // `start_auth` would ignore a per-request scope set: it forwards only
-    // `prompt` and `state` into the PAR, which then takes its scope from the
-    // client metadata. Left alone, sign-in would request the full declared
-    // `max_scopes`, including the account-management permissions that are meant
-    // to be asked for only on a later just-in-time upgrade. See
-    // `services::oauth_authorize`.
+    // `start_auth` would ignore a per-request scope set: it forwards only `prompt` and
+    // `state` into the PAR, which then takes its scope from the client metadata. Sign-in
+    // must choose its scopes per server instead, because one that does not implement Spaces
+    // refuses the full declared `max_scopes`. See `services::oauth_authorize`.
     //
-    // If granular sign-in scopes are rejected by an older authorization server
-    // with `invalid_scope`, retry PAR once with legacy scopes.
-    //
-    // A server that implements Spaces is first asked for the encrypted-chat scopes in the
-    // same request, since chat cannot enrol a device there without them. If that wider
-    // request is refused with `invalid_scope` (for example while the published client
-    // metadata does not list them yet), sign-in continues with the unchanged request below.
-    let spaces_attempt = match spaces_sign_in_request(
+    // The widest request goes first, and each refusal with `invalid_scope` moves on to the
+    // next narrower one, so a server that cannot grant a newer permission still signs the
+    // account in with the granular set, and only one that knows no granular scopes gets the
+    // legacy request.
+    let mut attempts = sign_in_requests(
         &state,
         is_catmos,
         oauth_client,
         identifier,
-        &raw_requested_scopes,
+        raw_requested_scopes,
+        &parsed_requested_scopes,
     )
     .await?
-    {
-        Some((spaces_raw, spaces_parsed)) => {
-            match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
-                oauth_client,
-                identifier,
-                &spaces_parsed,
-                &spaces_raw,
-                &session_nonce,
-                None,
-            )
-            .await
-            {
-                Ok(url) => Some((url, spaces_raw)),
-                Err(crate::services::petrel_oauth::OAuthStartError::InvalidScope(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Authorization server rejected the Spaces sign-in scopes with invalid_scope; retrying without them"
-                    );
-                    session_nonce = uuid::Uuid::new_v4().to_string();
-                    None
-                }
-                Err(crate::services::petrel_oauth::OAuthStartError::Other(err)) => {
-                    tracing::error!(error = %err, "Authorization initiation failed");
-                    return Err(AppError::OAuth("Authorization initiation failed".into()));
-                }
-            }
-        }
-        None => None,
-    };
-    let (auth_url, final_requested_scopes, used_legacy_fallback) = if let Some((url, raw)) =
-        spaces_attempt
-    {
-        (url, raw, false)
-    } else {
+    .into_iter()
+    .peekable();
+    let (auth_url, final_requested_scopes, used_legacy_fallback) = loop {
+        let Some(request) = attempts.next() else {
+            return Err(AppError::OAuth("Authorization initiation failed".into()));
+        };
         match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
             oauth_client,
             identifier,
-            &parsed_requested_scopes,
-            &raw_requested_scopes,
+            &request.parsed,
+            &request.raw,
             &session_nonce,
             None,
         )
         .await
         {
-            Ok(url) => (url, raw_requested_scopes, false),
-            Err(crate::services::petrel_oauth::OAuthStartError::InvalidScope(err)) => {
-                if let Some(fallback_raw) =
-                    legacy_fallback_scopes_for_login(&state, is_catmos, &parsed_requested_scopes)
-                {
-                    tracing::warn!(
-                        error = %err,
-                        client_selector = %client_selector,
-                        "Authorization server rejected granular sign-in scopes with invalid_scope; retrying once with legacy scopes"
-                    );
-                    let fallback_parsed =
-                        crate::config::OAuthConfig::parse_and_validate_scopes(&fallback_raw)
-                            .map_err(|e| {
-                                AppError::Internal(format!("Invalid legacy fallback scopes: {e}"))
-                            })?;
-                    session_nonce = uuid::Uuid::new_v4().to_string();
-                    let url = crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
-                        oauth_client,
-                        identifier,
-                        &fallback_parsed,
-                        &fallback_raw,
-                        &session_nonce,
-                        None,
-                    )
-                    .await
-                    .map_err(|retry_err| {
-                        tracing::error!(
-                            error = %retry_err,
-                            "Legacy fallback authorization initiation failed after invalid_scope"
-                        );
-                        AppError::OAuth("Authorization initiation failed".into())
-                    })?;
-                    (url, fallback_raw, true)
-                } else {
-                    tracing::error!(error = %err, "Authorization initiation failed with invalid_scope");
-                    return Err(AppError::OAuth("Authorization initiation failed".into()));
-                }
+            Ok(url) => break (url, request.raw, request.is_legacy),
+            Err(crate::services::petrel_oauth::OAuthStartError::InvalidScope(err))
+                if attempts.peek().is_some() =>
+            {
+                tracing::warn!(
+                    error = %err,
+                    client_selector = %client_selector,
+                    refused_scope_count = request.raw.len(),
+                    next_is_legacy = attempts.peek().is_some_and(|next| next.is_legacy),
+                    "Authorization server rejected the sign-in scopes with invalid_scope; retrying with fewer"
+                );
+                session_nonce = uuid::Uuid::new_v4().to_string();
             }
-            Err(crate::services::petrel_oauth::OAuthStartError::Other(err)) => {
+            Err(
+                crate::services::petrel_oauth::OAuthStartError::InvalidScope(err)
+                | crate::services::petrel_oauth::OAuthStartError::Other(err),
+            ) => {
                 tracing::error!(error = %err, "Authorization initiation failed");
                 return Err(AppError::OAuth("Authorization initiation failed".into()));
             }

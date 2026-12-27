@@ -6,13 +6,17 @@
 //! The probe is one unauthenticated `GET com.atproto.space.getSpace` with no parameters. A
 //! server that implements the method validates the parameters before it looks at
 //! credentials and answers `400 InvalidRequest`. A server that does not implement it never
-//! gets that far: it answers `401 AuthMissing` (bsky.social hosts, which hand unknown methods
-//! to an authenticated proxy), `404`, or `501 MethodNotImplemented`. Observed 2026-11-19:
-//! spaces-alpha.host.bsky.network and swan.place answer 400, bsky.social and its hosts 401.
+//! gets that far: it answers `401 AuthMissing` (servers that hand unknown methods to an
+//! authenticated proxy), `404`, or `501 MethodNotImplemented`. Bluesky's hosts
+//! (`*.host.bsky.network`) and swan.place answer 400.
+//!
+//! `https://bsky.social` itself is the entryway those hosts share: it stores no accounts and
+//! answers every unknown method with 401. A sign-in that names only the entryway (an email
+//! sign-in or a new account) says nothing about the host, so it gets the answer for the hosts.
 //!
 //! Anything other than that exact `400 InvalidRequest` counts as "no", including a timeout
 //! or an unreadable body. A wrong "no" costs one account a later permission prompt; a wrong
-//! "yes" would change the sign-in request for a server that never asked for it.
+//! "yes" costs one refused request, after which sign-in asks again without these scopes.
 
 use std::time::Duration;
 
@@ -26,6 +30,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROBE_BODY_BYTES: u64 = 4096;
 
 const PROBE_METHOD: &str = "com.atproto.space.getSpace";
+
+/// The sign-in server in front of Bluesky's own hosts, all of which implement Spaces.
+const BLUESKY_ENTRYWAY_HOST: &str = "bsky.social";
+
+fn is_bluesky_entryway(pds_url: &str) -> bool {
+    url::Url::parse(pds_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some(BLUESKY_ENTRYWAY_HOST)
+            && url.port().is_none()
+    })
+}
 
 /// Whether a probe response is the parameter-validation error of an implemented method.
 pub fn response_shows_spaces_support(status: u16, body: &[u8]) -> bool {
@@ -45,6 +60,9 @@ pub fn response_shows_spaces_support(status: u16, body: &[u8]) -> bool {
 pub async fn pds_supports_spaces(transport: &SharedTransport, pds_url: &str) -> bool {
     if crate::services::validate_pds_url(pds_url).is_err() {
         return false;
+    }
+    if is_bluesky_entryway(pds_url) {
+        return true;
     }
     let url = format!("{}/xrpc/{PROBE_METHOD}", pds_url.trim_end_matches('/'));
     let Ok(request) = http::Request::get(url).body(Bytes::new()) else {
@@ -68,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_parameter_error_from_the_method_means_spaces_is_implemented() {
-        // spaces-alpha.host.bsky.network
+        // *.host.bsky.network
         assert!(supports(
             400,
             br#"{"error":"InvalidRequest","message":"Invalid com.atproto.space.getSpace params: Missing required key \"space\""}"#
@@ -79,7 +97,7 @@ mod tests {
 
     #[test]
     fn servers_without_spaces_are_not_mistaken_for_ones_with_it() {
-        // bsky.social hosts: unknown methods reach an authenticated proxy.
+        // Servers that hand unknown methods to an authenticated proxy.
         assert!(!supports(
             401,
             br#"{"error":"AuthMissing","message":"Authentication Required"}"#
@@ -174,9 +192,26 @@ mod tests {
             Err(petrel::net::TransportError::ResponseTooLarge { limit: 4096 }),
         ] {
             let label = format!("{answer:?}");
-            let (yes, seen) = probe("https://bsky.social", answer).await;
+            let (yes, seen) = probe("https://pds.example.com", answer).await;
             assert!(!yes, "{label}");
             assert_eq!(seen.len(), 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_bluesky_entryway_answers_for_its_hosts_without_a_request() {
+        for entryway in ["https://bsky.social", "https://bsky.social/"] {
+            let (yes, seen) = probe(entryway, Ok((401, br#"{"error":"AuthMissing"}"#))).await;
+            assert!(yes, "{entryway}");
+            assert!(seen.is_empty(), "{entryway}");
+        }
+        for other in [
+            "https://bsky.social.example.com",
+            "https://alice.bsky.social",
+            "https://bsky.social:8443",
+        ] {
+            let (yes, _) = probe(other, Ok((401, br#"{"error":"AuthMissing"}"#))).await;
+            assert!(!yes, "{other}");
         }
     }
 
