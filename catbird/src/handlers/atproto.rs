@@ -105,10 +105,12 @@ impl SignInRequest {
 /// 1. everything the app can use: the sign-in scopes, the Spaces scopes when the account's
 ///    server implements Spaces, and `extra_sign_in_scopes`;
 /// 2. the same without `extra_sign_in_scopes`;
-/// 3. the sign-in scopes alone;
-/// 4. the legacy scopes, for a server that does not know granular ones.
+/// 3. the same without the Spaces scopes, so a server that refuses only those still grants
+///    the extra ones;
+/// 4. the sign-in scopes alone;
+/// 5. the legacy scopes, for a server that does not know granular ones.
 ///
-/// A step equal to the one before it is left out. For Catmos (`catmos-web`) the Spaces scopes
+/// A step equal to an earlier one is left out. For Catmos (`catmos-web`) the Spaces scopes
 /// are the encrypted-chat/Partridge ones declared in `catmos_oauth_upgrade_scopes` (no Circle
 /// scopes) and there are no extra ones. A legacy `initial_scopes` (the operator's rollback)
 /// gets no extra ones either.
@@ -127,14 +129,25 @@ async fn sign_in_requests(
     };
     let takes_extra = !is_catmos
         && crate::services::oauth_authorize::is_granular_sign_in_scopes(parsed_requested_scopes);
-    let everything = if takes_extra {
-        crate::config::derive_max_scopes(&with_spaces, &state.config.oauth.extra_sign_in_scopes)
-    } else {
-        with_spaces.clone()
+    let with_extra = |scopes: &[String]| {
+        if takes_extra {
+            crate::config::derive_max_scopes(scopes, &state.config.oauth.extra_sign_in_scopes)
+        } else {
+            scopes.to_vec()
+        }
     };
 
-    let mut lists = vec![everything, with_spaces, raw_requested_scopes];
-    lists.dedup();
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    for list in [
+        with_extra(&with_spaces),
+        with_spaces,
+        with_extra(&raw_requested_scopes),
+        raw_requested_scopes,
+    ] {
+        if !lists.contains(&list) {
+            lists.push(list);
+        }
+    }
     let mut requests = lists
         .into_iter()
         .map(|raw| SignInRequest::new(raw, false))

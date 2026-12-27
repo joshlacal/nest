@@ -2898,7 +2898,7 @@ async fn test_login_on_servers_without_spaces_requests_everything_but_spaces_sco
 }
 
 #[tokio::test]
-async fn test_login_spaces_scopes_rejected_with_invalid_scope_retries_without_them() {
+async fn test_login_spaces_scopes_rejected_with_invalid_scope_keeps_extra_scopes() {
     let mock = MockServer::start().await;
     setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
     mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
@@ -2907,15 +2907,31 @@ async fn test_login_spaces_scopes_rejected_with_invalid_scope_retries_without_th
         setup_test_server_with_provider(Some(&mock)).await;
 
     let pars = login_par_scopes(&mock, &server).await;
-    assert_eq!(pars.len(), 3, "two Spaces attempts, then one plain retry");
+    assert_eq!(pars.len(), 3, "two Spaces attempts, then one without them");
     assert!(pars[..2]
         .iter()
         .all(|par| par.iter().any(|s| s.starts_with("space:"))));
     assert_eq!(
         pars[2],
-        default_core_scopes(),
-        "the last retry is the plain sign-in request"
+        default_core_and_extra_scopes(),
+        "refused Spaces scopes must not cost the extra scopes"
     );
+}
+
+#[tokio::test]
+async fn test_login_spaces_and_extra_scopes_rejected_ends_with_granular_scopes() {
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+    mount_par_refusing(&mock, "space:").await;
+    mount_par_refusing(&mock, "identity:handle").await;
+    let (_state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+
+    let pars = login_par_scopes(&mock, &server).await;
+    assert_eq!(pars.len(), 4, "each narrower request is tried once");
+    assert_eq!(pars[2], default_core_and_extra_scopes());
+    assert_eq!(pars[3], default_core_scopes());
 }
 
 #[tokio::test]
