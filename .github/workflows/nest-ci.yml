@@ -26,6 +26,44 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  security:
+    name: Secret scanning
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scan for hardcoded secrets
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  audit:
+    name: cargo-audit (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [catbird, circle-appview]
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock advisories
+        # Runs inside the service directory so catbird/.cargo/audit.toml is loaded automatically.
+        working-directory: ${{ matrix.service }}
+        run: cargo audit
+
   test:
     name: ${{ matrix.service }}
     runs-on: ubuntu-latest
@@ -52,7 +90,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - name: Checkout nest
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: nest
 
@@ -84,7 +122,7 @@ jobs:
 
       - name: Clone catbird-intel for the intel proxy end-to-end test
         if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: joshlacal/catbird-intel
           path: catbird-intel
@@ -116,7 +154,7 @@ jobs:
           toolchain: 1.97.1
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: nest/${{ matrix.service }}
 
