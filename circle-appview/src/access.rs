@@ -573,6 +573,123 @@ pub async fn ensure_active_account(state: &AppState, did: &str) -> Result<(), Ap
     crate::identity_events::require_active_account(&state.db, did).await
 }
 
+fn check_account_row(
+    active: Option<bool>,
+    status: Option<&str>,
+    restricted: bool,
+) -> Result<(), AppError> {
+    match (active, status, restricted) {
+        (Some(false), Some("deleted"), _) => Err(AppError::AccessRemoved("Account deleted".into())),
+        (Some(false), _, _) => Err(AppError::Forbidden(
+            "Account temporarily unavailable".into(),
+        )),
+        (_, _, true) => Err(AppError::Forbidden("Account unavailable".into())),
+        _ => Ok(()),
+    }
+}
+
+async fn fetch_account_statuses(
+    db: &PgPool,
+    dids: &[String],
+) -> Result<HashMap<String, (Option<bool>, Option<String>, bool)>, AppError> {
+    let rows: Vec<(String, Option<bool>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT u.did, s.active, s.status, \
+                EXISTS(SELECT 1 FROM moderation_account_labels l \
+                        WHERE l.did = u.did AND NOT l.neg AND (l.exp IS NULL OR l.exp > $2)) AS restricted \
+           FROM unnest($1::text[]) AS u(did) \
+      LEFT JOIN circle_account_status s ON s.did = u.did",
+    )
+    .bind(dids)
+    .bind(Utc::now())
+    .fetch_all(db)
+    .await
+    .map_err(AppError::Database)?;
+    Ok(rows
+        .into_iter()
+        .map(|(did, active, status, restricted)| (did, (active, status, restricted)))
+        .collect())
+}
+
+/// Batched equivalent of [`ensure_active_account`]: verifies relay health once,
+/// loads account lifecycle and moderation status for all distinct DIDs in one
+/// query, refreshes only unknown DIDs against their PDS, and checks every DID
+/// in input order.
+pub fn ensure_active_accounts<'a, I>(
+    state: &'a AppState,
+    dids: I,
+) -> impl std::future::Future<Output = Result<(), AppError>> + Send + 'a
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let ordered: Vec<String> = dids
+        .into_iter()
+        .filter(|did| seen.insert(*did))
+        .map(str::to_owned)
+        .collect();
+    ensure_active_accounts_owned(state, ordered)
+}
+
+async fn ensure_active_accounts_owned(
+    state: &AppState,
+    ordered: Vec<String>,
+) -> Result<(), AppError> {
+    if ordered.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(relay) = &state.config.identity_relay_url {
+        if !crate::identity_events::is_healthy(&state.db, relay.as_str()).await? {
+            return Err(AppError::UnsupportedPds(
+                "Account lifecycle synchronization is not ready".into(),
+            ));
+        }
+    }
+
+    let mut statuses = fetch_account_statuses(&state.db, &ordered).await?;
+
+    if let Some(relay) = &state.config.identity_relay_url {
+        let mut unknown = Vec::new();
+        for did in &ordered {
+            let (active, status, restricted) = statuses
+                .get(did)
+                .map(|(a, s, r)| (*a, s.as_deref(), *r))
+                .unwrap_or((None, None, false));
+            if active.is_none() {
+                unknown.push(did.clone());
+            } else if unknown.is_empty() {
+                // Fail fast on earlier known-inactive DIDs before hitting PDS
+                // for later unknown DIDs, matching sequential order.
+                check_account_row(active, status, restricted)?;
+            }
+        }
+        if !unknown.is_empty() {
+            let relay_str = relay.as_str();
+            let results: Vec<Result<(), AppError>> = futures_util::stream::iter(unknown.clone())
+                .map(|did| async move {
+                    crate::identity_events::refresh_account(state, &did, relay_str, 0)
+                        .await
+                        .map_err(|_| AppError::Forbidden("Account status is not confirmed".into()))
+                })
+                .buffered(MAX_CONCURRENT_REFRESHES)
+                .collect()
+                .await;
+            for result in results {
+                result?;
+            }
+            let refreshed = fetch_account_statuses(&state.db, &unknown).await?;
+            statuses.extend(refreshed);
+        }
+    }
+
+    for did in &ordered {
+        if let Some((active, status, restricted)) = statuses.get(did) {
+            check_account_row(*active, status.as_deref(), *restricted)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verify service-auth subject is in the cached member list for the target Circle,
 /// revalidating against the owner's PDS on cache miss, stale cache, or cached denial.
 /// Returns explicit MemberAccessOutcome to distinguish authorized, removed, and indeterminate outcomes.
@@ -685,6 +802,225 @@ pub async fn check_member_access(
         MemberAccessOutcome::IndeterminateDenied => Err(AppError::Forbidden(
             "Unable to establish membership: member list unreadable from upstream".into(),
         )),
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SpaceAccessRow {
+    space_uri: String,
+    deleted_at: Option<DateTime<Utc>>,
+    app_access_granted: bool,
+    access_epoch: i64,
+    authority_did: String,
+    last_refreshed_at: Option<DateTime<Utc>>,
+    meta_access_epoch: Option<i64>,
+    meta_app_access_granted: Option<bool>,
+    viewer_can_read: bool,
+}
+
+/// Batched equivalent of [`verify_member_access`]: verifies every distinct Space
+/// in `space_uris` for `user_did` in constant database round-trips on warm cache
+/// hits, triggers background refreshes for soft-stale Spaces, and runs bounded
+/// concurrent PDS refreshes only for Spaces that are hard-stale, missing,
+/// epoch-mismatched, or cache-denied.
+pub fn verify_members_access<'a, I>(
+    state: &'a AppState,
+    space_uris: I,
+    user_did: &'a str,
+) -> impl std::future::Future<Output = Result<Vec<(String, MemberAccessOutcome)>, AppError>> + Send + 'a
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let ordered_spaces: Vec<String> = space_uris
+        .into_iter()
+        .filter(|space| seen.insert(*space))
+        .map(str::to_owned)
+        .collect();
+    verify_members_access_owned(state, ordered_spaces, user_did)
+}
+
+async fn verify_members_access_owned(
+    state: &AppState,
+    ordered_spaces: Vec<String>,
+    user_did: &str,
+) -> Result<Vec<(String, MemberAccessOutcome)>, AppError> {
+    if ordered_spaces.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 1. Load Circle metadata, cache metadata, and viewer membership in one query.
+    let rows: Vec<SpaceAccessRow> = sqlx::query_as(
+        r#"
+        SELECT
+            c.space_uri,
+            c.deleted_at,
+            c.app_access_granted,
+            c.access_epoch,
+            c.authority_did,
+            meta.last_refreshed_at,
+            meta.access_epoch AS meta_access_epoch,
+            meta.app_access_granted AS meta_app_access_granted,
+            (m.member_did IS NOT NULL) AS viewer_can_read
+        FROM circles c
+        LEFT JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri
+        LEFT JOIN circle_member_cache m
+            ON m.space_uri = c.space_uri
+           AND m.member_did = $2
+           AND m.can_read = true
+        WHERE c.space_uri = ANY($1)
+        "#,
+    )
+    .bind(&ordered_spaces)
+    .bind(user_did)
+    .fetch_all(&state.db)
+    .await
+    .map_err(AppError::Database)?;
+
+    let rows_by_space: HashMap<String, SpaceAccessRow> = rows
+        .into_iter()
+        .map(|row| (row.space_uri.clone(), row))
+        .collect();
+
+    for space_uri in &ordered_spaces {
+        let Some(row) = rows_by_space.get(space_uri) else {
+            return Err(AppError::NotFound("Circle not found".into()));
+        };
+        if row.deleted_at.is_some() || !row.app_access_granted {
+            return Err(AppError::AccessRemoved(
+                "Circle deleted or allowedApps revoked".into(),
+            ));
+        }
+    }
+
+    // 2. Verify relay health, viewer account, and all distinct authority accounts once.
+    {
+        let account_dids = std::iter::once(user_did).chain(
+            ordered_spaces
+                .iter()
+                .map(|space_uri| rows_by_space[space_uri].authority_did.as_str()),
+        );
+        ensure_active_accounts(state, account_dids)
+    }
+    .await?;
+
+    // 3. Evaluate cache freshness for each Space, schedule soft-stale background
+    //    refreshes once, and collect hard-stale/missing/cache-denied Spaces.
+    let now = Utc::now();
+    let mut outcomes: HashMap<String, MemberAccessOutcome> =
+        HashMap::with_capacity(ordered_spaces.len());
+    let mut soft_stale = Vec::new();
+    let mut needs_refresh = Vec::new();
+
+    for space_uri in &ordered_spaces {
+        let row = &rows_by_space[space_uri];
+        let is_authority = user_did == row.authority_did;
+        let cache_age = match (
+            row.last_refreshed_at,
+            row.meta_access_epoch,
+            row.meta_app_access_granted,
+        ) {
+            (Some(refreshed_at), Some(meta_epoch), Some(true))
+                if meta_epoch == row.access_epoch =>
+            {
+                Some(now.signed_duration_since(refreshed_at).num_seconds())
+            }
+            _ => None,
+        };
+        let is_fresh = cache_age.is_some_and(|age| age < MEMBER_CACHE_HARD_TTL_SECS);
+        if cache_age.is_some_and(|age| {
+            (MEMBER_CACHE_SOFT_TTL_SECS..MEMBER_CACHE_HARD_TTL_SECS).contains(&age)
+        }) {
+            soft_stale.push(space_uri.clone());
+        }
+
+        if is_fresh && (is_authority || row.viewer_can_read) {
+            outcomes.insert(space_uri.clone(), MemberAccessOutcome::Authorized);
+        } else {
+            needs_refresh.push((space_uri.clone(), is_authority));
+        }
+    }
+
+    if !soft_stale.is_empty() {
+        spawn_background_refreshes(state, soft_stale);
+    }
+
+    if !needs_refresh.is_empty() {
+        let refreshed: Vec<(String, MemberAccessOutcome)> =
+            futures_util::stream::iter(needs_refresh)
+                .map(|(space_uri, is_authority)| async move {
+                    let outcome =
+                        match refresh_member_cache_unless_backing_off(state, &space_uri).await {
+                            Ok(members) => {
+                                if is_authority || members.iter().any(|m| m == user_did) {
+                                    MemberAccessOutcome::Authorized
+                                } else {
+                                    MemberAccessOutcome::DeniedNotMember
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    space = %space_fingerprint(&space_uri),
+                                    "Member cache refresh failed, denying access as indeterminate"
+                                );
+                                MemberAccessOutcome::IndeterminateDenied
+                            }
+                        };
+                    (space_uri, outcome)
+                })
+                .buffered(MAX_CONCURRENT_REFRESHES)
+                .collect()
+                .await;
+        outcomes.extend(refreshed);
+    }
+
+    Ok(ordered_spaces
+        .into_iter()
+        .map(|space_uri| {
+            let outcome = outcomes
+                .remove(&space_uri)
+                .unwrap_or(MemberAccessOutcome::IndeterminateDenied);
+            (space_uri, outcome)
+        })
+        .collect())
+}
+
+/// Batched equivalent of [`check_member_access`]: verifies `user_did` has read
+/// access to every distinct Space in `space_uris` with identical fail-closed
+/// error mapping (`NotFound`, `AccessRemoved`, `Forbidden`, `UnsupportedPds`).
+pub fn check_members_access<'a, I>(
+    state: &'a AppState,
+    space_uris: I,
+    user_did: &'a str,
+) -> impl std::future::Future<Output = Result<(), AppError>> + Send + 'a
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let ordered_spaces: Vec<String> = space_uris
+        .into_iter()
+        .filter(|space| seen.insert(*space))
+        .map(str::to_owned)
+        .collect();
+    async move {
+        for (_, outcome) in verify_members_access_owned(state, ordered_spaces, user_did).await? {
+            match outcome {
+                MemberAccessOutcome::Authorized => {}
+                MemberAccessOutcome::DeniedNotMember => {
+                    return Err(AppError::AccessRemoved(
+                        "Not authorized: user is not on the Circle member list".into(),
+                    ));
+                }
+                MemberAccessOutcome::IndeterminateDenied => {
+                    return Err(AppError::Forbidden(
+                        "Unable to establish membership: member list unreadable from upstream"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -359,22 +359,22 @@ pub async fn get_feed(
         None => (None, None),
     };
 
-    let rows: Vec<(
-        String,           // uri
-        String,           // cid
-        String,           // space_uri
-        String,           // circle_id
-        String,           // author_did
-        serde_json::Value,// record_json
-        DateTime<Utc>,    // indexed_at
-        String,           // collection
-        String,           // circle_name
-        String,           // circle_owner
-        bool,             // circle_muted
-        i64,              // like_count
-        i64,              // reply_count
-        Option<String>,   // viewer_like_uri
-    )> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct FeedPageRow {
+        uri: String,
+        cid: String,
+        space_uri: String,
+        circle_id: String,
+        author_did: String,
+        record_json: serde_json::Value,
+        indexed_at: DateTime<Utc>,
+        collection: String,
+        circle_name: String,
+        circle_owner: String,
+        circle_muted: bool,
+    }
+
+    let rows: Vec<FeedPageRow> = sqlx::query_as(
         r#"
         SELECT
             r.uri,
@@ -387,46 +387,7 @@ pub async fn get_feed(
             r.collection,
             c.display_name AS circle_name,
             c.authority_did AS circle_owner,
-            COALESCE(pref.muted, false) AS circle_muted,
-            (SELECT count(*) FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE l.post_uri = r.uri AND l.space_uri = r.space_uri) AS like_count,
-            (
-                SELECT count(*)
-                FROM circle_records rep
-                WHERE rep.parent_uri = r.uri
-                  AND rep.space_uri = r.space_uri
-                  AND rep.deleted_at IS NULL AND NOT rep.stale_key AND rep.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                  AND (
-                      rep.root_uri IS NULL
-                      OR EXISTS (
-                          SELECT 1 FROM circle_records root
-                          WHERE (root.uri = rep.root_uri OR root.uri = (
-                              CASE
-                                   WHEN rep.root_uri LIKE 'at:space/%' THEN 'at://' || SUBSTRING(rep.root_uri FROM '^at:space/[^/]+/(.*)$')
-                                   ELSE rep.root_uri
-                               END
-                           ))
-                             AND root.space_uri = r.space_uri
-                             AND root.deleted_at IS NULL AND NOT root.stale_key AND root.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                             AND root.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-                       )
-                   )
-                   AND (
-                       rep.parent_uri IS NULL
-                       OR EXISTS (
-                           SELECT 1 FROM circle_records p
-                           WHERE (p.uri = rep.parent_uri OR p.uri = (
-                               CASE
-                                   WHEN rep.parent_uri LIKE 'at:space/%' THEN 'at://' || SUBSTRING(rep.parent_uri FROM '^at:space/[^/]+/(.*)$')
-                                   ELSE rep.parent_uri
-                               END
-                           ))
-                             AND p.space_uri = r.space_uri
-                             AND p.deleted_at IS NULL AND NOT p.stale_key AND p.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                             AND p.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-                       )
-                   )
-             ) AS reply_count,
-            (SELECT l.uri FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE l.post_uri = r.uri AND l.space_uri = r.space_uri AND l.author_did = $1) AS viewer_like_uri
+            COALESCE(pref.muted, false) AS circle_muted
         FROM circle_records r
         JOIN circles c ON c.space_uri = r.space_uri AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids) AND c.app_access_granted = true
         LEFT JOIN circle_member_cache m ON m.space_uri = r.space_uri AND m.member_did = $1 AND m.can_read = true
@@ -467,28 +428,135 @@ pub async fn get_feed(
     let has_more = rows.len() > limit;
     let page_rows = if has_more { &rows[..limit] } else { &rows[..] };
 
-    let author_dids: Vec<&str> = page_rows.iter().map(|r| r.4.as_str()).collect();
+    let (like_stats, reply_counts) = if page_rows.is_empty() {
+        (
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
+    } else {
+        let page_spaces: Vec<&str> = page_rows.iter().map(|r| r.space_uri.as_str()).collect();
+        let page_uris: Vec<&str> = page_rows.iter().map(|r| r.uri.as_str()).collect();
+
+        let like_rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT
+                l.space_uri,
+                l.post_uri,
+                COUNT(*)::BIGINT AS like_count,
+                MAX(CASE WHEN l.author_did = $3 THEN l.uri END) AS viewer_like_uri
+            FROM unnest($1::text[], $2::text[]) AS p(space_uri, post_uri)
+            JOIN circle_likes l
+                ON l.space_uri = p.space_uri
+               AND l.post_uri = p.post_uri
+            JOIN circle_records lr
+                ON lr.uri = l.uri
+               AND lr.deleted_at IS NULL
+               AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+            GROUP BY l.space_uri, l.post_uri
+            "#,
+        )
+        .bind(&page_spaces)
+        .bind(&page_uris)
+        .bind(user_did)
+        .fetch_all(&state.db)
+        .await?;
+
+        let reply_rows: Vec<(String, String, i64)> = sqlx::query_as(
+            r#"
+            SELECT
+                p.space_uri,
+                p.post_uri,
+                COUNT(*)::BIGINT AS reply_count
+            FROM unnest($1::text[], $2::text[]) AS p(space_uri, post_uri)
+            JOIN circle_records rep
+                ON rep.space_uri = p.space_uri
+               AND rep.parent_uri = p.post_uri
+               AND rep.deleted_at IS NULL
+               AND NOT rep.stale_key
+               AND rep.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+            WHERE (
+                rep.root_uri IS NULL
+                OR rep.root_uri = p.post_uri
+                OR EXISTS (
+                    SELECT 1
+                    FROM circle_records root
+                    WHERE (
+                        root.uri = rep.root_uri
+                        OR root.uri = (
+                            CASE
+                                WHEN rep.root_uri LIKE 'at:space/%'
+                                    THEN 'at://' || SUBSTRING(rep.root_uri FROM '^at:space/[^/]+/(.*)$')
+                                ELSE rep.root_uri
+                            END
+                        )
+                    )
+                      AND root.space_uri = p.space_uri
+                      AND root.deleted_at IS NULL
+                      AND NOT root.stale_key
+                      AND root.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+                      AND root.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
+                )
+            )
+            GROUP BY p.space_uri, p.post_uri
+            "#,
+        )
+        .bind(&page_spaces)
+        .bind(&page_uris)
+        .fetch_all(&state.db)
+        .await?;
+
+        let like_map: std::collections::HashMap<(String, String), (i64, Option<String>)> =
+            like_rows
+                .into_iter()
+                .map(|(space_uri, post_uri, count, viewer_like)| {
+                    ((space_uri, post_uri), (count, viewer_like))
+                })
+                .collect();
+        let reply_map: std::collections::HashMap<(String, String), i64> = reply_rows
+            .into_iter()
+            .map(|(space_uri, post_uri, count)| ((space_uri, post_uri), count))
+            .collect();
+        (like_map, reply_map)
+    };
+
+    let unique_spaces: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        page_rows
+            .iter()
+            .filter_map(|r| {
+                if seen.insert(r.space_uri.as_str()) {
+                    Some(r.space_uri.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let key_versions = summary_key_versions(&state.db, &unique_spaces).await?;
+
+    let author_dids: Vec<&str> = page_rows.iter().map(|r| r.author_did.as_str()).collect();
     let profiles_map = state.profile_hydrator.get_profiles(&author_dids).await;
 
     let mut feed_items = Vec::with_capacity(page_rows.len());
-    let mut key_versions: std::collections::HashMap<&str, Option<i64>> =
-        std::collections::HashMap::new();
 
     for row in page_rows {
-        let uri = &row.0;
-        let cid = &row.1;
-        let space_uri = &row.2;
-        let circle_id = &row.3;
-        let author_did = &row.4;
-        let record_json = &row.5;
-        let indexed_at = row.6;
-        let collection = &row.7;
-        let circle_name = &row.8;
-        let circle_owner = &row.9;
-        let circle_muted = row.10;
-        let like_count = row.11;
-        let reply_count = row.12;
-        let viewer_like_uri = row.13.as_deref();
+        let uri = &row.uri;
+        let cid = &row.cid;
+        let space_uri = &row.space_uri;
+        let circle_id = &row.circle_id;
+        let author_did = &row.author_did;
+        let record_json = &row.record_json;
+        let indexed_at = row.indexed_at;
+        let collection = &row.collection;
+        let circle_name = &row.circle_name;
+        let circle_owner = &row.circle_owner;
+        let circle_muted = row.circle_muted;
+        let key = (space_uri.clone(), uri.clone());
+        let (like_count, viewer_like_uri) = like_stats
+            .get(&key)
+            .map(|(count, viewer_like)| (*count, viewer_like.as_deref()))
+            .unwrap_or((0, None));
+        let reply_count = reply_counts.get(&key).copied().unwrap_or(0);
 
         let author_profile = profiles_map
             .get(author_did)
@@ -540,14 +608,7 @@ pub async fn get_feed(
         let circle_owner_did = Did::parse(circle_owner).map_err(|e| {
             AppError::Internal(format!("Invalid circle owner DID '{circle_owner}': {e}"))
         })?;
-        let latest_key_version = match key_versions.get(space_uri.as_str()) {
-            Some(version) => *version,
-            None => {
-                let version = summary_key_version(&state.db, space_uri).await?;
-                key_versions.insert(space_uri.as_str(), version);
-                version
-            }
-        };
+        let latest_key_version = key_versions.get(space_uri.as_str()).copied();
 
         let circle_summary = CircleSummary {
             circle_id: circle_tid,
@@ -570,21 +631,20 @@ pub async fn get_feed(
     let next_cursor = if has_more {
         page_rows.last().map(|last_item| {
             encode_cursor(&FeedCursor {
-                indexed_at: last_item.6,
-                uri: last_item.0.clone(),
+                indexed_at: last_item.indexed_at,
+                uri: last_item.uri.clone(),
             })
         })
     } else {
         None
     };
 
-    let spaces: std::collections::HashSet<_> = feed_items
-        .iter()
-        .map(|item| item.circle.uri.as_str())
-        .collect();
-    for space in spaces {
-        access::check_member_access(state, space, user_did).await?;
-    }
+    access::check_members_access(
+        state,
+        feed_items.iter().map(|item| item.circle.uri.as_str()),
+        user_did,
+    )
+    .await?;
     let mut author_dids = Vec::with_capacity(feed_items.len());
     for item in &feed_items {
         author_dids.push(match &item.post {

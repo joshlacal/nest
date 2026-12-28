@@ -287,12 +287,12 @@ pub async fn list_stories_handler(
     }
 
     // Loading profiles takes a while, so access is checked once more.
-    let mut checked = std::collections::HashSet::new();
-    for row in &shown {
-        if checked.insert(row.space_uri.as_str()) {
-            access::check_member_access(&state, &row.space_uri, &user.did).await?;
-        }
-    }
+    access::check_members_access(
+        &state,
+        shown.iter().map(|row| row.space_uri.as_str()),
+        &user.did,
+    )
+    .await?;
     crate::identity_events::require_active_accounts(
         &state.db,
         shown.iter().map(|r| r.author_did.as_str()),
