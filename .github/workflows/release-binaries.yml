@@ -303,7 +303,7 @@ jobs:
   release-gate:
     name: Release binaries gate
     needs: [changes, build, publish]
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
