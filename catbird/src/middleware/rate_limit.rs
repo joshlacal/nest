@@ -40,11 +40,18 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// Default maximum number of distinct keys tracked in a [`RateLimiter`] map.
+pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
+
+/// Interval between background cleanup sweeps for expired rate-limit entries.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Rate limit entry tracking requests for a key
 #[derive(Debug, Clone)]
 struct RateLimitEntry {
     count: u32,
     window_start: Instant,
+    window: Duration,
 }
 
 /// In-memory rate limiter state
@@ -52,9 +59,18 @@ struct RateLimitEntry {
 /// NOTE: This is per-instance only. For horizontal scaling behind a load balancer,
 /// migrate to a Redis-backed sliding window or GCRA algorithm so rate limits
 /// are shared across all Nest instances.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RateLimiter {
     entries: DashMap<String, RateLimitEntry>,
+    max_entries: usize,
+    overflow_entry: Mutex<Option<RateLimitEntry>>,
+    last_prune: Mutex<Option<Instant>>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::with_max_entries(DEFAULT_MAX_ENTRIES)
+    }
 }
 
 impl RateLimiter {
@@ -62,36 +78,35 @@ impl RateLimiter {
         Self::default()
     }
 
-    /// Check if a request should be allowed for the given key
-    /// Returns Ok(remaining) if allowed, Err(retry_after_secs) if rate limited
-    pub async fn check(&self, key: &str, config: &RateLimitConfig) -> Result<u32, u64> {
-        let now = Instant::now();
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            if now.duration_since(entry.window_start) >= config.window {
-                entry.count = 0;
-                entry.window_start = now;
-            }
-            if entry.count >= config.max_requests {
-                let retry_after = config
-                    .window
-                    .as_secs()
-                    .saturating_sub(now.duration_since(entry.window_start).as_secs());
-                return Err(retry_after.max(1));
-            }
-            entry.count += 1;
-            return Ok(config.max_requests - entry.count);
+    /// Create a rate limiter with an explicit maximum number of tracked keys.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            entries: DashMap::new(),
+            max_entries,
+            overflow_entry: Mutex::new(None),
+            last_prune: Mutex::new(None),
         }
+    }
 
-        let mut entry = self
-            .entries
-            .entry(key.to_string())
-            .or_insert(RateLimitEntry {
-                count: 0,
-                window_start: now,
-            });
+    /// Current number of tracked keys in the limiter map.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns true if no keys are currently tracked in the limiter map.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn check_entry(
+        entry: &mut RateLimitEntry,
+        now: Instant,
+        config: &RateLimitConfig,
+    ) -> Result<u32, u64> {
         if now.duration_since(entry.window_start) >= config.window {
             entry.count = 0;
             entry.window_start = now;
+            entry.window = config.window;
         }
         if entry.count >= config.max_requests {
             let retry_after = config
@@ -104,11 +119,77 @@ impl RateLimiter {
         Ok(config.max_requests - entry.count)
     }
 
+    fn prune_if_due(&self, now: Instant, window: Duration) {
+        let min_interval = (window / 2).min(Duration::from_secs(1));
+        let should_prune = {
+            let mut last = self
+                .last_prune
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match *last {
+                Some(prev) if now.duration_since(prev) < min_interval => false,
+                _ => {
+                    *last = Some(now);
+                    true
+                }
+            }
+        };
+        if should_prune {
+            self.entries
+                .retain(|_, entry| now.duration_since(entry.window_start) < entry.window);
+        }
+    }
+
+    /// Check if a request should be allowed for the given key
+    /// Returns Ok(remaining) if allowed, Err(retry_after_secs) if rate limited
+    pub async fn check(&self, key: &str, config: &RateLimitConfig) -> Result<u32, u64> {
+        let now = Instant::now();
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            return Self::check_entry(&mut entry, now, config);
+        }
+
+        if self.entries.len() >= self.max_entries {
+            self.prune_if_due(now, config.window);
+            if self.entries.len() >= self.max_entries {
+                let mut guard = self
+                    .overflow_entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = guard.get_or_insert(RateLimitEntry {
+                    count: 0,
+                    window_start: now,
+                    window: config.window,
+                });
+                return Self::check_entry(entry, now, config);
+            }
+        }
+
+        let mut entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert(RateLimitEntry {
+                count: 0,
+                window_start: now,
+                window: config.window,
+            });
+        Self::check_entry(&mut entry, now, config)
+    }
+
     /// Periodically clean up expired entries to prevent memory growth
     pub async fn cleanup(&self, max_age: Duration) {
         let now = Instant::now();
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.window_start) < max_age);
+        self.entries.retain(|_, entry| {
+            let age = now.duration_since(entry.window_start);
+            age < max_age && age < entry.window
+        });
+        if let Ok(mut guard) = self.overflow_entry.lock() {
+            if guard.as_ref().is_some_and(|e| {
+                let age = now.duration_since(e.window_start);
+                age >= max_age || age >= e.window
+            }) {
+                *guard = None;
+            }
+        }
     }
 }
 
@@ -333,7 +414,7 @@ impl RateLimitState {
     /// Start background cleanup task
     pub fn start_cleanup_task(self: Arc<Self>) {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(300)); // Every 5 minutes
+            let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
             loop {
                 interval.tick().await;
                 self.session_limiter.cleanup(Duration::from_secs(120)).await;
@@ -385,14 +466,23 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[ipnet::IpNet]) 
         return Some(peer);
     }
 
-    // Trusted proxy: check X-Forwarded-For header first
-    if let Some(forwarded) = req.headers().get("x-forwarded-for") {
-        if let Ok(value) = forwarded.to_str() {
-            if let Some(first_ip) = value.split(',').next() {
-                if let Ok(ip) = first_ip.trim().parse::<IpAddr>() {
-                    return Some(ip);
-                }
+    // Trusted proxy: walk all X-Forwarded-For headers and comma-separated entries
+    // from right to left, skipping trusted proxy hops and returning the rightmost
+    // untrusted client IP. Stop immediately on any malformed/unparseable entry so
+    // an earlier spoofed IP is never trusted past garbage input.
+    'xff: for forwarded in req.headers().get_all("x-forwarded-for").iter().rev() {
+        let Ok(value) = forwarded.to_str() else {
+            break;
+        };
+        for raw_entry in value.rsplit(',') {
+            let candidate = raw_entry.trim();
+            let Ok(ip) = candidate.parse::<IpAddr>() else {
+                break 'xff;
+            };
+            if trusted_proxies.iter().any(|net| net.contains(&ip)) {
+                continue;
             }
+            return Some(ip);
         }
     }
 
@@ -665,7 +755,8 @@ mod tests {
     #[test]
     fn test_extract_client_ip_with_conflicting_headers_and_trusted_peer() {
         let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
-        // Multiple IPs in X-Forwarded-For: should use the first (client) IP
+        // Multiple IPs in X-Forwarded-For: walk right-to-left past trusted proxies
+        // to the rightmost untrusted IP, taking precedence over X-Real-IP.
         let req = Request::builder()
             .header("x-forwarded-for", "198.51.100.1, 10.0.0.2, 10.0.0.3")
             .header("x-real-ip", "198.51.100.2")
@@ -675,6 +766,139 @@ mod tests {
 
         let ip = extract_client_ip(&req, &[trusted_net]).unwrap();
         assert_eq!(ip, IpAddr::from([198, 51, 100, 1]));
+    }
+
+    #[test]
+    fn test_extract_client_ip_ignores_spoofed_leftmost_xff() {
+        let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
+        // Attacker injects 198.51.100.1 on the left; trusted proxy appends real client 203.0.113.9
+        let req = Request::builder()
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.9, 10.0.0.2")
+            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
+            .body(Body::empty())
+            .unwrap();
+
+        let ip = extract_client_ip(&req, &[trusted_net]).unwrap();
+        assert_eq!(ip, IpAddr::from([203, 0, 113, 9]));
+    }
+
+    #[test]
+    fn test_extract_client_ip_multi_hop_and_multiple_xff_headers() {
+        let trusted_net_a: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
+        let trusted_net_b: ipnet::IpNet = "172.16.0.0/12".parse().unwrap();
+        // Multiple X-Forwarded-For headers in request order; rightmost untrusted IP across both wins
+        let req = Request::builder()
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.42")
+            .header("x-forwarded-for", "172.16.0.5, 10.0.0.2")
+            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
+            .body(Body::empty())
+            .unwrap();
+
+        let ip = extract_client_ip(&req, &[trusted_net_a, trusted_net_b]).unwrap();
+        assert_eq!(ip, IpAddr::from([203, 0, 113, 42]));
+    }
+
+    #[test]
+    fn test_extract_client_ip_all_trusted_xff_falls_back_to_real_ip_then_peer() {
+        let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
+
+        // All XFF hops are trusted -> fall back to X-Real-IP
+        let req_with_real_ip = Request::builder()
+            .header("x-forwarded-for", "10.0.0.2, 10.0.0.3")
+            .header("x-real-ip", "203.0.113.77")
+            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_client_ip(&req_with_real_ip, &[trusted_net]).unwrap(),
+            IpAddr::from([203, 0, 113, 77])
+        );
+
+        // All XFF hops are trusted and no X-Real-IP -> fall back to peer
+        let req_peer_only = Request::builder()
+            .header("x-forwarded-for", "10.0.0.2, 10.0.0.3")
+            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_client_ip(&req_peer_only, &[trusted_net]).unwrap(),
+            IpAddr::from([10, 0, 0, 1])
+        );
+    }
+
+    #[test]
+    fn test_extract_client_ip_malformed_xff_does_not_trust_earlier_spoofed_ip() {
+        let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
+
+        // Malformed token right of spoofed IP: must stop walking left and fall back to peer
+        let req = Request::builder()
+            .header("x-forwarded-for", "198.51.100.1, not-an-ip, 10.0.0.2")
+            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_client_ip(&req, &[trusted_net]).unwrap(),
+            IpAddr::from([10, 0, 0, 1])
+        );
+
+        // Empty token right of spoofed IP: must stop walking left and fall back to X-Real-IP
+        let req_empty = Request::builder()
+            .header("x-forwarded-for", "198.51.100.1, , 10.0.0.2")
+            .header("x-real-ip", "203.0.113.88")
+            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_client_ip(&req_empty, &[trusted_net]).unwrap(),
+            IpAddr::from([203, 0, 113, 88])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_enforces_max_entries_and_overflow_bucket() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let config = RateLimitConfig {
+            max_requests: 2,
+            window: Duration::from_secs(60),
+        };
+
+        // Fill up to capacity with two distinct keys
+        assert!(limiter.check("ip:1", &config).await.is_ok());
+        assert!(limiter.check("ip:2", &config).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Additional unique keys must not grow the map past max_entries and share overflow bucket
+        assert!(limiter.check("ip:3", &config).await.is_ok());
+        assert!(limiter.check("ip:4", &config).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Overflow bucket is now exhausted (max_requests = 2)
+        assert!(limiter.check("ip:5", &config).await.is_err());
+        assert_eq!(limiter.len(), 2);
+
+        // Existing tracked keys still retain their own budgets
+        assert!(limiter.check("ip:1", &config).await.is_ok());
+        assert!(limiter.check("ip:1", &config).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_prunes_expired_entries_at_capacity() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let config = RateLimitConfig {
+            max_requests: 2,
+            window: Duration::from_millis(30),
+        };
+
+        assert!(limiter.check("ip:1", &config).await.is_ok());
+        assert!(limiter.check("ip:2", &config).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Wait for entries to expire
+        tokio::time::sleep(Duration::from_millis(45)).await;
+
+        // Next unique key should prune expired entries and be inserted normally
+        assert!(limiter.check("ip:3", &config).await.is_ok());
+        assert_eq!(limiter.len(), 1);
     }
 
     #[test]
