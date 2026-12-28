@@ -5,6 +5,7 @@ use super::petrel_storage::{ClientSessionData, RedisSessionSecrets};
 use super::{KeyStore, RedisAuthStore};
 use anyhow::{anyhow, Context};
 use bytes::Bytes;
+use dashmap::DashMap;
 use petrel::{
     identity::{CachePolicy, HickoryResolver, IdentityOptions, IdentityResolver},
     net::{HttpTransport, ReqwestTransport, SendOptions, SharedTransport, TransportError},
@@ -17,7 +18,7 @@ use petrel::{
 use petrel_core::{AtIdentifier, Did};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use url::Url;
 
@@ -185,13 +186,17 @@ impl HttpTransport for GatewayTransport {
 /// Longest account resolution may take before the Spaces probe is skipped.
 const SPACES_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Default upper bound on cached per-session `OAuthClient` instances in `GatewayOAuth`.
+pub const DEFAULT_MAX_CACHED_OAUTH_CLIENTS: usize = 4096;
+
 pub struct GatewayOAuth {
     pub store: RedisAuthStore,
     pub redirect: Url,
     config: OAuthConfig,
     transport: SharedTransport,
     resolver: Arc<dyn OAuthIdentityResolver>,
-    clients: Mutex<std::collections::VecDeque<(String, Arc<OAuthClient>)>>,
+    clients: DashMap<String, Arc<OAuthClient>>,
+    max_clients: usize,
 }
 
 impl GatewayOAuth {
@@ -247,8 +252,20 @@ impl GatewayOAuth {
             config,
             transport,
             resolver,
-            clients: Mutex::new(Default::default()),
+            clients: DashMap::new(),
+            max_clients: DEFAULT_MAX_CACHED_OAUTH_CLIENTS,
         })
+    }
+
+    /// Override the maximum number of cached per-session `OAuthClient` instances.
+    pub fn with_max_clients(mut self, max_clients: usize) -> Self {
+        self.max_clients = max_clients.max(1);
+        self
+    }
+
+    /// Current number of cached per-session `OAuthClient` instances.
+    pub fn cached_client_count(&self) -> usize {
+        self.clients.len()
     }
 
     pub fn client(&self, storage: SessionStore) -> Result<OAuthClient, OAuthError> {
@@ -475,10 +492,37 @@ impl GatewayOAuth {
 
     pub fn evict_session(&self, id: &str) {
         let key = format!("s{}", self.store.fingerprint(id));
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(k, _)| k != &key);
+        self.clients.remove(&key);
+    }
+
+    /// Look up or construct the cached per-session `OAuthClient` using sharded
+    /// O(1) reads and bounded eviction without a global mutex.
+    pub fn get_or_create_client(
+        &self,
+        storage: SessionStore,
+    ) -> Result<Arc<OAuthClient>, OAuthError> {
+        let namespace = storage.namespace();
+        if let Some(existing) = self.clients.get(namespace) {
+            return Ok(Arc::clone(existing.value()));
+        }
+        // Evict a small batch before inserting if at capacity, without holding any
+        // DashMap shard guard across operations (avoids shard lock inversion).
+        if self.clients.len() >= self.max_clients {
+            let evict_count = (self.max_clients / 16).max(1);
+            let keys_to_evict: Vec<String> = self
+                .clients
+                .iter()
+                .take(evict_count)
+                .map(|entry| entry.key().clone())
+                .collect();
+            for k in keys_to_evict {
+                self.clients.remove(&k);
+            }
+        }
+        let key = namespace.to_owned();
+        let candidate = Arc::new(self.client(storage)?);
+        let client = self.clients.entry(key).or_insert(candidate).value().clone();
+        Ok(client)
     }
 
     pub(super) async fn refreshed(
@@ -494,23 +538,7 @@ impl GatewayOAuth {
                 }
                 other => other?.ok_or(OAuthError::MissingSession)?,
             };
-        let client = {
-            let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            let key = storage.namespace().to_owned();
-            if let Some(i) = clients.iter().position(|(k, _)| k == &key) {
-                let pair = clients.remove(i).expect("cache entry present");
-                let client = pair.1.clone();
-                clients.push_back(pair);
-                client
-            } else {
-                let client = Arc::new(self.client(storage)?);
-                if clients.len() == 128 {
-                    clients.pop_front();
-                }
-                clients.push_back((key, client.clone()));
-                client
-            }
-        };
+        let client = self.get_or_create_client(storage)?;
         let session = match client.refresh(did, false).await {
             Err(OAuthError::InvalidGrant) => {
                 self.evict_session(id);
