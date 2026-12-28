@@ -1,14 +1,47 @@
-# Non-shipping transitive dependency advisories verified against the production dependency graph (`cargo tree -e normal`).
+# Documented cargo-audit exceptions for catbird.
+# Non-shipping advisories are verified against `cargo tree --locked -e normal` / `--target all -e all`.
+# Breaking-upgrade transitive advisories are tracked for follow-up dependency upgrades.
 [advisories]
 ignore = [
-    # hickory-proto 0.25.2: pulled exclusively via dev-dependency testcontainers 0.18.0 -> reqwest 0.12.28 (no 0.25.x fix exists).
-    # The production resolver is hickory-proto 0.26.3, which carries the fixes for these four and for RUSTSEC-2026-0488.
-    # If the production copy ever drops below 0.26.2 these ignores would hide it: check `cargo tree -e normal -i hickory-proto` before touching that pin.
+    # hickory-proto 0.25.2 & hickory-resolver 0.25.2: pulled exclusively via dev-dependency testcontainers 0.18.0 -> reqwest 0.12.28 (no 0.25.x fixes exist).
+    # The production resolver is hickory-proto 0.26.3 & hickory-resolver 0.26.3, which carry the fixes for all of these and for RUSTSEC-2026-0488.
+    # If the production copy ever drops below 0.26.2 these ignores would hide it: check `cargo tree --locked -e normal -i hickory-proto` and `hickory-resolver` before touching that pin.
+    "RUSTSEC-2026-0118",
+    "RUSTSEC-2026-0119",
     "RUSTSEC-2026-0487",
     "RUSTSEC-2026-0489",
     "RUSTSEC-2026-0490",
     "RUSTSEC-2026-0491",
+    "RUSTSEC-2026-0504",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0532",
+    "RUSTSEC-2026-0549",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+
     # libsqlite3-sys 0.30.1: in Cargo.lock only, through sqlx's SQLite driver, which nest never enables (PostgreSQL only).
-    # `cargo tree --target all -e all -i libsqlite3-sys` is empty.
+    # `cargo tree --locked --target all -e all -i libsqlite3-sys` is empty.
     "RUSTSEC-2026-0459",
+
+    # crypto-bigint 0.5.5: pulled via p256 0.13.2 / k256 0.13.4 -> elliptic-curve 0.13.8 (no 0.5.x patch; requires major upgrade to >=0.7.6).
+    "RUSTSEC-2026-0387",
+
+    # rsa 0.9.10: direct rsa 0.9 and transitive jose-jwk 0.1.2 (no 0.9.x patch; requires breaking major upgrade to >=0.10.0).
+    "RUSTSEC-2023-0071",
+
+    # rustls 0.22.4 & rustls-webpki 0.102.8: pulled via legacy a2 0.10.0 (APNs) and dev-dependency testcontainers 0.18.0 / hyper-rustls 0.26.0 (no 0.22.x / 0.102.x patches exist).
+    # Production TLS uses rustls >=0.23.46 and rustls-webpki >=0.103.16.
+    # If the production copy ever drops below those versions these ignores would hide it: check `cargo tree --locked -e normal -i rustls` before touching pins.
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0382",
 ]

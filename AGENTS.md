@@ -14,7 +14,7 @@
 
 ## Build, Lint & Test
 
-Run the single Jujutsu-compatible pre-push check script before `jj git push` (runs `gitleaks` on local changes, sibling provenance, `cargo fmt`, `cargo clippy --locked`, and `cargo audit` honoring `catbird/.cargo/audit.toml`):
+Run the single Jujutsu-compatible pre-push check script before `jj git push` (runs `gitleaks` on local changes, sibling provenance, `cargo fmt`, `cargo clippy --locked`, and `cargo audit` honoring each service's `.cargo/audit.toml`):
 
 ```bash
 ./scripts/check.sh            # checks both catbird and circle-appview

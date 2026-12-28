@@ -60,7 +60,7 @@ jobs:
           tool: cargo-audit
 
       - name: Audit Cargo.lock advisories
-        # Runs inside the service directory so catbird/.cargo/audit.toml is loaded automatically.
+        # Runs inside each service directory so .cargo/audit.toml is loaded automatically.
         working-directory: ${{ matrix.service }}
         run: cargo audit
 

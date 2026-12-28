@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Jujutsu-compatible local pre-push verification for nest (catbird/ & circle-appview/).
 # Runs secret scanning on local changes, sibling provenance verification, formatting,
-# clippy, and cargo-audit (honoring catbird/.cargo/audit.toml).
+# clippy, and cargo-audit (honoring each service's .cargo/audit.toml).
 # Never invokes mutating git commands and requires no Git commit hooks.
 set -euo pipefail
 
