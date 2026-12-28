@@ -1556,7 +1556,14 @@ mod tests {
         .expect_err("gzipped >1 MiB response must fail closed when semaphore is exhausted");
 
         let exhausted_resp = axum::response::IntoResponse::into_response(exhausted_err);
-        assert_eq!(exhausted_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(exhausted_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            exhausted_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 
     #[tokio::test]
@@ -1842,9 +1849,14 @@ mod tests {
         )
         .await
         .expect_err("Circle >1 MiB response must acquire active_stream_semaphore");
+        let circle_resp = axum::response::IntoResponse::into_response(circle_err);
+        assert_eq!(circle_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            axum::response::IntoResponse::into_response(circle_err).status(),
-            StatusCode::TOO_MANY_REQUESTS
+            circle_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
 
         let mls_service_zero = MlsAuthService::new(zero_sem_state);
@@ -1861,9 +1873,14 @@ mod tests {
             )
             .await
             .expect_err("MLS >1 MiB response must acquire active_stream_semaphore");
+        let mls_resp = axum::response::IntoResponse::into_response(mls_err);
+        assert_eq!(mls_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            axum::response::IntoResponse::into_response(mls_err).status(),
-            StatusCode::TOO_MANY_REQUESTS
+            mls_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
 
         // 2. With 1 permit and a 2.0 MiB session byte budget, first 1.2 MiB call succeeds and second 1.2 MiB call hits byte rate limit

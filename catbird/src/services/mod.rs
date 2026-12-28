@@ -28,6 +28,7 @@ pub mod service_auth;
 pub mod session_refresh;
 pub mod spaces_probe;
 mod ssrf;
+pub mod stream_permit;
 pub mod trend_previews;
 
 pub use atproto_client::{

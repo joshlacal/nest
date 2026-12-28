@@ -474,12 +474,8 @@ pub async fn login(
                 );
                 session_nonce = uuid::Uuid::new_v4().to_string();
             }
-            Err(
-                crate::services::petrel_oauth::OAuthStartError::InvalidScope(err)
-                | crate::services::petrel_oauth::OAuthStartError::Other(err),
-            ) => {
-                tracing::error!(error = %err, "Authorization initiation failed");
-                return Err(AppError::OAuth("Authorization initiation failed".into()));
+            Err(err) => {
+                return Err(map_oauth_start_error(err));
             }
         }
     };
@@ -517,6 +513,46 @@ pub async fn login(
         tracing::error!(error = %e, "Failed to build redirect response");
         AppError::Internal("Failed to build redirect response".into())
     })?)
+}
+
+/// Map an [`OAuthStartError`] to the canonical gateway HTTP [`AppError`].
+///
+/// Transient upstream timeouts return HTTP 504 `GatewayTimeout`; upstream transport
+/// and Redis outages return HTTP 503 `TemporarilyUnavailable` with `Retry-After: 5`;
+/// client input and exhausted `invalid_scope` rejections remain HTTP 400 `oauth_error`.
+pub(crate) fn map_oauth_start_error(
+    err: crate::services::petrel_oauth::OAuthStartError,
+) -> AppError {
+    use crate::services::petrel_oauth::OAuthStartError;
+
+    match err {
+        OAuthStartError::UpstreamTimeout(err) => {
+            let safe_err = crate::error::sanitize_error_message(&err.to_string());
+            tracing::error!(error = %safe_err, "Authorization initiation timed out");
+            AppError::GatewayTimeout("Authorization server timed out. Please retry.".into())
+        }
+        OAuthStartError::UpstreamTransport(err) => {
+            let safe_err = crate::error::sanitize_error_message(&err.to_string());
+            tracing::error!(error = %safe_err, "Authorization initiation upstream transport failed");
+            AppError::service_unavailable_with_retry(
+                "Authorization server is temporarily unavailable. Please retry.",
+                crate::error::DEFAULT_RETRY_AFTER_SECONDS,
+            )
+        }
+        OAuthStartError::Redis(err) => {
+            let safe_err = crate::error::sanitize_error_message(&err.to_string());
+            tracing::error!(error = %safe_err, "Authorization initiation Redis state storage failed");
+            AppError::service_unavailable_with_retry(
+                "Authentication service is temporarily unavailable. Please retry.",
+                crate::error::DEFAULT_RETRY_AFTER_SECONDS,
+            )
+        }
+        OAuthStartError::InvalidScope(err) | OAuthStartError::Other(err) => {
+            let safe_err = crate::error::sanitize_error_message(&err.to_string());
+            tracing::error!(error = %safe_err, "Authorization initiation failed");
+            AppError::OAuth("Authorization initiation failed".into())
+        }
+    }
 }
 
 /// Handle OAuth callback
@@ -1814,72 +1850,19 @@ async fn proxy_circle_request(
 
     let limit = circle_response_limit(lexicon);
     let response = request.send().await?;
-    let status = response.status().as_u16();
-    let mut headers = response.headers().clone();
-    let had_content_encoding = headers.remove(reqwest::header::CONTENT_ENCODING).is_some();
-    let content_length = if had_content_encoding {
-        headers.remove(reqwest::header::CONTENT_LENGTH);
-        None
-    } else {
-        headers
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok())
-    };
-    if content_length.is_some_and(|length| length > limit) {
-        return Err(AppError::ResponseTooLarge(
-            "Circle AppView response is too large".into(),
-        ));
-    }
-
-    let mut held_permit = if content_length.is_none()
-        || had_content_encoding
-        || content_length.is_some_and(|length| length > crate::services::STREAM_THRESHOLD)
-    {
-        Some(
-            state
-                .active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-        )
-    } else {
-        None
-    };
-
     let session_id_str = session.id.to_string();
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > limit {
-            return Err(AppError::ResponseTooLarge(
-                "Circle AppView response is too large".into(),
-            ));
-        }
-        if held_permit.is_none() && bytes.len() + chunk.len() > crate::services::STREAM_THRESHOLD {
-            held_permit = Some(
-                state
-                    .active_stream_semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-            );
-        }
-        state
-            .rate_limit
-            .check_and_record_bytes(&session_id_str, chunk.len() as u64)
-            .await
-            .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-        bytes.extend_from_slice(&chunk);
-    }
-
-    headers.insert(
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::HeaderValue::from(bytes.len()),
-    );
-
-    Ok((status, headers, bytes::Bytes::from(bytes)))
+    crate::services::stream_permit::read_bounded_proxy_response(
+        response,
+        limit,
+        &state.active_stream_semaphore,
+        &state.rate_limit,
+        &session_id_str,
+        "circle_proxy",
+        true,
+        |_, _| "Circle AppView response is too large".into(),
+        |_| "Circle AppView response is too large".into(),
+    )
+    .await
 }
 
 const MAX_INTEL_REQUEST_BODY_SIZE: usize = 64 * 1024;
@@ -1971,75 +1954,26 @@ async fn proxy_intel_request(
     }
 
     let max_response_size = max_intel_response_size(lexicon);
-    let response_size_error = || {
-        AppError::ResponseTooLarge(format!(
+    let response_size_msg = move || {
+        format!(
             "Intel service response exceeds {} MiB",
             max_response_size / (1024 * 1024)
-        ))
+        )
     };
     let response = request.send().await?;
-    let status = response.status().as_u16();
-    let mut headers = response.headers().clone();
-    let had_content_encoding = headers.remove(reqwest::header::CONTENT_ENCODING).is_some();
-    let content_length = if had_content_encoding {
-        headers.remove(reqwest::header::CONTENT_LENGTH);
-        None
-    } else {
-        headers
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok())
-    };
-    if content_length.is_some_and(|length| length > max_response_size) {
-        return Err(response_size_error());
-    }
-
-    let mut held_permit = if content_length.is_none()
-        || had_content_encoding
-        || content_length.is_some_and(|length| length > crate::services::STREAM_THRESHOLD)
-    {
-        Some(
-            state
-                .active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-        )
-    } else {
-        None
-    };
-
     let session_id_str = session.id.to_string();
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > max_response_size {
-            return Err(response_size_error());
-        }
-        if held_permit.is_none() && bytes.len() + chunk.len() > crate::services::STREAM_THRESHOLD {
-            held_permit = Some(
-                state
-                    .active_stream_semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-            );
-        }
-        state
-            .rate_limit
-            .check_and_record_bytes(&session_id_str, chunk.len() as u64)
-            .await
-            .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-        bytes.extend_from_slice(&chunk);
-    }
-
-    headers.insert(
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::HeaderValue::from(bytes.len()),
-    );
-
-    Ok((status, headers, bytes::Bytes::from(bytes)))
+    crate::services::stream_permit::read_bounded_proxy_response(
+        response,
+        max_response_size,
+        &state.active_stream_semaphore,
+        &state.rate_limit,
+        &session_id_str,
+        "intel_proxy",
+        true,
+        |_, _| response_size_msg(),
+        |_| response_size_msg(),
+    )
+    .await
 }
 
 /// Sensitive PDS session, credential-management and account-deletion XRPC
@@ -4153,6 +4087,77 @@ mod moderation_mutation_filter_tests {
                 needs_moderation_mutation_body(checked),
                 "lexicon {checked} must inspect JSON body for moderation push invalidation"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn map_oauth_start_error_distinguishes_transient_and_client_errors() {
+        use super::map_oauth_start_error;
+        use crate::services::petrel_oauth::OAuthStartError;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let timeout_resp = map_oauth_start_error(OAuthStartError::UpstreamTimeout(
+            anyhow::anyhow!("request timed out"),
+        ))
+        .into_response();
+        assert_eq!(timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let timeout_body = axum::body::to_bytes(timeout_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let timeout_json: serde_json::Value = serde_json::from_slice(&timeout_body).unwrap();
+        assert_eq!(timeout_json["error"], "GatewayTimeout");
+
+        let transport_resp = map_oauth_start_error(OAuthStartError::UpstreamTransport(
+            anyhow::anyhow!("connection refused"),
+        ))
+        .into_response();
+        assert_eq!(transport_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            transport_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let transport_body = axum::body::to_bytes(transport_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let transport_json: serde_json::Value = serde_json::from_slice(&transport_body).unwrap();
+        assert_eq!(transport_json["error"], "TemporarilyUnavailable");
+
+        let redis_resp = map_oauth_start_error(OAuthStartError::Redis(anyhow::anyhow!(
+            "SET failed on redis://admin:topsecret@10.0.0.1:6379/0"
+        )))
+        .into_response();
+        assert_eq!(redis_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            redis_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let redis_body = axum::body::to_bytes(redis_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let redis_str = String::from_utf8_lossy(&redis_body);
+        assert!(!redis_str.contains("topsecret"));
+        assert!(!redis_str.contains("redis://"));
+        let redis_json: serde_json::Value = serde_json::from_slice(&redis_body).unwrap();
+        assert_eq!(redis_json["error"], "TemporarilyUnavailable");
+
+        for client_err in [
+            OAuthStartError::InvalidScope(anyhow::anyhow!("invalid_scope")),
+            OAuthStartError::Other(anyhow::anyhow!("invalid handle")),
+        ] {
+            let resp = map_oauth_start_error(client_err).into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"], "oauth_error");
         }
     }
 }

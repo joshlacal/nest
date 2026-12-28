@@ -291,13 +291,10 @@ impl AtProtoClient {
                 )));
             }
             let permit = if content_length.is_none() || had_content_encoding {
-                Some(self.state.active_stream_semaphore.clone().try_acquire_owned().map_err(|_| {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while buffering 401 (64 max)"
-                    );
-                    AppError::RateLimitExceeded { retry_after: 5 }
-                })?)
+                Some(crate::services::stream_permit::try_acquire_stream_permit(
+                    &self.state.active_stream_semaphore,
+                    "pds_dpop_401_buffer",
+                )?)
             } else {
                 None
             };
@@ -428,21 +425,10 @@ impl AtProtoClient {
                 "[BFF-UPSTREAM-RECV] Response from PDS (streaming)"
             );
 
-            let permit = match self
-                .state
-                .active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-            {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached (64 max)"
-                    );
-                    return Err(AppError::RateLimitExceeded { retry_after: 5 });
-                }
-            };
+            let permit = crate::services::stream_permit::try_acquire_stream_permit(
+                &self.state.active_stream_semaphore,
+                "pds_streaming_attempt_1",
+            )?;
 
             response_headers.remove(reqwest::header::CONTENT_LENGTH);
             Ok(ProxyResponse::Streaming {
@@ -457,13 +443,10 @@ impl AtProtoClient {
             })
         } else {
             let permit = if content_length.is_none() || had_content_encoding {
-                Some(self.state.active_stream_semaphore.clone().try_acquire_owned().map_err(|_| {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while buffering unknown-length JSON response (64 max)"
-                    );
-                    AppError::RateLimitExceeded { retry_after: 5 }
-                })?)
+                Some(crate::services::stream_permit::try_acquire_stream_permit(
+                    &self.state.active_stream_semaphore,
+                    "pds_buffered_unknown_len_attempt_1",
+                )?)
             } else {
                 None
             };
@@ -635,21 +618,10 @@ impl AtProtoClient {
                 "[BFF-UPSTREAM-RECV] Response from PDS (streaming)"
             );
 
-            let permit = match self
-                .state
-                .active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-            {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached (64 max)"
-                    );
-                    return Err(AppError::RateLimitExceeded { retry_after: 5 });
-                }
-            };
+            let permit = crate::services::stream_permit::try_acquire_stream_permit(
+                &self.state.active_stream_semaphore,
+                "pds_streaming_retry",
+            )?;
 
             response_headers.remove(reqwest::header::CONTENT_LENGTH);
             Ok(ProxyResponse::Streaming {
@@ -665,13 +637,10 @@ impl AtProtoClient {
         } else {
             // Buffer small JSON responses. If content_length is unknown (None) or was encoded, acquire semaphore permit before buffering.
             let permit = if content_length.is_none() || had_content_encoding {
-                Some(self.state.active_stream_semaphore.clone().try_acquire_owned().map_err(|_| {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while buffering unknown-length JSON response (64 max)"
-                    );
-                    AppError::RateLimitExceeded { retry_after: 5 }
-                })?)
+                Some(crate::services::stream_permit::try_acquire_stream_permit(
+                    &self.state.active_stream_semaphore,
+                    "pds_buffered_unknown_len_retry",
+                )?)
             } else {
                 None
             };
@@ -735,51 +704,18 @@ impl AtProtoClient {
             .unwrap_or(0)
             .min(max_size)
             .min(64 * 1024);
-        let mut held_permit = permit;
-        let mut stream = response.bytes_stream();
-        let mut body = Vec::with_capacity(initial_cap);
-
-        while let Some(chunk_result) = stream.next().await {
-            let chunk = chunk_result?;
-            if body.len() + chunk.len() > max_size {
-                tracing::warn!(
-                    request_id = %request_id,
-                    current_size = body.len(),
-                    chunk_size = chunk.len(),
-                    max_size = max_size,
-                    "[BFF-UPSTREAM-ERR] Response exceeded size limit while reading"
-                );
-                return Err(AppError::ResponseTooLarge(format!(
-                    "Response exceeded maximum size of {} bytes while reading",
-                    max_size
-                )));
-            }
-            if held_permit.is_none() && body.len() + chunk.len() > STREAM_THRESHOLD {
-                held_permit = Some(
-                    self.state
-                        .active_stream_semaphore
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| {
-                            tracing::warn!(
-                                request_id = %request_id,
-                                "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while reading response > 1 MiB (64 max)"
-                            );
-                            AppError::RateLimitExceeded { retry_after: 5 }
-                        })?,
-                );
-            }
-            if let Some(sess_id) = session_id {
-                self.state
-                    .rate_limit
-                    .check_and_record_bytes(sess_id, chunk.len() as u64)
-                    .await
-                    .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-            }
-            body.extend_from_slice(&chunk);
-        }
-
-        Ok(bytes::Bytes::from(body))
+        crate::services::stream_permit::read_bounded_response_body(
+            response,
+            max_size,
+            initial_cap,
+            &self.state.active_stream_semaphore,
+            &self.state.rate_limit,
+            session_id,
+            permit,
+            "pds_buffered_threshold_crossing",
+            |limit| format!("Response exceeded maximum size of {limit} bytes while reading"),
+        )
+        .await
     }
 
     /// Update the shared per-origin DPoP nonce cache from a response's
