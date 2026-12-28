@@ -26,9 +26,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use a2::{
-    request::payload::PayloadLike, Client as ApnsClient, CollapseId, Error as A2Error, ErrorReason,
-    NotificationOptions, Priority, PushType,
+use super::apns::{
+    build_apns_http_client, ApnsClient, ApnsCollapseId, ApnsEndpoint, ApnsError, ApnsErrorReason,
+    ApnsJwtSigner, ApnsPriority, ApnsPushType, ApnsRequestOptions,
 };
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload as AeadPayload},
@@ -850,29 +850,6 @@ impl MlsDsIdentityResolver for HttpMlsDsIdentityResolver {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct RawJsonApnsPayload<'a> {
-    #[serde(skip)]
-    device_token: &'a str,
-    #[serde(skip)]
-    options: NotificationOptions<'a>,
-    json_string: String,
-}
-
-impl PayloadLike for RawJsonApnsPayload<'_> {
-    fn get_device_token(&self) -> &str {
-        self.device_token
-    }
-
-    fn get_options(&self) -> &NotificationOptions<'_> {
-        &self.options
-    }
-
-    fn to_json_string(&self) -> Result<String, a2::Error> {
-        Ok(self.json_string.clone())
-    }
-}
-
 /// Live APNs HTTP/2 + FCM HTTP v1 transport used by Nest in production.
 pub struct LivePushGatewayTransport {
     apns_production: Option<Arc<ApnsClient>>,
@@ -893,20 +870,18 @@ impl LivePushGatewayTransport {
                 apns.team_id.as_deref(),
             ) {
                 let p = Path::new(key_path);
-                let prod = ApnsClient::token(
-                    std::fs::File::open(p)
-                        .with_context(|| format!("open APNs key {}", p.display()))?,
-                    key_id,
-                    team_id,
-                    a2::ClientConfig::new(a2::Endpoint::Production),
-                )?;
-                let sb = ApnsClient::token(
-                    std::fs::File::open(p)
-                        .with_context(|| format!("open APNs key {}", p.display()))?,
-                    key_id,
-                    team_id,
-                    a2::ClientConfig::new(a2::Endpoint::Sandbox),
-                )?;
+                let signer = Arc::new(
+                    ApnsJwtSigner::from_key_file(p, key_id, team_id)
+                        .with_context(|| format!("load APNs key {}", p.display()))?,
+                );
+                let apns_http =
+                    build_apns_http_client().context("build APNs HTTP/2 rustls client")?;
+                let prod = ApnsClient::new(
+                    apns_http.clone(),
+                    Arc::clone(&signer),
+                    ApnsEndpoint::Production,
+                );
+                let sb = ApnsClient::new(apns_http, signer, ApnsEndpoint::Sandbox);
                 (Some(Arc::new(prod)), Some(Arc::new(sb)))
             } else {
                 (None, None)
@@ -937,27 +912,27 @@ impl PushGatewayTransport for LivePushGatewayTransport {
                 }
                 .ok_or_else(|| anyhow!("APNs client not configured"))?;
 
-                let collapse = CollapseId::new(&push.collapse_id)?;
-                let payload = RawJsonApnsPayload {
-                    device_token: &push.native_token,
-                    options: NotificationOptions {
-                        apns_topic: Some(&push.app_id),
-                        apns_priority: Some(Priority::High),
-                        apns_collapse_id: Some(collapse),
-                        apns_expiration: None,
-                        apns_push_type: Some(PushType::Alert),
-                        apns_id: None,
-                    },
-                    json_string: serde_json::to_string(&push.apns_envelope)?,
+                let collapse = ApnsCollapseId::new(&push.collapse_id)?;
+                let options = ApnsRequestOptions {
+                    apns_topic: Some(&push.app_id),
+                    apns_priority: Some(ApnsPriority::High),
+                    apns_collapse_id: Some(collapse),
+                    apns_expiration: None,
+                    apns_push_type: Some(ApnsPushType::Alert),
+                    apns_id: None,
                 };
+                let body_json = serde_json::to_string(&push.apns_envelope)?;
 
-                match client.send(payload).await {
+                match client
+                    .send_raw(&push.native_token, &options, body_json)
+                    .await
+                {
                     Ok(_) => Ok(GatewayDeliveryOutcome::Delivered),
-                    Err(A2Error::ResponseError(resp))
+                    Err(ApnsError::ResponseError(resp))
                         if resp
                             .error
                             .as_ref()
-                            .is_some_and(|b| b.reason == ErrorReason::Unregistered)
+                            .is_some_and(|b| b.reason == ApnsErrorReason::Unregistered)
                             || resp.code == 410 =>
                     {
                         Ok(GatewayDeliveryOutcome::TokenUnregistered)

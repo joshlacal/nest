@@ -122,14 +122,17 @@ impl ApnsSender for FakeApns {
             }
             Outcome::Rejected => {
                 self.entered.notify_one();
-                Err(a2::Error::ResponseError(a2::Response {
-                    error: Some(a2::ErrorBody {
-                        reason: a2::ErrorReason::ServiceUnavailable,
-                        timestamp: None,
-                    }),
-                    apns_id: Some(Uuid::new_v4().to_string()),
-                    code: 503,
-                })
+                Err(catbird::services::push::apns::ApnsError::ResponseError(
+                    catbird::services::push::apns::ApnsResponse {
+                        error: Some(catbird::services::push::apns::ApnsErrorBody {
+                            reason:
+                                catbird::services::push::apns::ApnsErrorReason::ServiceUnavailable,
+                            timestamp: None,
+                        }),
+                        apns_id: Some(Uuid::new_v4().to_string()),
+                        code: 503,
+                    },
+                )
                 .into())
             }
             Outcome::AcceptedWithoutResponse => {

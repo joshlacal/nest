@@ -1362,13 +1362,13 @@ impl PushServices {
 /// Only an explicit APNs rejection is safe to retry automatically. Transport
 /// errors and timeouts cannot establish whether APNs accepted the request.
 fn is_definite_retryable_rejection(err: &anyhow::Error) -> bool {
-    matches!(err.downcast_ref::<a2::Error>(), Some(a2::Error::ResponseError(response))
+    matches!(err.downcast_ref::<apns::ApnsError>(), Some(apns::ApnsError::ResponseError(response))
         if response.code == 429 || (500..=599).contains(&response.code))
 }
 
 fn is_invalid_token(err: &anyhow::Error) -> bool {
-    if let Some(a2_err) = err.downcast_ref::<a2::Error>() {
-        if let a2::Error::ResponseError(response) = a2_err {
+    if let Some(apns_err) = err.downcast_ref::<apns::ApnsError>() {
+        if let apns::ApnsError::ResponseError(response) = apns_err {
             if response.code == 410 {
                 return true;
             }
@@ -1377,7 +1377,10 @@ fn is_invalid_token(err: &anyhow::Error) -> bool {
             // both endpoints rejected the token — it's genuinely invalid,
             // not just aimed at the wrong environment.
             if let Some(body) = response.error.as_ref() {
-                if body.reason == a2::ErrorReason::BadDeviceToken {
+                if matches!(
+                    body.reason,
+                    apns::ApnsErrorReason::BadDeviceToken | apns::ApnsErrorReason::Unregistered
+                ) {
                     return true;
                 }
             }
@@ -1530,7 +1533,7 @@ mod terminal_failure_tests {
     #[test]
     fn only_explicit_apns_rejections_allow_automatic_retry() {
         for code in [429, 500, 503] {
-            let err = anyhow::Error::new(a2::Error::ResponseError(a2::Response {
+            let err = anyhow::Error::new(apns::ApnsError::ResponseError(apns::ApnsResponse {
                 error: None,
                 apns_id: None,
                 code,
@@ -1538,7 +1541,7 @@ mod terminal_failure_tests {
             assert!(is_definite_retryable_rejection(&err));
         }
         for code in [400, 403, 410] {
-            let err = anyhow::Error::new(a2::Error::ResponseError(a2::Response {
+            let err = anyhow::Error::new(apns::ApnsError::ResponseError(apns::ApnsResponse {
                 error: None,
                 apns_id: None,
                 code,
@@ -1548,6 +1551,39 @@ mod terminal_failure_tests {
         assert!(!is_definite_retryable_rejection(&anyhow!(
             "response lost after acceptance"
         )));
+    }
+
+    #[test]
+    fn bad_device_token_and_unregistered_are_invalid_tokens() {
+        let bad_token = anyhow::Error::new(apns::ApnsError::ResponseError(apns::ApnsResponse {
+            error: Some(apns::ApnsErrorBody {
+                reason: apns::ApnsErrorReason::BadDeviceToken,
+                timestamp: None,
+            }),
+            apns_id: None,
+            code: 400,
+        }));
+        assert!(is_invalid_token(&bad_token));
+
+        let unregistered = anyhow::Error::new(apns::ApnsError::ResponseError(apns::ApnsResponse {
+            error: Some(apns::ApnsErrorBody {
+                reason: apns::ApnsErrorReason::Unregistered,
+                timestamp: Some(1_700_000_000),
+            }),
+            apns_id: None,
+            code: 410,
+        }));
+        assert!(is_invalid_token(&unregistered));
+
+        let unavailable = anyhow::Error::new(apns::ApnsError::ResponseError(apns::ApnsResponse {
+            error: Some(apns::ApnsErrorBody {
+                reason: apns::ApnsErrorReason::ServiceUnavailable,
+                timestamp: None,
+            }),
+            apns_id: None,
+            code: 503,
+        }));
+        assert!(!is_invalid_token(&unavailable));
     }
 
     #[test]

@@ -1,26 +1,562 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use a2::{
-    request::payload::{PayloadLike, APS},
-    Client, CollapseId, DefaultNotificationBuilder, Error as A2Error, ErrorReason,
-    NotificationBuilder, NotificationOptions, Priority, PushType,
-};
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use p256::{
+    ecdsa::{signature::Signer, Signature, SigningKey},
+    pkcs8::DecodePrivateKey,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::ApnsConfig;
 
 use super::types::RegistrationRow;
 
+/// Apple APNs production HTTP/2 endpoint.
+pub const APNS_PRODUCTION_BASE_URL: &str = "https://api.push.apple.com";
+/// Apple APNs sandbox HTTP/2 endpoint.
+pub const APNS_SANDBOX_BASE_URL: &str = "https://api.development.push.apple.com";
+
+/// Apple requires provider JWTs to be refreshed at least every 60 minutes and
+/// no more than once every 20 minutes. Refreshing at 50 minutes stays comfortably
+/// within both bounds even with clock skew.
+const APNS_JWT_REFRESH_WINDOW: Duration = Duration::from_secs(50 * 60);
+
+const MAX_COLLAPSE_ID_BYTES: usize = 64;
+
+/// Target APNs environment endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApnsEndpoint {
+    Production,
+    Sandbox,
+}
+
+impl ApnsEndpoint {
+    pub fn base_url(self) -> &'static str {
+        match self {
+            Self::Production => APNS_PRODUCTION_BASE_URL,
+            Self::Sandbox => APNS_SANDBOX_BASE_URL,
+        }
+    }
+}
+
+/// `apns-push-type` header value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApnsPushType {
+    Alert,
+    Background,
+}
+
+impl ApnsPushType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Alert => "alert",
+            Self::Background => "background",
+        }
+    }
+}
+
+impl fmt::Display for ApnsPushType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `apns-priority` header value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApnsPriority {
+    High,
+    Normal,
+}
+
+impl ApnsPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "10",
+            Self::Normal => "5",
+        }
+    }
+}
+
+impl fmt::Display for ApnsPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated `apns-collapse-id` header value (<= 64 bytes per Apple APNs spec).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApnsCollapseId<'a> {
+    pub value: &'a str,
+}
+
+impl<'a> ApnsCollapseId<'a> {
+    pub fn new(value: &'a str) -> Result<Self> {
+        ensure!(
+            value.len() <= MAX_COLLAPSE_ID_BYTES,
+            "APNs collapse ID exceeds {} bytes",
+            MAX_COLLAPSE_ID_BYTES
+        );
+        Ok(Self { value })
+    }
+}
+
+/// Per-request APNs HTTP/2 headers.
+#[derive(Debug, Clone)]
+pub struct ApnsRequestOptions<'a> {
+    pub apns_topic: Option<&'a str>,
+    pub apns_priority: Option<ApnsPriority>,
+    pub apns_collapse_id: Option<ApnsCollapseId<'a>>,
+    pub apns_expiration: Option<u64>,
+    pub apns_push_type: Option<ApnsPushType>,
+    pub apns_id: Option<&'a str>,
+}
+
+/// APNs error reason strings returned in the JSON response body (`{"reason": "..."}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApnsErrorReason {
+    BadCollapseId,
+    BadDeviceToken,
+    BadExpirationDate,
+    BadMessageId,
+    BadPriority,
+    BadTopic,
+    DeviceTokenNotForTopic,
+    DuplicateHeaders,
+    IdleTimeout,
+    InvalidPushType,
+    MissingDeviceToken,
+    MissingTopic,
+    PayloadEmpty,
+    TopicDisallowed,
+    BadCertificate,
+    BadCertificateEnvironment,
+    ExpiredProviderToken,
+    Forbidden,
+    InvalidProviderToken,
+    MissingProviderToken,
+    BadPath,
+    MethodNotAllowed,
+    ExpiredToken,
+    Unregistered,
+    PayloadTooLarge,
+    TooManyProviderTokenUpdates,
+    TooManyRequests,
+    InternalServerError,
+    ServiceUnavailable,
+    Shutdown,
+    Other(String),
+}
+
+impl ApnsErrorReason {
+    pub fn from_reason_str(s: &str) -> Self {
+        match s {
+            "BadCollapseId" => Self::BadCollapseId,
+            "BadDeviceToken" => Self::BadDeviceToken,
+            "BadExpirationDate" => Self::BadExpirationDate,
+            "BadMessageId" => Self::BadMessageId,
+            "BadPriority" => Self::BadPriority,
+            "BadTopic" => Self::BadTopic,
+            "DeviceTokenNotForTopic" => Self::DeviceTokenNotForTopic,
+            "DuplicateHeaders" => Self::DuplicateHeaders,
+            "IdleTimeout" => Self::IdleTimeout,
+            "InvalidPushType" => Self::InvalidPushType,
+            "MissingDeviceToken" => Self::MissingDeviceToken,
+            "MissingTopic" => Self::MissingTopic,
+            "PayloadEmpty" => Self::PayloadEmpty,
+            "TopicDisallowed" => Self::TopicDisallowed,
+            "BadCertificate" => Self::BadCertificate,
+            "BadCertificateEnvironment" => Self::BadCertificateEnvironment,
+            "ExpiredProviderToken" => Self::ExpiredProviderToken,
+            "Forbidden" => Self::Forbidden,
+            "InvalidProviderToken" => Self::InvalidProviderToken,
+            "MissingProviderToken" => Self::MissingProviderToken,
+            "BadPath" => Self::BadPath,
+            "MethodNotAllowed" => Self::MethodNotAllowed,
+            "ExpiredToken" => Self::ExpiredToken,
+            "Unregistered" => Self::Unregistered,
+            "PayloadTooLarge" => Self::PayloadTooLarge,
+            "TooManyProviderTokenUpdates" => Self::TooManyProviderTokenUpdates,
+            "TooManyRequests" => Self::TooManyRequests,
+            "InternalServerError" => Self::InternalServerError,
+            "ServiceUnavailable" => Self::ServiceUnavailable,
+            "Shutdown" => Self::Shutdown,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::BadCollapseId => "BadCollapseId",
+            Self::BadDeviceToken => "BadDeviceToken",
+            Self::BadExpirationDate => "BadExpirationDate",
+            Self::BadMessageId => "BadMessageId",
+            Self::BadPriority => "BadPriority",
+            Self::BadTopic => "BadTopic",
+            Self::DeviceTokenNotForTopic => "DeviceTokenNotForTopic",
+            Self::DuplicateHeaders => "DuplicateHeaders",
+            Self::IdleTimeout => "IdleTimeout",
+            Self::InvalidPushType => "InvalidPushType",
+            Self::MissingDeviceToken => "MissingDeviceToken",
+            Self::MissingTopic => "MissingTopic",
+            Self::PayloadEmpty => "PayloadEmpty",
+            Self::TopicDisallowed => "TopicDisallowed",
+            Self::BadCertificate => "BadCertificate",
+            Self::BadCertificateEnvironment => "BadCertificateEnvironment",
+            Self::ExpiredProviderToken => "ExpiredProviderToken",
+            Self::Forbidden => "Forbidden",
+            Self::InvalidProviderToken => "InvalidProviderToken",
+            Self::MissingProviderToken => "MissingProviderToken",
+            Self::BadPath => "BadPath",
+            Self::MethodNotAllowed => "MethodNotAllowed",
+            Self::ExpiredToken => "ExpiredToken",
+            Self::Unregistered => "Unregistered",
+            Self::PayloadTooLarge => "PayloadTooLarge",
+            Self::TooManyProviderTokenUpdates => "TooManyProviderTokenUpdates",
+            Self::TooManyRequests => "TooManyRequests",
+            Self::InternalServerError => "InternalServerError",
+            Self::ServiceUnavailable => "ServiceUnavailable",
+            Self::Shutdown => "Shutdown",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for ApnsErrorReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawApnsErrorBody {
+    reason: String,
+    #[serde(default)]
+    timestamp: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApnsErrorBody {
+    pub reason: ApnsErrorReason,
+    pub timestamp: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApnsResponse {
+    pub error: Option<ApnsErrorBody>,
+    pub apns_id: Option<String>,
+    pub code: u16,
+}
+
+impl fmt::Display for ApnsResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.error {
+            Some(body) => write!(f, "HTTP {} ({})", self.code, body.reason),
+            None => write!(f, "HTTP {}", self.code),
+        }
+    }
+}
+
+/// Structured APNs error. Never embeds device tokens, request URLs, or alert text.
+#[derive(Debug, thiserror::Error)]
+pub enum ApnsError {
+    #[error("APNs returned {0}")]
+    ResponseError(ApnsResponse),
+    #[error("APNs HTTP/2 transport error: {0}")]
+    Transport(String),
+    #[error("APNs request error: {0}")]
+    InvalidRequest(String),
+}
+
+struct CachedJwt {
+    token: String,
+    issued_at: Instant,
+}
+
+/// ES256 JWT signer for APNs provider authentication tokens, with bounded
+/// in-memory caching within Apple's 60-minute refresh window.
+pub struct ApnsJwtSigner {
+    key_id: String,
+    team_id: String,
+    signing_key: SigningKey,
+    cached: Mutex<Option<CachedJwt>>,
+    refresh_window: Duration,
+}
+
+impl fmt::Debug for ApnsJwtSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApnsJwtSigner")
+            .field("key_id", &self.key_id)
+            .field("team_id", &self.team_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
+struct JwtHeader<'a> {
+    alg: &'static str,
+    kid: &'a str,
+}
+
+#[derive(Serialize)]
+struct JwtClaims<'a> {
+    iss: &'a str,
+    iat: u64,
+}
+
+impl ApnsJwtSigner {
+    pub fn from_pem(pem: &str, key_id: &str, team_id: &str) -> Result<Self> {
+        ensure!(!key_id.trim().is_empty(), "APNs key_id must not be empty");
+        ensure!(!team_id.trim().is_empty(), "APNs team_id must not be empty");
+        let signing_key = SigningKey::from_pkcs8_pem(pem)
+            .context("Failed to parse APNs PKCS#8 ES256 private key")?;
+        Ok(Self {
+            key_id: key_id.to_string(),
+            team_id: team_id.to_string(),
+            signing_key,
+            cached: Mutex::new(None),
+            refresh_window: APNS_JWT_REFRESH_WINDOW,
+        })
+    }
+
+    pub fn from_key_file(key_path: &Path, key_id: &str, team_id: &str) -> Result<Self> {
+        let pem = std::fs::read_to_string(key_path)
+            .with_context(|| format!("Failed to read APNs key file: {}", key_path.display()))?;
+        Self::from_pem(&pem, key_id, team_id)
+    }
+
+    /// Returns a cached ES256 JWT bearer token or signs a fresh one if absent
+    /// or past the refresh window.
+    pub fn bearer_token(&self) -> Result<String, ApnsError> {
+        let now_instant = Instant::now();
+        {
+            let guard = self
+                .cached
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.as_ref() {
+                if now_instant.saturating_duration_since(entry.issued_at) < self.refresh_window {
+                    return Ok(entry.token.clone());
+                }
+            }
+        }
+
+        let iat = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ApnsError::InvalidRequest("system clock before UNIX_EPOCH".into()))?
+            .as_secs();
+        let token = self.sign_at(iat)?;
+
+        let mut guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(CachedJwt {
+            token: token.clone(),
+            issued_at: now_instant,
+        });
+        Ok(token)
+    }
+
+    /// Clears the cached token (e.g., if APNs responds with `ExpiredProviderToken`).
+    pub fn invalidate(&self) {
+        let mut guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    fn sign_at(&self, iat: u64) -> Result<String, ApnsError> {
+        let header_json = serde_json::to_vec(&JwtHeader {
+            alg: "ES256",
+            kid: &self.key_id,
+        })
+        .map_err(|e| ApnsError::InvalidRequest(format!("JWT header serialization failed: {e}")))?;
+        let claims_json = serde_json::to_vec(&JwtClaims {
+            iss: &self.team_id,
+            iat,
+        })
+        .map_err(|e| ApnsError::InvalidRequest(format!("JWT claims serialization failed: {e}")))?;
+
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_json),
+            URL_SAFE_NO_PAD.encode(claims_json)
+        );
+        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
+        let encoded_sig = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        Ok(format!("{signing_input}.{encoded_sig}"))
+    }
+}
+
+/// Builds the hardened HTTP/2 + TLS 1.3 `reqwest::Client` used for APNs
+/// delivery, backed by `rustls 0.23` (`aws-lc-rs`, with `prefer-post-quantum`
+/// feature unification via `rustls-pq`).
+pub fn build_apns_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .tls_backend_rustls()
+        .tls_version_min(reqwest::tls::Version::TLS_1_3)
+        .https_only(true)
+        .http2_prior_knowledge()
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+}
+
+/// HTTP/2 APNs JWT client built on `reqwest` and `rustls 0.23`.
+#[derive(Clone)]
+pub struct ApnsClient {
+    http_client: reqwest::Client,
+    base_url: String,
+    signer: Arc<ApnsJwtSigner>,
+}
+
+impl ApnsClient {
+    pub fn new(
+        http_client: reqwest::Client,
+        signer: Arc<ApnsJwtSigner>,
+        endpoint: ApnsEndpoint,
+    ) -> Self {
+        Self {
+            http_client,
+            base_url: endpoint.base_url().to_string(),
+            signer,
+        }
+    }
+
+    pub fn from_key_file(
+        key_path: &Path,
+        key_id: &str,
+        team_id: &str,
+        endpoint: ApnsEndpoint,
+    ) -> Result<Self> {
+        let signer = Arc::new(ApnsJwtSigner::from_key_file(key_path, key_id, team_id)?);
+        let http_client = build_apns_http_client().context("Failed to build APNs HTTP/2 client")?;
+        Ok(Self::new(http_client, signer, endpoint))
+    }
+
+    #[cfg(test)]
+    fn with_custom_endpoint(
+        http_client: reqwest::Client,
+        signer: Arc<ApnsJwtSigner>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            http_client,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            signer,
+        }
+    }
+
+    /// Sends a pre-serialized JSON payload to APNs `/3/device/{device_token}`.
+    pub async fn send_raw(
+        &self,
+        device_token: &str,
+        options: &ApnsRequestOptions<'_>,
+        body_json: String,
+    ) -> Result<Option<String>, ApnsError> {
+        if device_token.is_empty()
+            || !device_token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(ApnsError::InvalidRequest(
+                "APNs device token contains invalid characters".to_string(),
+            ));
+        }
+
+        let bearer = self.signer.bearer_token()?;
+        let url = format!("{}/3/device/{}", self.base_url, device_token);
+
+        let mut req = self
+            .http_client
+            .post(url)
+            .header(reqwest::header::AUTHORIZATION, format!("bearer {bearer}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_json);
+
+        if let Some(topic) = options.apns_topic {
+            req = req.header("apns-topic", topic);
+        }
+        if let Some(push_type) = options.apns_push_type {
+            req = req.header("apns-push-type", push_type.as_str());
+        }
+        if let Some(priority) = options.apns_priority {
+            req = req.header("apns-priority", priority.as_str());
+        }
+        if let Some(collapse_id) = options.apns_collapse_id.as_ref() {
+            req = req.header("apns-collapse-id", collapse_id.value);
+        }
+        if let Some(expiration) = options.apns_expiration {
+            req = req.header("apns-expiration", expiration.to_string());
+        }
+        if let Some(apns_id) = options.apns_id {
+            req = req.header("apns-id", apns_id);
+        }
+
+        let resp = req
+            .send()
+            .await
+            // Strip URL so device tokens are never exposed in transport error logs.
+            .map_err(|err| ApnsError::Transport(err.without_url().to_string()))?;
+
+        let status = resp.status().as_u16();
+        let apns_id = resp
+            .headers()
+            .get("apns-id")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        if status == 200 {
+            return Ok(apns_id);
+        }
+
+        let body_bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| ApnsError::Transport(err.without_url().to_string()))?;
+
+        let error_body = serde_json::from_slice::<RawApnsErrorBody>(&body_bytes)
+            .ok()
+            .map(|raw| ApnsErrorBody {
+                reason: ApnsErrorReason::from_reason_str(&raw.reason),
+                timestamp: raw.timestamp,
+            });
+
+        if error_body
+            .as_ref()
+            .is_some_and(|b| b.reason == ApnsErrorReason::ExpiredProviderToken)
+        {
+            self.signer.invalidate();
+        }
+
+        Err(ApnsError::ResponseError(ApnsResponse {
+            error: error_body,
+            apns_id,
+            code: status,
+        }))
+    }
+}
+
 // The title, body and custom data can hold post or message text, so `Debug`
 // leaves them out.
-impl std::fmt::Debug for ApnsNotification {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ApnsNotification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApnsNotification")
             .field("user_did", &self.user_did)
             .field("mutable_content", &self.mutable_content)
@@ -42,12 +578,22 @@ pub struct ApnsNotification {
     pub category: Option<&'static str>,
 }
 
-// a2 0.10's APS model has no thread-id or interruption-level field. Extend it at
-// the standard aps location so grouping and passive delivery work even when NSE cannot run.
+#[derive(Clone, Serialize)]
+struct ApnsAlert<'a> {
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<&'a str>,
+    body: &'a str,
+}
+
 #[derive(Clone, Serialize)]
 struct NotificationAps<'a> {
-    #[serde(flatten)]
-    content: APS<'a>,
+    alert: ApnsAlert<'a>,
+    sound: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<&'a str>,
+    #[serde(rename = "mutable-content", skip_serializing_if = "Option::is_none")]
+    mutable_content: Option<u8>,
     #[serde(rename = "thread-id", skip_serializing_if = "Option::is_none")]
     thread_id: Option<&'a str>,
     #[serde(rename = "interruption-level", skip_serializing_if = "Option::is_none")]
@@ -57,7 +603,7 @@ struct NotificationAps<'a> {
 #[derive(Clone, Serialize)]
 struct NotificationPayload<'a> {
     #[serde(skip)]
-    options: NotificationOptions<'a>,
+    options: ApnsRequestOptions<'a>,
     #[serde(skip)]
     device_token: &'a str,
     aps: NotificationAps<'a>,
@@ -65,21 +611,17 @@ struct NotificationPayload<'a> {
     data: BTreeMap<&'a str, Value>,
 }
 
-// a2 requires `Debug`. The payload holds the alert text, so print none of it.
-impl std::fmt::Debug for NotificationPayload<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+// The payload holds the alert text and device token, so print none of it.
+impl fmt::Debug for NotificationPayload<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NotificationPayload")
             .finish_non_exhaustive()
     }
 }
 
-impl PayloadLike for NotificationPayload<'_> {
-    fn get_device_token(&self) -> &str {
-        self.device_token
-    }
-
-    fn get_options(&self) -> &NotificationOptions<'_> {
-        &self.options
+impl NotificationPayload<'_> {
+    fn to_json_string(&self) -> Result<String> {
+        serde_json::to_string(self).context("Failed to serialize APNs notification payload")
     }
 }
 
@@ -112,24 +654,11 @@ fn build_payload<'a>(
         "APNs notification recipient does not match device registration"
     );
 
-    let mut builder = DefaultNotificationBuilder::new()
-        .set_title(&notification.title)
-        .set_body(&notification.body)
-        .set_sound(sound_for(notification));
-
-    if let Some(subtitle) = notification.subtitle.as_deref().filter(|s| !s.is_empty()) {
-        builder = builder.set_subtitle(subtitle);
-    }
-    if notification.mutable_content {
-        builder = builder.set_mutable_content();
-    }
+    let subtitle = notification.subtitle.as_deref().filter(|s| !s.is_empty());
     let category = notification.category.or_else(|| {
         (notification.custom_data.get("type").map(String::as_str) == Some("chat_message"))
             .then_some("CHAT_MESSAGE")
     });
-    if let Some(category) = category {
-        builder = builder.set_category(category);
-    }
 
     let delivery_id = notification
         .custom_data
@@ -139,40 +668,46 @@ fn build_payload<'a>(
         uuid::Uuid::parse_str(delivery_id).context("Invalid APNs delivery identifier")?;
     }
     let collapse_id = notification.collapse_id.as_deref().or(delivery_id);
-    let mut payload = builder.build(
-        &registration.device_token,
-        NotificationOptions {
-            apns_topic: Some(topic),
-            apns_priority: Some(Priority::High),
-            // Engagement rollups share a deterministic <=64-byte collapse key;
-            // all other deliveries reuse the per-device UUID for retry safety.
-            apns_collapse_id: collapse_id.map(CollapseId::new).transpose()?,
-            apns_expiration: None,
-            // Communication presentation is applied by the extension using
-            // INSendMessageIntent; a visible message is still an alert push.
-            apns_push_type: Some(PushType::Alert),
-            apns_id: delivery_id,
-        },
-    );
 
+    let options = ApnsRequestOptions {
+        apns_topic: Some(topic),
+        apns_priority: Some(ApnsPriority::High),
+        // Engagement rollups share a deterministic <=64-byte collapse key;
+        // all other deliveries reuse the per-device UUID for retry safety.
+        apns_collapse_id: collapse_id.map(ApnsCollapseId::new).transpose()?,
+        apns_expiration: None,
+        // Communication presentation is applied by the extension using
+        // INSendMessageIntent; a visible message is still an alert push.
+        apns_push_type: Some(ApnsPushType::Alert),
+        apns_id: delivery_id,
+    };
+
+    let mut data: BTreeMap<&'a str, Value> = BTreeMap::new();
     for (key, value) in &notification.custom_data {
         ensure!(key != "aps", "APNs custom data cannot replace aps");
-        payload.add_custom_data(key, value)?;
+        data.insert(key.as_str(), Value::String(value.clone()));
     }
     if let Some(ref thread_id) = notification.thread_id {
         // Preserve the existing custom field for older consumers as well.
-        payload.add_custom_data("thread-id", thread_id)?;
+        data.insert("thread-id", Value::String(thread_id.clone()));
     }
 
     Ok(NotificationPayload {
-        options: payload.options,
-        device_token: payload.device_token,
+        options,
+        device_token: &registration.device_token,
         aps: NotificationAps {
-            content: payload.aps,
+            alert: ApnsAlert {
+                title: &notification.title,
+                subtitle,
+                body: &notification.body,
+            },
+            sound: sound_for(notification),
+            category,
+            mutable_content: notification.mutable_content.then_some(1),
             thread_id: notification.thread_id.as_deref(),
             interruption_level: notification.interruption_level,
         },
-        data: payload.data,
+        data,
     })
 }
 
@@ -220,18 +755,22 @@ fn other_env(env: &str) -> &'static str {
     }
 }
 
-fn is_bad_device_token(err: &A2Error) -> bool {
+fn is_bad_device_token(err: &ApnsError) -> bool {
     matches!(
         err,
-        A2Error::ResponseError(response)
-            if response.error.as_ref().map(|body| body.reason == ErrorReason::BadDeviceToken).unwrap_or(false)
+        ApnsError::ResponseError(response)
+            if response
+                .error
+                .as_ref()
+                .map(|body| body.reason == ApnsErrorReason::BadDeviceToken)
+                .unwrap_or(false)
     )
 }
 
 #[derive(Clone)]
 pub struct ApnsDelivery {
-    production_client: Arc<Client>,
-    sandbox_client: Arc<Client>,
+    production_client: Arc<ApnsClient>,
+    sandbox_client: Arc<ApnsClient>,
     topic: String,
     default_production: bool,
 }
@@ -254,25 +793,17 @@ impl ApnsDelivery {
         };
 
         let key_path = Path::new(key_path);
-        let _key = std::fs::read(key_path).context(format!(
-            "Failed to read APNs key file: {}",
-            key_path.display()
-        ))?;
+        // Both endpoints share the same ES256 JWT signer and HTTP/2 client pool —
+        // APNs auth tokens aren't endpoint-specific, only which host we POST to.
+        let signer = Arc::new(ApnsJwtSigner::from_key_file(key_path, key_id, team_id)?);
+        let http_client = build_apns_http_client().context("Failed to build APNs HTTP/2 client")?;
 
-        // Both clients are built from the same key file — APNs auth tokens
-        // aren't endpoint-specific, only which host we POST to.
-        let production_client = Client::token(
-            std::fs::File::open(key_path)?,
-            key_id,
-            team_id,
-            a2::ClientConfig::new(a2::Endpoint::Production),
-        )?;
-        let sandbox_client = Client::token(
-            std::fs::File::open(key_path)?,
-            key_id,
-            team_id,
-            a2::ClientConfig::new(a2::Endpoint::Sandbox),
-        )?;
+        let production_client = ApnsClient::new(
+            http_client.clone(),
+            Arc::clone(&signer),
+            ApnsEndpoint::Production,
+        );
+        let sandbox_client = ApnsClient::new(http_client, signer, ApnsEndpoint::Sandbox);
 
         Ok(Some(Self {
             production_client: Arc::new(production_client),
@@ -282,7 +813,7 @@ impl ApnsDelivery {
         }))
     }
 
-    fn client_for(&self, env: &str) -> &Client {
+    fn client_for(&self, env: &str) -> &ApnsClient {
         if env == ENV_PRODUCTION {
             &self.production_client
         } else {
@@ -309,13 +840,18 @@ impl ApnsDelivery {
         notification: &ApnsNotification,
     ) -> Result<&'static str> {
         let payload = build_payload(&self.topic, registration, notification)?;
+        let body_json = payload.to_json_string()?;
 
         let first_env = first_try_env(
             registration.apns_environment.as_deref(),
             self.default_production,
         );
 
-        match self.client_for(first_env).send(payload.clone()).await {
+        match self
+            .client_for(first_env)
+            .send_raw(payload.device_token, &payload.options, body_json.clone())
+            .await
+        {
             Ok(_) => Ok(first_env),
             Err(err) if is_bad_device_token(&err) => {
                 let second_env = other_env(first_env);
@@ -325,7 +861,11 @@ impl ApnsDelivery {
                     second_env,
                     "APNs BadDeviceToken on first attempt; retrying on other environment"
                 );
-                match self.client_for(second_env).send(payload).await {
+                match self
+                    .client_for(second_env)
+                    .send_raw(payload.device_token, &payload.options, body_json)
+                    .await
+                {
                     Ok(_) => Ok(second_env),
                     Err(second_err) => {
                         // BadDeviceToken on both endpoints means the token is
@@ -356,6 +896,15 @@ impl ApnsSender for ApnsDelivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::{
+        ecdsa::{signature::Verifier, VerifyingKey},
+        pkcs8::{EncodePrivateKey, LineEnding},
+        SecretKey,
+    };
+    use wiremock::{
+        matchers::{header, header_exists, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
 
     fn registration() -> RegistrationRow {
         RegistrationRow {
@@ -396,13 +945,23 @@ mod tests {
         }
     }
 
+    fn test_p256_pem_and_verifying_key() -> (String, VerifyingKey) {
+        let secret = SecretKey::random(&mut rand::rngs::OsRng);
+        let verifying = VerifyingKey::from(&SigningKey::from(&secret));
+        let pem = secret
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("encode test PKCS#8 PEM")
+            .to_string();
+        (pem, verifying)
+    }
+
     #[test]
     fn chat_payload_uses_visible_alert_headers_and_standard_aps_fields() {
         let registration = registration();
         let notification = chat_notification();
         let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
-        let options = payload.get_options();
-        assert_eq!(options.apns_push_type, Some(PushType::Alert));
+        let options = &payload.options;
+        assert_eq!(options.apns_push_type, Some(ApnsPushType::Alert));
         assert_eq!(options.apns_push_type.unwrap().to_string(), "alert");
         assert_eq!(options.apns_priority.as_ref().unwrap().to_string(), "10");
         assert_eq!(options.apns_topic, Some("blue.catbird"));
@@ -477,7 +1036,7 @@ mod tests {
             category: None,
         };
         let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
-        assert_eq!(payload.options.apns_push_type, Some(PushType::Alert));
+        assert_eq!(payload.options.apns_push_type, Some(ApnsPushType::Alert));
         assert!(payload.options.apns_id.is_none());
         assert!(payload.options.apns_collapse_id.is_none());
         let json = serde_json::to_value(payload).unwrap();
@@ -616,9 +1175,9 @@ mod tests {
 
     #[test]
     fn is_bad_device_token_matches_response_error_reason() {
-        let bad_token_err = A2Error::ResponseError(a2::Response {
-            error: Some(a2::ErrorBody {
-                reason: ErrorReason::BadDeviceToken,
+        let bad_token_err = ApnsError::ResponseError(ApnsResponse {
+            error: Some(ApnsErrorBody {
+                reason: ApnsErrorReason::BadDeviceToken,
                 timestamp: None,
             }),
             apns_id: None,
@@ -626,9 +1185,9 @@ mod tests {
         });
         assert!(is_bad_device_token(&bad_token_err));
 
-        let unregistered_err = A2Error::ResponseError(a2::Response {
-            error: Some(a2::ErrorBody {
-                reason: ErrorReason::Unregistered,
+        let unregistered_err = ApnsError::ResponseError(ApnsResponse {
+            error: Some(ApnsErrorBody {
+                reason: ApnsErrorReason::Unregistered,
                 timestamp: None,
             }),
             apns_id: None,
@@ -677,5 +1236,149 @@ mod tests {
             json["aps"]["thread-id"],
             "likes:0123456789abcdef:0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn jwt_signer_produces_verifiable_es256_token_and_caches_within_window() {
+        let (pem, verifying_key) = test_p256_pem_and_verifying_key();
+        let signer = ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap();
+
+        let token1 = signer.bearer_token().unwrap();
+        let token2 = signer.bearer_token().unwrap();
+        assert_eq!(
+            token1, token2,
+            "token should be cached within refresh window"
+        );
+
+        let parts: Vec<&str> = token1.split('.').collect();
+        assert_eq!(parts.len(), 3);
+
+        let header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ES256");
+        assert_eq!(header["kid"], "KEY1234567");
+
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["iss"], "TEAM123456");
+        assert!(claims["iat"].as_u64().unwrap() > 1_700_000_000);
+
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(
+            sig_bytes.len(),
+            64,
+            "ES256 JWT signature must be 64-byte IEEE P1363"
+        );
+        let signature = Signature::from_slice(&sig_bytes).unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        verifying_key
+            .verify(signing_input.as_bytes(), &signature)
+            .expect("ES256 signature must verify");
+    }
+
+    #[tokio::test]
+    async fn bad_device_token_retries_on_other_environment_and_succeeds() {
+        let prod_server = MockServer::start().await;
+        let sandbox_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/3/device/test-device-token"))
+            .and(header("apns-topic", "blue.catbird"))
+            .and(header("apns-push-type", "alert"))
+            .and(header("apns-priority", "10"))
+            .and(header_exists("authorization"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"reason": "BadDeviceToken"})),
+            )
+            .mount(&prod_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/3/device/test-device-token"))
+            .and(header("apns-topic", "blue.catbird"))
+            .and(header_exists("authorization"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("apns-id", "ca896c16-a404-47b0-842c-90fb5aefc5ce"),
+            )
+            .mount(&sandbox_server)
+            .await;
+
+        let (pem, _) = test_p256_pem_and_verifying_key();
+        let signer = Arc::new(ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap());
+        let plain_client = reqwest::Client::new();
+        let delivery = ApnsDelivery {
+            production_client: Arc::new(ApnsClient::with_custom_endpoint(
+                plain_client.clone(),
+                Arc::clone(&signer),
+                prod_server.uri(),
+            )),
+            sandbox_client: Arc::new(ApnsClient::with_custom_endpoint(
+                plain_client,
+                signer,
+                sandbox_server.uri(),
+            )),
+            topic: "blue.catbird".to_string(),
+            default_production: true,
+        };
+
+        let env = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect("sandbox fallback should succeed");
+        assert_eq!(env, ENV_SANDBOX);
+    }
+
+    #[tokio::test]
+    async fn double_bad_device_token_returns_response_error_without_leaking_token() {
+        let prod_server = MockServer::start().await;
+        let sandbox_server = MockServer::start().await;
+
+        for server in [&prod_server, &sandbox_server] {
+            Mock::given(method("POST"))
+                .and(path("/3/device/test-device-token"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({"reason": "BadDeviceToken"})),
+                )
+                .mount(server)
+                .await;
+        }
+
+        let (pem, _) = test_p256_pem_and_verifying_key();
+        let signer = Arc::new(ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap());
+        let plain_client = reqwest::Client::new();
+        let delivery = ApnsDelivery {
+            production_client: Arc::new(ApnsClient::with_custom_endpoint(
+                plain_client.clone(),
+                Arc::clone(&signer),
+                prod_server.uri(),
+            )),
+            sandbox_client: Arc::new(ApnsClient::with_custom_endpoint(
+                plain_client,
+                signer,
+                sandbox_server.uri(),
+            )),
+            topic: "blue.catbird".to_string(),
+            default_production: true,
+        };
+
+        let err = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect_err("both endpoints rejecting must fail");
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("test-device-token"));
+        assert!(!rendered.contains("You have a new message"));
+        let apns_err = err
+            .downcast_ref::<ApnsError>()
+            .expect("error should downcast to ApnsError");
+        assert!(is_bad_device_token(apns_err));
+    }
+
+    #[test]
+    fn apns_http_client_builds_with_rustls_tls13_and_http2() {
+        let _client = build_apns_http_client().expect("APNs HTTP/2 rustls client should build");
     }
 }

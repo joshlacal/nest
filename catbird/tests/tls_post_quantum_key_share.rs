@@ -1,9 +1,8 @@
 //! The gateway's reqwest clients must offer the X25519MLKEM768 hybrid key
 //! exchange first and send its key share in the first ClientHello, so that
 //! recorded traffic to an upstream that supports the group cannot be decrypted
-//! later by breaking the classical exchange alone. APNs (a2, rustls 0.22) and
-//! the Postgres connection (sqlx with ring) are separate TLS stacks and are not
-//! covered here.
+//! later by breaking the classical exchange alone. The Postgres connection
+//! (sqlx with ring) is a separate TLS stack and is not covered here.
 //!
 //! This depends on rustls's `prefer-post-quantum` feature (see `rustls-pq` in
 //! Cargo.toml). The tests read what the production client builders put on the
