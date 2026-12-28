@@ -514,6 +514,15 @@ impl RedisSessionSecrets {
                 "replacement changed session authority or DPoP binding",
             ));
         }
+        if bound.session.member().is_some() && bound.session.member() != record.session.member() {
+            return Err(corrupt("replacement changed session member binding"));
+        }
+        if let Some(member) = record.session.member() {
+            if Did::parse(member).is_err() {
+                return Err(corrupt("replacement session has invalid member DID"));
+            }
+            value["member"] = Value::from(member);
+        }
         value["access_token"] = Value::from(record.session.access_token());
         value["refresh_token"] = Value::from(record.session.refresh_token());
         value["expires_at"] = Value::from(expiry(&record)?.as_str());

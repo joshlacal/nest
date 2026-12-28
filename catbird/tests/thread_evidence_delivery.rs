@@ -165,6 +165,7 @@ async fn make_test_app_state(
         trends: Default::default(),
         features: Default::default(),
         moderation: Default::default(),
+        workspace_admission: Default::default(),
     };
     let http_client = reqwest::Client::new();
     config.redis.url = cleanup_auth::disposable_url("REDIS_URL", "redis", 6379);
@@ -255,6 +256,7 @@ impl Fixture {
             created_at: now,
             last_used_at: now,
             granted_scopes: vec!["atproto".into()],
+            member: None,
         };
         let mut grant = cleanup_auth::grant(DID, &session.id.to_string(), &provider.uri());
         grant.token_set.expires_at = Some(

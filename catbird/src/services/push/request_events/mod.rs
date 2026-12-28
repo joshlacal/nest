@@ -152,6 +152,7 @@ fn session(did: &str) -> CatbirdSession {
         created_at: now,
         last_used_at: now,
         granted_scopes: Vec::new(),
+        member: None,
     }
 }
 

@@ -39,6 +39,148 @@ pub struct AppConfig {
     /// Catbird's own moderation account, where private reports may be sent.
     #[serde(default)]
     pub moderation: ModerationConfig,
+    /// Atmosphere Groups Option 5A founder admission issuer (`blue.catbird.chat.requestWorkspaceAdmission`).
+    #[serde(default)]
+    pub workspace_admission: WorkspaceAdmissionConfig,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WorkspaceAdmissionConfig {
+    /// Enables `POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission` (defaults to false unless configured).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Issuer DID listed in target group-host's `FOUNDER_ISSUERS` (defaults to gateway DID when unset).
+    #[serde(default)]
+    pub issuer_did: Option<String>,
+    /// Primary target group-host DID (default: `did:web:groups.catbird.blue`).
+    #[serde(default = "default_workspace_admission_group_host_did")]
+    pub default_group_host_did: String,
+    /// Additional allowlisted target group-host DIDs (`default_group_host_did` is always allowed).
+    #[serde(default)]
+    pub allowed_group_host_dids: Vec<String>,
+    /// Dedicated P-256 ES256 private key (base64 PKCS#8 DER, SEC1, or PEM) used to sign
+    /// `org.atgrp.internal.redeemAdmission` JWTs and publish `#atproto` Multikey in `/.well-known/did.json`.
+    #[serde(default)]
+    pub signing_key_base64: Option<String>,
+    /// Minimum ATProto account age in hours required for automatic admission (default: 168 = 7 days).
+    #[serde(default = "default_workspace_admission_min_account_age_hours")]
+    pub min_account_age_hours: u64,
+    /// Rolling per-DID quota window in hours (default: 720 = 30 days).
+    #[serde(default = "default_workspace_admission_quota_window_hours")]
+    pub quota_window_hours: u64,
+    /// Maximum admission tokens issued per DID within `quota_window_hours` (default: 3).
+    #[serde(default = "default_workspace_admission_max_per_window")]
+    pub max_per_window: u32,
+    /// Maximum lifetime admission tokens issued per DID (default: 10).
+    #[serde(default = "default_workspace_admission_max_total_per_did")]
+    pub max_total_per_did: u32,
+    /// Issued `org.atgrp.internal.redeemAdmission` JWT TTL in seconds (default: 600 = 10 min; clamped to 60..=3600).
+    #[serde(default = "default_workspace_admission_token_ttl_secs")]
+    pub token_ttl_secs: u64,
+    /// PLC directory base URL for verifying immutable `did:plc` genesis timestamps.
+    #[serde(default = "default_workspace_admission_plc_url")]
+    pub plc_directory_url: String,
+    /// Optional public AppView URL fallback for `did:web` account-age lookups.
+    #[serde(default)]
+    pub appview_url: Option<String>,
+}
+
+impl std::fmt::Debug for WorkspaceAdmissionConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceAdmissionConfig")
+            .field("enabled", &self.enabled)
+            .field("issuer_did", &self.issuer_did)
+            .field("default_group_host_did", &self.default_group_host_did)
+            .field("allowed_group_host_dids", &self.allowed_group_host_dids)
+            .field(
+                "signing_key_base64",
+                &self.signing_key_base64.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("min_account_age_hours", &self.min_account_age_hours)
+            .field("quota_window_hours", &self.quota_window_hours)
+            .field("max_per_window", &self.max_per_window)
+            .field("max_total_per_did", &self.max_total_per_did)
+            .field("token_ttl_secs", &self.token_ttl_secs)
+            .field("plc_directory_url", &self.plc_directory_url)
+            .field("appview_url", &self.appview_url)
+            .finish()
+    }
+}
+
+fn default_workspace_admission_group_host_did() -> String {
+    "did:web:groups.catbird.blue".to_string()
+}
+
+fn default_workspace_admission_min_account_age_hours() -> u64 {
+    168
+}
+
+fn default_workspace_admission_quota_window_hours() -> u64 {
+    720
+}
+
+fn default_workspace_admission_max_per_window() -> u32 {
+    3
+}
+
+fn default_workspace_admission_max_total_per_did() -> u32 {
+    10
+}
+
+fn default_workspace_admission_token_ttl_secs() -> u64 {
+    600
+}
+
+fn default_workspace_admission_plc_url() -> String {
+    "https://plc.directory".to_string()
+}
+
+impl Default for WorkspaceAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer_did: None,
+            default_group_host_did: default_workspace_admission_group_host_did(),
+            allowed_group_host_dids: Vec::new(),
+            signing_key_base64: None,
+            min_account_age_hours: default_workspace_admission_min_account_age_hours(),
+            quota_window_hours: default_workspace_admission_quota_window_hours(),
+            max_per_window: default_workspace_admission_max_per_window(),
+            max_total_per_did: default_workspace_admission_max_total_per_did(),
+            token_ttl_secs: default_workspace_admission_token_ttl_secs(),
+            plc_directory_url: default_workspace_admission_plc_url(),
+            appview_url: None,
+        }
+    }
+}
+
+impl WorkspaceAdmissionConfig {
+    /// Returns true if `group_host_did` is permitted by this issuer configuration.
+    pub fn allows_group_host(&self, group_host_did: &str) -> bool {
+        let bare = group_host_did
+            .split_once('#')
+            .map_or(group_host_did, |(d, _)| d)
+            .trim();
+        if bare.is_empty() {
+            return false;
+        }
+        let default_bare = self
+            .default_group_host_did
+            .split_once('#')
+            .map_or(self.default_group_host_did.as_str(), |(d, _)| d)
+            .trim();
+        if bare == default_bare {
+            return true;
+        }
+        self.allowed_group_host_dids.iter().any(|allowed| {
+            let allowed_bare = allowed
+                .split_once('#')
+                .map_or(allowed.as_str(), |(d, _)| d)
+                .trim();
+            !allowed_bare.is_empty() && allowed_bare == bare
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1292,6 +1434,78 @@ impl AppConfig {
         if let Ok(val) = std::env::var("MODERATION_LABELER_DID") {
             if !val.trim().is_empty() {
                 app_config.moderation.labeler_did = Some(val.trim().to_string());
+            }
+        }
+
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_ENABLED") {
+            app_config.workspace_admission.enabled =
+                matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_ISSUER_DID") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.issuer_did = Some(val.trim().to_string());
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_GROUP_HOST_DID") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.default_group_host_did = val.trim().to_string();
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_ALLOWED_GROUP_HOST_DIDS") {
+            let dids: Vec<String> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|d| d.starts_with("did:"))
+                .map(str::to_string)
+                .collect();
+            if !dids.is_empty() {
+                app_config.workspace_admission.allowed_group_host_dids = dids;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_SIGNING_KEY")
+            .or_else(|_| std::env::var("FOUNDER_ADMISSION_SIGNING_KEY"))
+        {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.signing_key_base64 = Some(val.trim().to_string());
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_MIN_ACCOUNT_AGE_HOURS") {
+            if let Ok(hours) = val.trim().parse::<u64>() {
+                app_config.workspace_admission.min_account_age_hours = hours;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_QUOTA_WINDOW_HOURS") {
+            if let Ok(hours) = val.trim().parse::<u64>() {
+                if hours > 0 {
+                    app_config.workspace_admission.quota_window_hours = hours;
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_MAX_PER_WINDOW") {
+            if let Ok(max) = val.trim().parse::<u32>() {
+                app_config.workspace_admission.max_per_window = max;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_MAX_TOTAL_PER_DID") {
+            if let Ok(max) = val.trim().parse::<u32>() {
+                app_config.workspace_admission.max_total_per_did = max;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_TOKEN_TTL_SECS") {
+            if let Ok(ttl) = val.trim().parse::<u64>() {
+                if (60..=3600).contains(&ttl) {
+                    app_config.workspace_admission.token_ttl_secs = ttl;
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("PLC_DIRECTORY_URL") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.plc_directory_url = val.trim().to_string();
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_APPVIEW_URL") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.appview_url = Some(val.trim().to_string());
             }
         }
 

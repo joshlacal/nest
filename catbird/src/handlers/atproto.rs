@@ -1679,6 +1679,7 @@ pub async fn get_session(Extension(session): Extension<CatbirdSession>) -> Json<
         handle: session.handle,
         created_at: session.created_at,
         granted_scopes: session.granted_scopes,
+        member: session.member,
     })
 }
 
@@ -2045,6 +2046,27 @@ fn is_allowed_mls_service_auth_lxm(lxm: Option<&str>) -> bool {
     }
 }
 
+fn is_allowed_atgrp_service_auth_lxm(nsid: &str) -> bool {
+    !nsid.is_empty()
+        && !nsid.contains('*')
+        && !nsid.contains(char::is_whitespace)
+        && nsid.starts_with("org.atgrp.")
+        && petrel_core::Nsid::parse(nsid).is_ok()
+}
+
+fn is_valid_group_host_did(did: &str) -> bool {
+    if let Some(plc_id) = did.strip_prefix("did:plc:") {
+        plc_id.len() == 24
+            && plc_id
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    } else if let Some(domain) = did.strip_prefix("did:web:") {
+        !domain.contains(':') && crate::services::is_valid_did_web_domain(domain)
+    } else {
+        false
+    }
+}
+
 type MlsResolverKey = (String, String);
 
 const MLS_DID_CACHE_CAPACITY: usize = 16_384;
@@ -2185,6 +2207,7 @@ async fn validate_client_service_auth_request(
             };
         }
         if lxm_val == "blue.catbird.push.registerKey"
+            || lxm_val == "blue.catbird.chat.requestWorkspaceAdmission"
             || lxm_val == "com.atproto.moderation.createReport"
         {
             let allowed_fragments: &[&str] = if lxm_val == "com.atproto.moderation.createReport" {
@@ -2219,6 +2242,18 @@ async fn validate_client_service_auth_request(
                 || push_did == Some(aud_bare)
                 || gw_did == Some(aud_bare)
             {
+                Ok(())
+            } else {
+                Err(refuse())
+            };
+        }
+        if is_allowed_atgrp_service_auth_lxm(lxm_val) {
+            let aud_bare = match aud.split_once('#') {
+                Some((did_part, "atgrp")) => did_part,
+                Some(_) => return Err(refuse()),
+                None => aud.as_str(),
+            };
+            return if is_valid_group_host_did(aud_bare) {
                 Ok(())
             } else {
                 Err(refuse())
@@ -4190,5 +4225,138 @@ mod moderation_mutation_filter_tests {
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(json["error"], "oauth_error");
         }
+    }
+}
+
+#[cfg(test)]
+mod atgrp_service_auth_tests {
+    use super::*;
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    async fn test_state_and_session() -> (AppState, CatbirdSession) {
+        let mut config = crate::config::AppConfig::test_default();
+        config.server.base_url = "https://api.catbird.blue".to_string();
+        config.mls.gateway_did = Some("did:web:api.catbird.blue".to_string());
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_client = redis::Client::open(redis_url.as_str()).unwrap();
+        let redis = redis::aio::ConnectionManager::new(redis_client)
+            .await
+            .expect("local Redis must be reachable");
+
+        let state = AppState {
+            config: Arc::new(config),
+            http_client: reqwest::Client::new(),
+            raw_http_client: crate::services::build_hardened_raw_http_client().unwrap(),
+            redis,
+            push_db: None,
+            key_store: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
+            catmos_oauth_scopes: vec![],
+            catmos_oauth_upgrade_scopes: vec![],
+            trusted_proxies: vec![],
+            auth_store: None,
+            push: None,
+            dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
+            session_encryption_key: None,
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
+            rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
+            session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let session = CatbirdSession {
+            id: Uuid::new_v4(),
+            did: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+            handle: "alice.bsky.social".to_string(),
+            pds_url: "https://pds.example.com".to_string(),
+            access_token: "access".to_string(),
+            refresh_token: "refresh".to_string(),
+            scopes: vec!["atproto".to_string()],
+            access_token_expires_at: Utc::now() + chrono::Duration::hours(1),
+            created_at: Utc::now(),
+            last_used_at: Utc::now(),
+            granted_scopes: vec!["atproto".to_string()],
+            member: None,
+        };
+
+        (state, session)
+    }
+
+    #[tokio::test]
+    async fn get_session_passes_through_optional_member_did() {
+        let (_, mut session) = test_state_and_session().await;
+        let Json(personal) = get_session(Extension(session.clone())).await;
+        assert_eq!(personal.member, None);
+
+        let member_did = "did:plc:memberaccount123456789ab".to_string();
+        session.member = Some(member_did.clone());
+        let Json(group_info) = get_session(Extension(session)).await;
+        assert_eq!(group_info.member.as_deref(), Some(member_did.as_str()));
+    }
+
+    #[tokio::test]
+    async fn validate_client_service_auth_allows_org_atgrp_and_group_host_audiences() {
+        let (state, session) = test_state_and_session().await;
+
+        for query in [
+            "aud=did:web:groups.catbird.blue&lxm=org.atgrp.internal.createGroup",
+            "aud=did:web:groups.catbird.blue%23atgrp&lxm=org.atgrp.internal.getGroupAuth",
+            "aud=did:web:groups.catbird.blue%23atgrp&lxm=org.atgrp.internal.redeemAdmission",
+            "aud=did:web:groups.tidder.online%23atgrp&lxm=org.atgrp.internal.getGroup",
+            "aud=did:plc:z72i7hdynmk6r22z27h6tvur%23atgrp&lxm=org.atgrp.requestJoin",
+            "aud=did:plc:z72i7hdynmk6r22z27h6tvur&lxm=org.atgrp.leaveGroup",
+            "aud=did:web:api.catbird.blue&lxm=blue.catbird.chat.requestWorkspaceAdmission",
+            "aud=did:web:api.catbird.blue%23atproto_gateway&lxm=blue.catbird.chat.requestWorkspaceAdmission",
+        ] {
+            validate_client_service_auth_request(&state, &session, &Method::GET, Some(query))
+                .await
+                .unwrap_or_else(|e| panic!("expected '{query}' to be allowed, got: {e}"));
+        }
+
+        for rejected in [
+            // Missing lxm on arbitrary group-host audience must fail closed
+            "aud=did:web:groups.catbird.blue%23atgrp",
+            "aud=did:web:groups.catbird.blue",
+            // Wrong fragment for org.atgrp.*
+            "aud=did:web:groups.catbird.blue%23atproto_mls&lxm=org.atgrp.internal.createGroup",
+            "aud=did:web:groups.catbird.blue%23bsky_appview&lxm=org.atgrp.internal.createGroup",
+            // Unsafe / non-public group-host audiences
+            "aud=did:web:localhost%23atgrp&lxm=org.atgrp.internal.createGroup",
+            "aud=did:web:127.0.0.1%23atgrp&lxm=org.atgrp.internal.createGroup",
+            "aud=did:web:groups.internal%23atgrp&lxm=org.atgrp.internal.createGroup",
+            "aud=did:web:groups.catbird.blue:subpath%23atgrp&lxm=org.atgrp.internal.createGroup",
+            "aud=did:plc:short%23atgrp&lxm=org.atgrp.internal.createGroup",
+            // Non-atgrp lxm against group-host audience
+            "aud=did:web:groups.catbird.blue%23atgrp&lxm=app.bsky.feed.getTimeline",
+            "aud=did:web:groups.catbird.blue%23atgrp&lxm=com.atproto.repo.createRecord",
+            // Case-variant or wildcard lxm
+            "aud=did:web:groups.catbird.blue%23atgrp&lxm=Org.atgrp.internal.createGroup",
+            "aud=did:web:groups.catbird.blue%23atgrp&lxm=org.atgrp.*",
+        ] {
+            assert!(
+                validate_client_service_auth_request(
+                    &state,
+                    &session,
+                    &Method::GET,
+                    Some(rejected)
+                )
+                .await
+                .is_err(),
+                "expected '{rejected}' to be rejected"
+            );
+        }
+
+        assert!(validate_client_service_auth_request(
+            &state,
+            &session,
+            &Method::POST,
+            Some("aud=did:web:groups.catbird.blue%23atgrp&lxm=org.atgrp.internal.createGroup")
+        )
+        .await
+        .is_err());
     }
 }

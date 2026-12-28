@@ -2967,6 +2967,7 @@ mod disposable_fence_tests {
                 access_token: "synthetic-fixture-access".into(),
                 token_type: OAuthTokenType::DPoP,
                 expires_at: None,
+                member: None,
             },
             resolved_scopes: None,
             requested_scopes: None,

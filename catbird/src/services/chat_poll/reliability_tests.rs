@@ -411,6 +411,7 @@ async fn poller_live_getlog_priming_and_reopening_emit_no_push() {
         access_token_expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
         created_at: chrono::Utc::now(),
         last_used_at: chrono::Utc::now(),
+        member: None,
     };
     let secret = p256::SecretKey::random(&mut rand::thread_rng());
     let crypto_key = jose_jwk::crypto::Key::from(secret);

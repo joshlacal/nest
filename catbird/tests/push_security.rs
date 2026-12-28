@@ -130,6 +130,7 @@ async fn make_session(store: &catbird::services::RedisAuthStore, did: &str) -> C
         created_at: now,
         last_used_at: now,
         granted_scopes: vec!["atproto".to_string()],
+        member: None,
     };
     cleanup_auth::seed(store, &session).await;
     session
@@ -190,6 +191,7 @@ async fn make_test_app_state(
         trends: Default::default(),
         features: Default::default(),
         moderation: Default::default(),
+        workspace_admission: Default::default(),
     };
     let http_client = reqwest::Client::new();
     config.redis.url = cleanup_auth::disposable_url("REDIS_URL", "redis", 6379);

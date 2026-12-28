@@ -36,6 +36,10 @@ pub struct CatbirdSession {
     /// must never be treated as successful authorization evidence.
     #[serde(default)]
     pub granted_scopes: Vec<String>,
+    /// Optional approving member DID for Atmosphere Group OAuth sessions
+    /// (returned alongside `sub` by a `group-host`). `None` for personal sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 impl CatbirdSession {
@@ -87,6 +91,10 @@ pub struct SessionInfo {
     /// but authoritative when populated from the session model.
     #[serde(default)]
     pub granted_scopes: Vec<String>,
+    /// Optional approving member DID for Atmosphere Group OAuth sessions.
+    /// Omitted from JSON when `None` for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 /// Logout response
@@ -130,6 +138,7 @@ mod tests {
         let session: CatbirdSession = serde_json::from_value(json).expect("valid session json");
         assert!(session.granted_scopes.is_empty());
         assert!(!session.has_granted_scope("atproto"));
+        assert_eq!(session.member, None);
     }
 
     #[test]
@@ -143,6 +152,7 @@ mod tests {
                 "transition:generic".to_string(),
                 "identity:handle".to_string(),
             ],
+            member: None,
         };
 
         let value = serde_json::to_value(&info).expect("serialize");
@@ -153,5 +163,29 @@ mod tests {
         assert_eq!(scopes.len(), 3);
         assert_eq!(scopes[0], "atproto");
         assert_eq!(scopes[2], "identity:handle");
+        assert!(
+            value.get("member").is_none(),
+            "SessionInfo must omit member when None"
+        );
+    }
+
+    #[test]
+    fn session_info_round_trips_optional_member_did() {
+        let member_did = "did:plc:memberaccount123456789ab";
+        let info = SessionInfo {
+            did: "did:plc:groupaccount123456789abc".to_string(),
+            handle: "team.groups.catbird.blue".to_string(),
+            created_at: Utc::now(),
+            granted_scopes: vec!["atproto".to_string()],
+            member: Some(member_did.to_string()),
+        };
+
+        let value = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(
+            value.get("member").and_then(|v| v.as_str()),
+            Some(member_did)
+        );
+        let decoded: SessionInfo = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(decoded.member.as_deref(), Some(member_did));
     }
 }

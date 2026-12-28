@@ -95,6 +95,7 @@ pub fn grant(did: &str, bearer: &str, pds_url: &str) -> ClientSessionData {
             access_token: "synthetic-fixture-access".into(),
             token_type: OAuthTokenType::DPoP,
             expires_at: None,
+            member: None,
         },
         resolved_scopes: None,
         requested_scopes: None,

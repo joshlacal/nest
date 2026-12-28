@@ -426,6 +426,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
                     )
                     .unwrap(),
                 ),
+                member: None,
             },
             resolved_scopes: None,
             requested_scopes: None,

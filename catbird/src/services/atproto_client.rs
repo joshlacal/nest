@@ -1311,9 +1311,10 @@ pub const ALLOWED_ATPROTO_PROXY_SERVICE_IDS: &[&str] = &[
     "atproto_labeler",
     "atproto_circles",
     "atproto_notif",
+    "atgrp",
 ];
 
-fn is_valid_did_web_domain(domain: &str) -> bool {
+pub(crate) fn is_valid_did_web_domain(domain: &str) -> bool {
     if domain.is_empty() || domain.len() > 253 {
         return false;
     }
@@ -1966,6 +1967,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_atproto_proxy_allows_atgrp_service_id_and_rejects_unsafe_hosts() {
+        for good in [
+            "did:web:groups.catbird.blue#atgrp",
+            "did:web:groups.tidder.online#atgrp",
+            "did:plc:z72i7hdynmk6r22z27h6tvur#atgrp",
+        ] {
+            assert!(
+                is_valid_atproto_proxy_header(good),
+                "atproto-proxy header '{good}' must be accepted"
+            );
+            let mut client_headers = HeaderMap::new();
+            client_headers.insert(
+                HeaderName::from_static("atproto-proxy"),
+                HeaderValue::from_str(good).unwrap(),
+            );
+            let mut out_headers = HeaderMap::new();
+            filter_client_headers(&client_headers, &mut out_headers);
+            assert_eq!(
+                out_headers
+                    .get("atproto-proxy")
+                    .and_then(|v| v.to_str().ok()),
+                Some(good),
+                "filter_client_headers must forward '{good}'"
+            );
+        }
+
+        for bad in [
+            "did:web:localhost#atgrp",
+            "did:web:127.0.0.1#atgrp",
+            "did:web:groups.internal#atgrp",
+            "did:web:groups.catbird.blue#atproto_mls",
+            "did:web:groups.catbird.blue#unknown",
+            "did:plc:bad#atgrp",
+        ] {
+            assert!(
+                !is_valid_atproto_proxy_header(bad),
+                "atproto-proxy header '{bad}' must be rejected"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_bounded_byte_stream_enforces_limit() {
         let chunks = vec![
@@ -2187,6 +2230,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
@@ -2293,6 +2337,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
@@ -2472,6 +2517,7 @@ mod passthrough_tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
         let crypto_key = jose_jwk::crypto::Key::from(secret_key);

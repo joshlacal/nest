@@ -358,6 +358,7 @@ async fn resolve_oauth_session(
         created_at: Utc::now(), // Not tracked in the v2 session
         last_used_at: Utc::now(),
         granted_scopes,
+        member: session_data.token_set.member.clone(),
     };
 
     Ok((session, dpop_data))

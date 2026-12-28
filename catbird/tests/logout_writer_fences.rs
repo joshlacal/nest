@@ -38,6 +38,7 @@ fn session() -> CatbirdSession {
         created_at: now,
         last_used_at: now,
         granted_scopes: vec!["atproto".into()],
+        member: None,
     }
 }
 

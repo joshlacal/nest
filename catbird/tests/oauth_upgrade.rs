@@ -98,6 +98,7 @@ fn create_test_session_data_with_pds(
                 )
                 .expect("valid datetime"),
             ),
+            member: None,
         },
         resolved_scopes: None,
         requested_scopes: None,

@@ -2109,6 +2109,7 @@ mod tests {
                 access_token: "access_123".into(),
                 token_type: OAuthTokenType::DPoP,
                 expires_at: None,
+                member: None,
             },
             resolved_scopes: None,
             requested_scopes: None,

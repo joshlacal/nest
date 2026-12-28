@@ -1694,6 +1694,7 @@ pub(crate) async fn resolve_background_session(
         created_at: Utc::now(),
         last_used_at: Utc::now(),
         granted_scopes,
+        member: None,
     };
     Ok((session, dpop))
 }

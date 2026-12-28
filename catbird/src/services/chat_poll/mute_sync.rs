@@ -558,6 +558,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
@@ -668,6 +669,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
@@ -787,6 +789,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
@@ -897,6 +900,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
@@ -1012,6 +1016,7 @@ mod tests {
             created_at: Utc::now(),
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
 
         let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
