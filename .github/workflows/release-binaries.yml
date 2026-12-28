@@ -15,8 +15,16 @@ name: Release binaries
 
 on:
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE*'
+      - 'TODO.md'
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE*'
+      - 'TODO.md'
   workflow_dispatch:
 
 permissions:
@@ -32,8 +40,75 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    name: Detect changed services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+      has_services: ${{ steps.matrix.outputs.has_services }}
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check Rust toolchain parity
+        run: ./scripts/check-rust-toolchain.sh
+
+      - name: Detect changed paths
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            catbird:
+              - 'catbird/**'
+            circle_appview:
+              - 'circle-appview/**'
+            shared:
+              - 'rust-toolchain.toml'
+              - 'scripts/canonical-sibling-provenance.conf'
+              - 'scripts/check-canonical-sibling-provenance.sh'
+              - 'scripts/check-rust-toolchain.sh'
+              - '.github/workflows/**'
+
+      - name: Compute service matrix
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SHARED: ${{ steps.filter.outputs.shared }}
+          CATBIRD: ${{ steps.filter.outputs.catbird }}
+          CIRCLE_APPVIEW: ${{ steps.filter.outputs.circle_appview }}
+        run: |
+          set -euo pipefail
+          services=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$SHARED" = "true" ]; then
+            services=(catbird circle-appview)
+          else
+            if [ "$CATBIRD" = "true" ]; then services+=(catbird); fi
+            if [ "$CIRCLE_APPVIEW" = "true" ]; then services+=(circle-appview); fi
+          fi
+
+          if [ "${#services[@]}" -gt 0 ]; then
+            services_json=$(printf '%s\n' "${services[@]}" | jq -R . | jq -sc .)
+            has_services=true
+          else
+            services_json='[]'
+            has_services=false
+          fi
+
+          echo "services=$services_json" >> "$GITHUB_OUTPUT"
+          echo "has_services=$has_services" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.service }}
+    needs: changes
+    if: needs.changes.outputs.has_services == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Debian bookworm (glibc 2.36, OpenSSL 3.0) is older than the production
@@ -42,7 +117,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [catbird, circle-appview]
+        service: ${{ fromJson(needs.changes.outputs.services) }}
     steps:
       - name: Checkout nest
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -135,8 +210,8 @@ jobs:
 
   publish:
     name: Attest and publish ${{ matrix.service }}
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [changes, build]
+    if: needs.changes.outputs.has_services == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -147,7 +222,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [catbird, circle-appview]
+        service: ${{ fromJson(needs.changes.outputs.services) }}
     env:
       IMAGE: ghcr.io/joshlacal/nest/${{ matrix.service }}
     steps:
@@ -224,3 +299,31 @@ jobs:
             echo
             echo "binary sha256 \`$(jq -r .binary_sha256 out/release-manifest.json)\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release-gate:
+    name: Release binaries gate
+    needs: [changes, build, publish]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs succeeded or were skipped
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} build=${BUILD_RESULT} publish=${PUBLISH_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$BUILD_RESULT" != "success" ] && [ "$BUILD_RESULT" != "skipped" ]; then
+            echo "build job did not succeed: $BUILD_RESULT" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RESULT" != "success" ] && [ "$PUBLISH_RESULT" != "skipped" ]; then
+            echo "publish job did not succeed: $PUBLISH_RESULT" >&2
+            exit 1
+          fi
