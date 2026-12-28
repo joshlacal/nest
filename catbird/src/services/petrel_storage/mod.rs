@@ -492,43 +492,8 @@ impl RedisSessionSecrets {
             .ok_or_else(|| StoreError::Unavailable("session was retired".into()))?;
         let (json, _, _) = open_v2_with_metadata(&self.key, &current, "session", &b.mirror)
             .map_err(|_| corrupt("invalid v2 mirror"))?;
-        let mut value: Value =
-            serde_json::from_str(&json).map_err(|_| corrupt("invalid v2 session JSON"))?;
-        let old: LegacySessionV2 =
-            serde_json::from_value(value.clone()).map_err(|_| corrupt("invalid v2 grant"))?;
-        let (bound, _) = old.to_petrel(record.session.created_at)?;
-        if old.session_id != b.id
-            || old.account_did != b.did
-            || bound.dpop_jkt != record.dpop_jkt
-            || bound.account.pds != record.account.pds
-            || bound.account.expected_issuer != record.account.expected_issuer
-        {
-            return Err(corrupt(
-                "replacement changed session authority or DPoP binding",
-            ));
-        }
-        value["access_token"] = Value::from(record.session.access_token());
-        value["refresh_token"] = Value::from(record.session.refresh_token());
-        value["expires_at"] = Value::from(expiry(&record)?.as_str());
-        value["scope"] = Value::from(record.session.scope());
-        value["scopes"] = Value::from(record.session.scope());
-        if bound.session.scope() != record.session.scope() {
-            value
-                .as_object_mut()
-                .ok_or_else(|| corrupt("invalid session object"))?
-                .remove("resolved_scopes");
-        }
-        if let Some(metadata) = record.account.authorization_server {
-            if let Some(token) = metadata.token_endpoint {
-                value["authserver_token_endpoint"] = token.into();
-            }
-            if let Some(revoke) = metadata.revocation_endpoint {
-                value["authserver_revocation_endpoint"] = revoke.into();
-            } else if let Some(obj) = value.as_object_mut() {
-                obj.remove("authserver_revocation_endpoint");
-            }
-        }
-        Ok((self.seal_mirror(b, &value.to_string())?, current))
+        let updated = apply_mirror_update(&json, b, &record)?;
+        Ok((self.seal_mirror(b, &updated)?, current))
     }
 
     async fn change(
@@ -699,5 +664,164 @@ impl SecretStore for RedisSessionSecrets {
             }
             Ok(())
         })
+    }
+}
+
+fn apply_mirror_update(
+    current_json: &str,
+    b: &SessionBinding,
+    record: &SessionRecord,
+) -> Result<String, StoreError> {
+    let mut value: Value =
+        serde_json::from_str(current_json).map_err(|_| corrupt("invalid v2 session JSON"))?;
+    let old: LegacySessionV2 =
+        serde_json::from_value(value.clone()).map_err(|_| corrupt("invalid v2 grant"))?;
+    let (bound, _) = old.to_petrel(record.session.created_at)?;
+    if old.session_id != b.id
+        || old.account_did != b.did
+        || bound.dpop_jkt != record.dpop_jkt
+        || bound.account.pds != record.account.pds
+        || bound.account.expected_issuer != record.account.expected_issuer
+    {
+        return Err(corrupt(
+            "replacement changed session authority or DPoP binding",
+        ));
+    }
+    value["access_token"] = Value::from(record.session.access_token());
+    value["refresh_token"] = Value::from(record.session.refresh_token());
+    value["expires_at"] = Value::from(expiry(record)?.as_str());
+    value["scope"] = Value::from(record.session.scope());
+    value["scopes"] = Value::from(record.session.scope());
+    if bound.session.scope() != record.session.scope() {
+        value
+            .as_object_mut()
+            .ok_or_else(|| corrupt("invalid session object"))?
+            .remove("resolved_scopes");
+    }
+    if let Some(metadata) = &record.account.authorization_server {
+        if let Some(token) = &metadata.token_endpoint {
+            value["authserver_token_endpoint"] = Value::from(token.as_str());
+        }
+        if let Some(revoke) = &metadata.revocation_endpoint {
+            value["authserver_revocation_endpoint"] = Value::from(revoke.as_str());
+        } else if let Some(obj) = value.as_object_mut() {
+            obj.remove("authserver_revocation_endpoint");
+        }
+    }
+    Ok(value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+    use petrel::crypto::{base64url, DpopSigner, SoftwareDpopSigner};
+    use petrel::oauth::{Account, AuthorizationServerMetadata};
+    use petrel_core::Handle;
+    use serde_json::json;
+
+    #[test]
+    fn from_petrel_captures_handle_and_created_at() {
+        let did = Did::parse("did:plc:abcdefghijklmnopqrstuvwxyz").unwrap();
+        let scalar = [17u8; 32];
+        let public = SoftwareDpopSigner::from_bytes(&scalar)
+            .unwrap()
+            .public_jwk();
+        let jkt = public.thumbprint().unwrap();
+        let created_at_secs = 1_735_000_123u64;
+        let session = serde_json::from_value(json!({
+            "did": did,
+            "access_token": "tok-access-1",
+            "refresh_token": "tok-refresh-1",
+            "created_at": created_at_secs,
+            "expires_in": 3600,
+            "scope": "atproto transition:generic",
+        }))
+        .unwrap();
+        let metadata: AuthorizationServerMetadata = serde_json::from_value(json!({
+            "issuer": "https://auth.example",
+            "token_endpoint": "https://auth.example/oauth/token",
+        }))
+        .unwrap();
+        let record = SessionRecord {
+            account: Account {
+                did: did.clone(),
+                handle: Some(Handle::parse("alice.bsky.social").unwrap()),
+                pds: "https://pds.example".into(),
+                expected_issuer: Some("https://auth.example".into()),
+                authorization_server: Some(metadata),
+            },
+            session,
+            dpop_key_id: format!("nest-{jkt}"),
+            dpop_jkt: jkt,
+        };
+
+        let legacy = LegacySessionV2::from_petrel(&record, &scalar, "sess-123").unwrap();
+        assert_eq!(legacy.handle.as_deref(), Some("alice.bsky.social"));
+        assert_eq!(
+            legacy.created_at,
+            Some(DateTime::from_timestamp(created_at_secs as i64, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn mirror_update_preserves_handle_and_created_at_across_token_refresh() {
+        let did = Did::parse("did:plc:abcdefghijklmnopqrstuvwxyz").unwrap();
+        let scalar = [29u8; 32];
+        let key = SoftwareDpopSigner::from_bytes(&scalar)
+            .unwrap()
+            .public_jwk();
+        let created_at = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+        let original_json = json!({
+            "account_did": did.as_str(),
+            "session_id": "sess-refresh-1",
+            "host_url": "https://pds.example",
+            "authserver_url": "https://auth.example/",
+            "authserver_token_endpoint": "https://auth.example/token",
+            "scopes": "atproto transition:generic",
+            "scope": "atproto transition:generic",
+            "dpop_key": {"kty": "EC", "crv": "P-256", "x": key.x, "y": key.y, "d": base64url(&scalar)},
+            "dpop_authserver_nonce": "as-nonce",
+            "dpop_host_nonce": "rs-nonce",
+            "iss": "https://auth.example",
+            "sub": did.as_str(),
+            "aud": "https://pds.example",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "token_type": "DPoP",
+            "expires_at": null,
+            "handle": "alice.bsky.social",
+            "created_at": created_at,
+            "oauth_profile": "catbird",
+        })
+        .to_string();
+
+        let old: LegacySessionV2 = serde_json::from_str(&original_json).unwrap();
+        let (mut refreshed_record, _) = old.to_petrel(1_735_003_600).unwrap();
+        let mut rec_val = serde_json::to_value(&refreshed_record).unwrap();
+        rec_val["session"]["access_token"] = "new-access".into();
+        rec_val["session"]["refresh_token"] = "new-refresh".into();
+        rec_val["session"]["expires_in"] = 1800.into();
+        refreshed_record = serde_json::from_value(rec_val).unwrap();
+
+        let binding = SessionBinding {
+            did: did.clone(),
+            id: "sess-refresh-1".into(),
+            mirror: "catbird:v2:session:mirror".into(),
+            retired: "catbird:v2:session:retired".into(),
+            erasure: "catbird:v2:session:erasure".into(),
+        };
+
+        let updated_json =
+            apply_mirror_update(&original_json, &binding, &refreshed_record).unwrap();
+        let updated: LegacySessionV2 = serde_json::from_str(&updated_json).unwrap();
+
+        assert_eq!(updated.token_set.access_token, "new-access");
+        assert_eq!(
+            updated.token_set.refresh_token.as_deref(),
+            Some("new-refresh")
+        );
+        assert_eq!(updated.handle.as_deref(), Some("alice.bsky.social"));
+        assert_eq!(updated.created_at, Some(created_at));
     }
 }

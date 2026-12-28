@@ -381,6 +381,8 @@ struct SessionProfileEnvelope {
     oauth_profile: String,
     #[serde(default)]
     requested_scopes: Option<Vec<String>>,
+    #[serde(default)]
+    handle: Option<String>,
 }
 
 pub(crate) fn extract_oauth_profile_from_session_json(json: &str) -> String {
@@ -401,6 +403,14 @@ pub(crate) fn extract_requested_scopes_from_session_json(json: &str) -> Option<V
         .ok()
         .and_then(|env| env.requested_scopes)
         .filter(|scopes| !scopes.is_empty())
+}
+
+pub(crate) fn extract_handle_from_session_json(json: &str) -> Option<String> {
+    serde_json::from_str::<SessionProfileEnvelope>(json)
+        .ok()
+        .and_then(|env| env.handle)
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
 }
 
 pub(crate) fn serialize_session_with_oauth_profile(
@@ -1910,6 +1920,8 @@ mod tests {
             },
             resolved_scopes: None,
             requested_scopes: None,
+            handle: None,
+            created_at: None,
         }
     }
 
@@ -3909,5 +3921,48 @@ mod tests {
             .query_async(&mut conn)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn legacy_session_json_without_handle_and_created_at_deserializes_with_none() {
+        let did = "did:plc:ragtjsm2j2vknq6z";
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let base = make_test_session_data(did, session_id);
+        let serialized = serialize_session_with_oauth_profile(&base, "catbird").unwrap();
+
+        // Confirm optional fields are omitted when None (rollback-safe wire format)
+        let raw_val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert!(raw_val.get("handle").is_none());
+        assert!(raw_val.get("created_at").is_none());
+
+        // Legacy payload without handle/created_at deserializes cleanly
+        let decoded = deserialize_client_session_data(&serialized).unwrap();
+        assert_eq!(decoded.handle, None);
+        assert_eq!(decoded.created_at, None);
+        assert_eq!(extract_handle_from_session_json(&serialized), None);
+    }
+
+    #[test]
+    fn session_json_roundtrips_handle_and_created_at() {
+        let did = "did:plc:ragtjsm2j2vknq6z";
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let created_at = chrono::DateTime::from_timestamp(1_735_001_234, 0).unwrap();
+        let mut session = make_test_session_data(did, session_id);
+        session.handle = Some("alice.bsky.social".to_string());
+        session.created_at = Some(created_at);
+
+        let serialized = serialize_session_with_oauth_profile(&session, "catmos").unwrap();
+        assert_eq!(
+            extract_handle_from_session_json(&serialized).as_deref(),
+            Some("alice.bsky.social")
+        );
+
+        let decoded = deserialize_client_session_data(&serialized).unwrap();
+        assert_eq!(decoded.handle.as_deref(), Some("alice.bsky.social"));
+        assert_eq!(decoded.created_at, Some(created_at));
+        assert_eq!(
+            extract_oauth_profile_from_session_json(&serialized),
+            "catmos"
+        );
     }
 }
