@@ -12,15 +12,20 @@
 # mls-ds recovery-share erasure journal into a SECOND restic repository with
 # its own password, as docs/recovery-shares.md in mls-ds requires.
 #
+# Optionally (BACKUP_SQLITE_DBS set) it also stores a consistent copy of each
+# listed SQLite database, taken while its service keeps running.
+#
 # Then it applies the retention policy and prunes. See README.md.
 #
 # Usage: catbird-backup.sh [backup|files|prune|check|verify]
-#   backup  dump, upload extra dirs, and apply retention (default; what the timer runs)
+#   backup  dump, copy SQLite databases, upload extra dirs, and apply retention
+#           (default; what the timer runs)
 #   files   upload BACKUP_EXTRA_DIRS only (no Postgres dump or prune)
 #   prune   apply retention only
 #   check   restic integrity check of a sample of the repository data
 #   verify  restore the newest dump of every database into a scratch database,
-#           compare table counts, then drop the scratch database
+#           compare table counts, then drop the scratch database; restore the
+#           newest copy of every SQLite database and check its integrity
 #
 # Configuration comes from the environment (the systemd unit loads
 # /etc/catbird-backup/backup.env). Every variable is documented in
@@ -63,6 +68,11 @@ BACKUP_JOURNAL_DIR="${BACKUP_JOURNAL_DIR:-}"
 BACKUP_JOURNAL_STOP_UNIT="${BACKUP_JOURNAL_STOP_UNIT:-}"
 JOURNAL_RESTIC_REPOSITORY="${JOURNAL_RESTIC_REPOSITORY:-}"
 JOURNAL_RESTIC_PASSWORD_FILE="${JOURNAL_RESTIC_PASSWORD_FILE:-}"
+
+# Optional space-separated name=/absolute/path.db entries. Each SQLite database
+# is copied with SQLite's online backup, so its service keeps running, and is
+# stored under tag `catbird-sqlite` (and `sqlite:<name>`).
+BACKUP_SQLITE_DBS="${BACKUP_SQLITE_DBS:-}"
 
 # Optional space-separated host directories to back up into the primary restic
 # repository under tag `catbird-files` (and `dir:<slug>`), separate from DB dumps.
@@ -189,6 +199,79 @@ backup_journal() {
   rm -rf -- "$copy"
 }
 
+# Prints one "name path" line per BACKUP_SQLITE_DBS entry, or fails on the first
+# entry that is not name=/absolute/path.
+list_sqlite() {
+  local -a entries=()
+  local entry name seen=" "
+  read -r -a entries <<<"$BACKUP_SQLITE_DBS"
+  for entry in "${entries[@]}"; do
+    [[ "$entry" =~ ^[a-z0-9][a-z0-9_-]*=/.+$ ]] \
+      || die "BACKUP_SQLITE_DBS entry '$entry' is not name=/absolute/path"
+    name="${entry%%=*}"
+    [[ "$seen" != *" $name "* ]] || die "BACKUP_SQLITE_DBS names '$name' twice"
+    seen+="$name "
+    printf '%s %s\n' "$name" "${entry#*=}"
+  done
+}
+
+# Prints the number of tables in the SQLite file $1, or fails if SQLite finds
+# any damage in it.
+check_sqlite() {
+  python3 -I - "$1" <<'PY'
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+problems = [row[0] for row in db.execute("PRAGMA integrity_check")]
+if problems != ["ok"]:
+    sys.exit("integrity_check: " + "; ".join(problems[:5]))
+print(db.execute("SELECT count(*) FROM sqlite_schema WHERE type = 'table'").fetchone()[0])
+db.close()
+PY
+}
+
+# Copies the live SQLite database $1 to the new file $2 in one read transaction.
+# Reading the file directly would miss, or tear, whatever is still in its WAL.
+copy_sqlite() {
+  python3 -I - "$1" "$2" <<'PY'
+import pathlib
+import sqlite3
+import sys
+
+source, target = (pathlib.Path(arg) for arg in sys.argv[1:])
+# mode=rw fails on a missing file instead of creating an empty database.
+live = sqlite3.connect(source.as_uri() + "?mode=rw", uri=True, timeout=30)
+copy = sqlite3.connect(target)
+live.backup(copy)
+# Keep the copy in a single file: no -wal or -shm next to it.
+copy.execute("PRAGMA journal_mode = DELETE")
+copy.close()
+live.close()
+PY
+}
+
+backup_sqlite() {
+  [[ -n "$BACKUP_SQLITE_DBS" ]] || return 0
+  require python3
+  local listing name path out tables
+  listing="$(list_sqlite)"
+  while read -r name path; do
+    [[ -f "$path" ]] || die "SQLite database $path does not exist"
+    out="$STAGING_RUN/$name.sqlite"
+    log "copying SQLite database $name"
+    copy_sqlite "$path" "$out"
+    tables="$(check_sqlite "$out")"
+    (( tables > 0 )) || die "SQLite database $path has no tables"
+    log "$name: $(du -h "$out" | cut -f1), $tables tables"
+    restic_db backup --quiet \
+      --host "$BACKUP_HOST_TAG" \
+      --tag catbird-sqlite --tag "sqlite:$name" \
+      --stdin --stdin-filename "$name.sqlite" <"$out"
+    rm -f -- "$out"
+  done <<<"$listing"
+}
+
 backup_extra_dirs() {
   [[ -n "$BACKUP_EXTRA_DIRS" ]] || return 0
   local -a dirs=()
@@ -224,6 +307,10 @@ apply_retention() {
   # --group-by host,tags keeps a separate history for each database.
   restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-db \
     --group-by host,tags "${keep[@]}" --prune
+  if [[ -n "$BACKUP_SQLITE_DBS" ]]; then
+    restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-sqlite \
+      --group-by host,tags "${keep[@]}" --prune
+  fi
   if [[ -n "$BACKUP_EXTRA_DIRS" ]]; then
     restic_db forget --quiet --host "$BACKUP_HOST_TAG" --tag catbird-files \
       --group-by host,tags "${keep[@]}" --prune
@@ -252,6 +339,9 @@ run_backup() {
     dump_database "$db"
   done
   backup_journal
+  # SQLite before directories: a deletion journal kept in a directory is then
+  # never older than the copy of the database it belongs to.
+  backup_sqlite
   backup_extra_dirs
   apply_retention
   log "backup finished"
@@ -285,6 +375,23 @@ run_verify() {
     pg dropdb --if-exists "$scratch"
     rm -f -- "$STAGING_RUN/$db.dump"
   done
+  if [[ -n "$BACKUP_SQLITE_DBS" ]]; then
+    require python3
+    local listing name path tables
+    listing="$(list_sqlite)"
+    while read -r name path; do
+      log "verifying newest backup of SQLite database $name"
+      if restic_db dump --host "$BACKUP_HOST_TAG" --tag "sqlite:$name" latest "/$name.sqlite" \
+          >"$STAGING_RUN/$name.sqlite" </dev/null \
+        && tables="$(check_sqlite "$STAGING_RUN/$name.sqlite")" && (( tables > 0 )); then
+        log "$name restored: $tables tables, integrity check passed"
+      else
+        log "restore of SQLite database $name FAILED"
+        failures=$((failures + 1))
+      fi
+      rm -f -- "$STAGING_RUN/$name.sqlite"
+    done <<<"$listing"
+  fi
   (( failures == 0 )) || die "$failures database(s) failed verification"
   log "verify finished: every database restored"
 }

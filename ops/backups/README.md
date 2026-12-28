@@ -1,7 +1,8 @@
 # Catbird database backups
 
 Encrypted, off-server, nightly backups of every PostgreSQL database on a
-Catbird host, with a weekly automatic restore test. One script
+Catbird host, and of the SQLite databases you list, with a weekly automatic
+restore test. One script
 (`catbird-backup.sh`) and two systemd timers. Nothing here runs until it is
 installed on a server as described below.
 
@@ -22,6 +23,11 @@ host that has a PostgreSQL cluster: it finds the databases by itself.
 | Chat delivery service | Recovery-share KEK (`LABYRINTH_RECOVERY_SHARE_KEK_FILE`, 32 bytes), signing keys | Keys | **Not** in the bucket: keep in the password manager / Doppler (below) |
 | Push notifier (`catbird-firehose`, or its predecessor `bluesky-push-notifier`) | PostgreSQL: push registrations, relationships, cursor | Yes | Nightly dump |
 | GlitchTip (diagnostics.catbird.blue) | Its own PostgreSQL | Crash reports | Nightly dump, if it shares a cluster; otherwise point `BACKUP_PG_EXEC` at its container |
+| Labyrinth witness (`labyrinth/labyrinth-witness`), once it runs | SQLite: account key history heads and custodian bindings | Yes | Nightly SQLite copy (below) |
+| Labyrinth recovery (`labyrinth/labyrinth-recovery`), once it runs | SQLite: sealed recovery shares | Yes | Nightly SQLite copy (below) |
+| Labyrinth recovery | Deletion journal (`LABYRINTH_RECOVERY_TOMBSTONE_FILE`) | Yes (deletion records) | Its directory in `BACKUP_EXTRA_DIRS` (below) |
+| Spaces host (`catbird-atproto/atproto-spacesd`), once it runs | SQLite: encrypted Space records and access rows | Yes | Nightly SQLite copy (below) |
+| Those three services | Signing keys, KEM keys and the recovery share KEK | Keys | **Not** in the bucket: keep in the password manager |
 | Swan PDS, if it serves real accounts | SQLite databases and blobs under its data directory | Yes | Swan's own offline snapshot tool, see "Swan" below |
 
 The current mls-ds code uses neither Redis nor S3, although its old
@@ -192,6 +198,32 @@ Store the KEK file's 32 bytes in the password manager (`base64 <
 "$LABYRINTH_RECOVERY_SHARE_KEK_FILE"`), not in the bucket. It never changes
 under the same `LABYRINTH_RECOVERY_SHARE_KEK_ID`, so one copy is enough.
 
+### Extra step for the Labyrinth and Spaces services
+
+These three services keep their data in SQLite files. On the host that runs
+them, list the files in `backup.env`, and add the journal directory to any
+`BACKUP_EXTRA_DIRS` already set there:
+
+```bash
+BACKUP_SQLITE_DBS="labyrinth-witness=/var/lib/labyrinth-witness/witness.db labyrinth-recovery=/var/lib/labyrinth-recovery/db/recovery.db atproto-spacesd=/var/lib/atproto-spacesd/spaces.sqlite"
+BACKUP_EXTRA_DIRS="/var/lib/labyrinth-recovery/journal"
+```
+
+The script copies each file with SQLite's online backup, so the services keep
+running, and checks the copy before it uploads it. The weekly `verify` run
+restores the newest copy of each and checks it again. The host needs `python3`.
+
+The recovery service writes every deletion to its journal before it deletes the
+share. The nightly run copies the databases first and the journal directory
+after them, so the stored journal always covers the stored database. Never add
+a directory that holds a live SQLite file to `BACKUP_EXTRA_DIRS`: a plain file
+copy can be torn.
+
+Never rename an entry in `BACKUP_SQLITE_DBS` or remove the last one without
+also deleting its snapshots by hand (`restic forget --tag sqlite:<name>
+--prune`, after `restic snapshots --tag sqlite:<name>`), because retention
+always keeps the newest copies of every name it sees.
+
 ## Restoring
 
 Every restore starts with the repository's environment loaded:
@@ -248,6 +280,48 @@ Follow mls-ds `server/docs/recovery-shares.md`, "Database restore":
    move them into the journal directory with the service's owner and mode 0600.
 4. Start the service. On start it replays the journal's erasures into the
    restored database before serving traffic.
+
+### Restoring a SQLite database
+
+Stop its service first. `NAME` is the entry's name in `BACKUP_SQLITE_DBS`. The
+example puts back the witness database:
+
+```bash
+NAME=labyrinth-witness
+FILE=/var/lib/labyrinth-witness/witness.db
+systemctl stop labyrinth-witness
+OWNER="$(stat -c %u:%g /var/lib/labyrinth-witness)"
+mkdir -m 0700 /root/$NAME-before-restore
+mv "$FILE"* /root/$NAME-before-restore/            # also takes the -wal and -shm files
+restic dump --host "$BACKUP_HOST_TAG" --tag "sqlite:$NAME" latest "/$NAME.sqlite" > "$FILE"
+chown "$OWNER" "$FILE" && chmod 0600 "$FILE"
+systemctl start labyrinth-witness
+```
+
+A `-wal` file left over from the old database must not stay next to the
+restored one, because SQLite could apply it. Delete the old copy once the
+service is healthy.
+
+For the **recovery** service, the deletion journal decides which shares stay
+deleted:
+
+1. If the server still has its journal, leave it exactly as it is. It is newer
+   than any backup.
+2. On a new server, restore the **newest** journal snapshot, never an older one,
+   even when you restore an older database:
+   ```bash
+   restic restore latest --host "$BACKUP_HOST_TAG" \
+     --tag "dir:var-lib-labyrinth-recovery-journal" --target /root/journal-restore
+   ```
+   Move the file into the journal directory with the service's owner and mode
+   0600.
+3. Start the service. It applies the journal to the restored database before it
+   answers any request, and refuses to start when the database holds shares and
+   the journal is missing or empty.
+4. If it refuses the journal because the last line is cut short, the copy was
+   taken while a deletion was being written. Remove only that line.
+5. A share deleted after the newest journal snapshot comes back. Delete it again
+   if you know of it.
 
 ## Swan
 
