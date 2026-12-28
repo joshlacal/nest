@@ -815,7 +815,8 @@ async fn test_mid_send_auth_revocation_serialization_barrier() {
     .await
     .unwrap();
 
-    // Set up barriers in fake APNs so send holds transaction and advisory lock
+    // Set up barriers in fake APNs to pause send while verifying the advisory
+    // lock and DB connection were already released before network I/O.
     let enter_barrier = Arc::new(Barrier::new(2));
     let exit_barrier = Arc::new(Barrier::new(2));
     let mut apns_barrier =
@@ -847,17 +848,15 @@ async fn test_mid_send_auth_revocation_serialization_barrier() {
         }
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        !mutator_done.load(Ordering::SeqCst),
-        "mark_auth_revoked must be blocked by advisory lock while APNs send is in flight"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), mutator_handle)
+        .await
+        .expect("mark_auth_revoked must complete without waiting on in-flight APNs send")
+        .unwrap();
+    assert!(mutator_done.load(Ordering::SeqCst));
 
     wait_for_test_barrier(&exit_barrier).await;
     worker_handle.await.unwrap().unwrap();
-    mutator_handle.await.unwrap();
-    assert!(mutator_done.load(Ordering::SeqCst));
-    // First notification was delivered
+    // First notification (authorized at dispatch) was delivered
     assert_eq!(fake_apns.sends.lock().await.len(), 1);
 
     // Enqueue second push event for same recipient
@@ -1022,16 +1021,14 @@ async fn test_mid_send_activity_unsubscribe_serialization_barrier() {
         }
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        !mutator_done.load(Ordering::SeqCst),
-        "Unsubscribe must be blocked by advisory lock during APNs send"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), mutator_handle)
+        .await
+        .expect("unsubscribe must complete without waiting on in-flight APNs send")
+        .unwrap();
+    assert!(mutator_done.load(Ordering::SeqCst));
 
     wait_for_test_barrier(&exit_barrier).await;
     worker_handle.await.unwrap().unwrap();
-    mutator_handle.await.unwrap();
-    assert!(mutator_done.load(Ordering::SeqCst));
 
     assert_eq!(fake_apns.sends.lock().await.len(), 1);
 
@@ -1159,16 +1156,14 @@ async fn test_mid_send_thread_mute_serialization_barrier() {
         }
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        !mutator_done.load(Ordering::SeqCst),
-        "mute_thread must be blocked by advisory lock during APNs send"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), mutator_handle)
+        .await
+        .expect("mute_thread must complete without waiting on in-flight APNs send")
+        .unwrap();
+    assert!(mutator_done.load(Ordering::SeqCst));
 
     wait_for_test_barrier(&exit_barrier).await;
     worker_handle.await.unwrap().unwrap();
-    mutator_handle.await.unwrap();
-    assert!(mutator_done.load(Ordering::SeqCst));
 
     assert_eq!(fake_apns.sends.lock().await.len(), 1);
 
@@ -3202,4 +3197,559 @@ async fn reset_chat_uses_complete_empty_snapshot_and_prime_then_independent_push
     assert_eq!(fake.sends.lock().await.len(), 1);
     assert!(provider.received_requests().await.unwrap().is_empty());
     provider.verify().await;
+}
+
+/// Verifies that a single device delivery checks out at most one `push_db`
+/// connection at any instant and holds zero connections and zero advisory locks
+/// while awaiting APNs network I/O.
+#[tokio::test]
+async fn test_single_connection_pool_and_zero_locks_held_during_apns_await() {
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let auth_store = test_db.auth_store.clone();
+
+    let base_url = cleanup_auth::disposable_url("DATABASE_URL", "postgres", 5432);
+    let mut test_url = url::Url::parse(&base_url).unwrap();
+    test_url.set_path(&test_db.db_name);
+
+    // A 1-connection pool guarantees that checking out a second connection
+    // while holding an outer transaction would deadlock and hit acquire_timeout.
+    let single_conn_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect(test_url.as_str())
+        .await
+        .expect("single-connection pool");
+
+    let enter_barrier = Arc::new(Barrier::new(2));
+    let exit_barrier = Arc::new(Barrier::new(2));
+    let fake_apns = Arc::new(ObservingFakeApns::with_barriers(
+        enter_barrier.clone(),
+        exit_barrier.clone(),
+    ));
+
+    let services = Arc::new(
+        make_services(single_conn_pool.clone(), auth_store.clone())
+            .with_apns_sender(fake_apns.clone()),
+    );
+    let state = make_test_app_state(
+        single_conn_pool.clone(),
+        services.clone(),
+        auth_store.clone(),
+    )
+    .await;
+
+    let recipient_did = "did:plc:single_conn_user";
+    let token = "1111222233334444555566667777888811112222333344445555666677778888";
+    let session = make_session(&auth_store, recipient_did).await;
+    let reg_input = RegisterPushInput {
+        service_did: "did:web:push.catbird.blue".to_string(),
+        token: token.to_string(),
+        platform: "ios".to_string(),
+        app_id: "blue.catbird".to_string(),
+        age_restricted: Some(false),
+    };
+    register(&services, &auth_store, &session, &reg_input)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+        VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+        "#,
+    )
+    .bind(recipient_did)
+    .execute(&single_conn_pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO push_event_queue (
+            recipient_did, actor_did, notification_type, event_cid, event_path,
+            event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
+        )
+        VALUES ($1, 'did:plc:actor', 'like', 'bafy-single-1', 'app.bsky.feed.like/s1',
+                '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, 'dedupe-single-1', NOW(),
+                (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+        "#,
+    )
+    .bind(recipient_did)
+    .execute(&single_conn_pool)
+    .await
+    .unwrap();
+
+    let worker_handle = tokio::spawn({
+        let s = services.clone();
+        let st = state.clone();
+        async move { s.process_queue_batch(&st).await }
+    });
+
+    // Pause right inside APNs send.
+    wait_for_test_barrier(&enter_barrier).await;
+
+    // Acquire the ONLY connection in the pool AND the account+device advisory
+    // locks while the APNs call is in flight. Both must succeed immediately.
+    let mut tx = tokio::time::timeout(std::time::Duration::from_secs(2), single_conn_pool.begin())
+        .await
+        .expect("pool must have zero connections held during APNs await")
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        catbird::services::push::lock::acquire_account_and_device_lock(
+            &mut tx,
+            recipient_did,
+            token,
+        ),
+    )
+    .await
+    .expect("advisory locks must not be held during APNs await")
+    .unwrap();
+
+    // Verify `attempting` intent is already durably committed before APNs returns.
+    let state_in_flight: String = sqlx::query_scalar(
+        "SELECT state FROM push_device_deliveries WHERE dedupe_key = 'dedupe-single-1'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(state_in_flight, "attempting");
+    tx.commit().await.unwrap();
+
+    // Release APNs send and verify clean completion.
+    wait_for_test_barrier(&exit_barrier).await;
+    let processed = worker_handle.await.unwrap().unwrap();
+    assert_eq!(processed, 1);
+    assert_eq!(fake_apns.sends.lock().await.len(), 1);
+
+    let final_state: String = sqlx::query_scalar(
+        "SELECT state FROM push_device_deliveries WHERE dedupe_key = 'dedupe-single-1'",
+    )
+    .fetch_one(&single_conn_pool)
+    .await
+    .unwrap();
+    assert_eq!(final_state, "accepted");
+}
+
+/// Verifies that a stalled APNs call on one row does not block other rows in
+/// the same claimed batch from completing concurrently.
+#[tokio::test]
+async fn test_stalled_apns_row_does_not_block_concurrent_batch_rows() {
+    struct SelectiveBlockingApns {
+        stalled_did: String,
+        stalled_entered: Arc<tokio::sync::Notify>,
+        stalled_release: Arc<tokio::sync::Notify>,
+        fast_completed: Arc<tokio::sync::Notify>,
+        sends: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApnsSender for SelectiveBlockingApns {
+        async fn send(
+            &self,
+            registration: &RegistrationRow,
+            _notification: &ApnsNotification,
+        ) -> anyhow::Result<&'static str> {
+            if registration.did == self.stalled_did {
+                self.stalled_entered.notify_one();
+                self.stalled_release.notified().await;
+            }
+            self.sends.lock().await.push(registration.did.clone());
+            if registration.did != self.stalled_did {
+                self.fast_completed.notify_one();
+            }
+            Ok("sandbox")
+        }
+    }
+
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let pool = test_db.pool.clone();
+    let auth_store = test_db.auth_store.clone();
+
+    let slow_did = "did:plc:slow_batch_user";
+    let fast_did = "did:plc:fast_batch_user";
+    let stalled_entered = Arc::new(tokio::sync::Notify::new());
+    let stalled_release = Arc::new(tokio::sync::Notify::new());
+    let fast_completed = Arc::new(tokio::sync::Notify::new());
+    let sends = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let apns = Arc::new(SelectiveBlockingApns {
+        stalled_did: slow_did.to_string(),
+        stalled_entered: stalled_entered.clone(),
+        stalled_release: stalled_release.clone(),
+        fast_completed: fast_completed.clone(),
+        sends: sends.clone(),
+    });
+
+    let services = Arc::new(make_services(pool.clone(), auth_store.clone()).with_apns_sender(apns));
+    let state = make_test_app_state(pool.clone(), services.clone(), auth_store.clone()).await;
+
+    for (did, token, dedupe) in [
+        (
+            slow_did,
+            "aaaa1111bbbb2222cccc3333dddd4444aaaa1111bbbb2222cccc3333dddd4444",
+            "dedupe-slow-1",
+        ),
+        (
+            fast_did,
+            "eeee5555ffff6666aaaa7777bbbb8888eeee5555ffff6666aaaa7777bbbb8888",
+            "dedupe-fast-1",
+        ),
+    ] {
+        let session = make_session(&auth_store, did).await;
+        let reg_input = RegisterPushInput {
+            service_did: "did:web:push.catbird.blue".to_string(),
+            token: token.to_string(),
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            age_restricted: Some(false),
+        };
+        register(&services, &auth_store, &session, &reg_input)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+            VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+            "#,
+        )
+        .bind(did)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO push_event_queue (
+                recipient_did, actor_did, notification_type, event_cid, event_path,
+                event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
+            )
+            VALUES ($1, 'did:plc:actor', 'like', $2, 'app.bsky.feed.like/c',
+                    '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, $2, NOW(),
+                    (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+            "#,
+        )
+        .bind(did)
+        .bind(dedupe)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let worker = tokio::spawn({
+        let s = services.clone();
+        let st = state.clone();
+        async move { s.process_queue_batch(&st).await }
+    });
+
+    // Wait for slow row to enter APNs, then verify fast row completes while slow row is still blocked.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stalled_entered.notified(),
+    )
+    .await
+    .expect("slow row should enter APNs");
+    tokio::time::timeout(std::time::Duration::from_secs(5), fast_completed.notified())
+        .await
+        .expect("fast row must complete without waiting for stalled slow row");
+
+    {
+        let recorded = sends.lock().await;
+        assert_eq!(recorded.as_slice(), &[fast_did.to_string()]);
+    }
+
+    // Release slow row and confirm the full batch completes cleanly.
+    stalled_release.notify_one();
+    let processed = worker.await.unwrap().unwrap();
+    assert_eq!(processed, 2);
+    assert_eq!(sends.lock().await.len(), 2);
+}
+
+/// Verifies that `HeartbeatLease::start` performs zero DB writes on startup
+/// (preserving the lease_version from `claim_ready`) and renews after 5 seconds.
+#[tokio::test]
+async fn test_heartbeat_lease_start_skips_immediate_write_and_renews_after_interval() {
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let pool = test_db.pool.clone();
+    let auth_store = test_db.auth_store.clone();
+    let services = Arc::new(make_services(pool.clone(), auth_store.clone()));
+
+    let did = "did:plc:heartbeat_no_immediate_write";
+    let session = make_session(&auth_store, did).await;
+    let reg_input = RegisterPushInput {
+        service_did: "did:web:push.catbird.blue".to_string(),
+        token: "9999000011112222333344445555666699990000111122223333444455556666".to_string(),
+        platform: "ios".to_string(),
+        app_id: "blue.catbird".to_string(),
+        age_restricted: Some(false),
+    };
+    register(&services, &auth_store, &session, &reg_input)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO push_event_queue (
+            recipient_did, actor_did, notification_type, event_cid, event_path,
+            event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
+        )
+        VALUES ($1, 'did:plc:actor', 'like', 'bafy-hb-1', 'app.bsky.feed.like/hb1',
+                '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, 'dedupe-hb-1', NOW(),
+                (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+        "#,
+    )
+    .bind(did)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let claimed = services.queue.claim_ready(1).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    let row = &claimed[0];
+    let lease_token = row.lease_token.unwrap();
+    assert_eq!(row.lease_version, 1);
+
+    let hb = HeartbeatLease::start(
+        services.queue.clone(),
+        row.id,
+        lease_token,
+        row.lease_version,
+    )
+    .await
+    .unwrap()
+    .expect("heartbeat lease should start");
+
+    // Immediately after start, lease_version in DB and in HeartbeatLease must remain 1 (zero DB writes).
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let db_version_after_start: i64 =
+        sqlx::query_scalar("SELECT lease_version FROM push_event_queue WHERE id = $1")
+            .bind(row.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        db_version_after_start, 1,
+        "HeartbeatLease::start must not issue an immediate extend_lease DB write"
+    );
+    assert_eq!(hb.current_version(), 1);
+
+    // After the 5-second interval, heartbeat renews the lease and increments lease_version.
+    tokio::time::sleep(std::time::Duration::from_millis(5500)).await;
+    let (returned_token, final_version) = hb.stop().await;
+    assert_eq!(returned_token, lease_token);
+    assert!(
+        final_version >= 2,
+        "HeartbeatLease must renew the lease after 5s (got version {final_version})"
+    );
+}
+
+/// Verifies that a simulated worker crash during an APNs await leaves the
+/// `push_device_deliveries` row in `attempting` state so the next attempt
+/// transitions it to `held` without sending a duplicate notification.
+#[tokio::test]
+async fn test_simulated_crash_during_apns_await_holds_delivery_without_duplicate() {
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let pool = test_db.pool.clone();
+    let auth_store = test_db.auth_store.clone();
+
+    let enter_barrier = Arc::new(Barrier::new(2));
+    let exit_barrier = Arc::new(Barrier::new(2));
+    let fake_apns = Arc::new(ObservingFakeApns::with_barriers(
+        enter_barrier.clone(),
+        exit_barrier.clone(),
+    ));
+
+    let services = Arc::new(
+        make_services(pool.clone(), auth_store.clone()).with_apns_sender(fake_apns.clone()),
+    );
+    let state = make_test_app_state(pool.clone(), services.clone(), auth_store.clone()).await;
+
+    let did = "did:plc:crash_during_apns_user";
+    let token = "2222333344445555666677778888999922223333444455556666777788889999";
+    let session = make_session(&auth_store, did).await;
+    let reg_input = RegisterPushInput {
+        service_did: "did:web:push.catbird.blue".to_string(),
+        token: token.to_string(),
+        platform: "ios".to_string(),
+        app_id: "blue.catbird".to_string(),
+        age_restricted: Some(false),
+    };
+    register(&services, &auth_store, &session, &reg_input)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+        VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+        "#,
+    )
+    .bind(did)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO push_event_queue (
+            recipient_did, actor_did, notification_type, event_cid, event_path,
+            event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
+        )
+        VALUES ($1, 'did:plc:actor', 'like', 'bafy-crash-1', 'app.bsky.feed.like/crash1',
+                '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, 'dedupe-crash-1', NOW(),
+                (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+        "#,
+    )
+    .bind(did)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let worker = tokio::spawn({
+        let s = services.clone();
+        let st = state.clone();
+        async move { s.process_queue_batch(&st).await }
+    });
+
+    // Wait until the worker has entered the APNs await, then abort it to simulate a crash.
+    wait_for_test_barrier(&enter_barrier).await;
+    worker.abort();
+    let _ = worker.await;
+
+    let state_after_crash: String = sqlx::query_scalar(
+        "SELECT state FROM push_device_deliveries WHERE dedupe_key = 'dedupe-crash-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state_after_crash, "attempting",
+        "crashed worker must leave durable attempting intent in push_device_deliveries"
+    );
+
+    // Expire the crashed worker's lease and run a fresh worker.
+    sqlx::query(
+        "UPDATE push_event_queue SET leased_until = NOW() - INTERVAL '1 second' WHERE dedupe_key = 'dedupe-crash-1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let recovery_apns = Arc::new(ObservingFakeApns::new());
+    let recovery_services = Arc::new(
+        make_services(pool.clone(), auth_store.clone()).with_apns_sender(recovery_apns.clone()),
+    );
+    let recovery_state =
+        make_test_app_state(pool.clone(), recovery_services.clone(), auth_store.clone()).await;
+
+    let processed = recovery_services
+        .process_queue_batch(&recovery_state)
+        .await
+        .unwrap();
+    assert_eq!(processed, 1);
+    assert!(
+        recovery_apns.sends.lock().await.is_empty(),
+        "recovery worker must NOT send a duplicate notification for an attempting delivery"
+    );
+
+    let state_after_recovery: String = sqlx::query_scalar(
+        "SELECT state FROM push_device_deliveries WHERE dedupe_key = 'dedupe-crash-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state_after_recovery, "held");
+}
+
+/// Load test verifying that `worker_concurrency = 8` on a 16-connection `push_db`
+/// pool processes a full 32-row batch with simulated APNs latency and zero
+/// pool-acquisition timeouts or deadlocks.
+#[tokio::test]
+async fn test_worker_concurrency_8_with_16_connection_pool_no_starvation() {
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let auth_store = test_db.auth_store.clone();
+
+    let base_url = cleanup_auth::disposable_url("DATABASE_URL", "postgres", 5432);
+    let mut test_url = url::Url::parse(&base_url).unwrap();
+    test_url.set_path(&test_db.db_name);
+
+    let pool_16 = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(test_url.as_str())
+        .await
+        .expect("16-connection pool");
+
+    let mut fake_apns = ObservingFakeApns::new();
+    fake_apns.pause_duration = Some(std::time::Duration::from_millis(60));
+    let fake_apns = Arc::new(fake_apns);
+
+    let mut config = PushConfig::default();
+    config.service_did = Some("did:web:push.catbird.blue".to_string());
+    config.queue_batch_size = 32;
+    config.worker_concurrency = 8;
+
+    let services = Arc::new(
+        PushServices::new(pool_16.clone(), config)
+            .unwrap()
+            .with_auth_store(auth_store.clone())
+            .with_apns_sender(fake_apns.clone()),
+    );
+    let state = make_test_app_state(pool_16.clone(), services.clone(), auth_store.clone()).await;
+
+    for i in 0..32u32 {
+        let did = format!("did:plc:load_user_{i:02}");
+        let token = format!("{i:064x}");
+        let session = make_session(&auth_store, &did).await;
+        let reg_input = RegisterPushInput {
+            service_did: "did:web:push.catbird.blue".to_string(),
+            token,
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            age_restricted: Some(false),
+        };
+        register(&services, &auth_store, &session, &reg_input)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+            VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+            "#,
+        )
+        .bind(&did)
+        .execute(&pool_16)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO push_event_queue (
+                recipient_did, actor_did, notification_type, event_cid, event_path,
+                event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
+            )
+            VALUES ($1, 'did:plc:actor', 'like', $2, 'app.bsky.feed.like/load',
+                    '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, $2, NOW(),
+                    (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+            "#,
+        )
+        .bind(&did)
+        .bind(format!("dedupe-load-{i:02}"))
+        .execute(&pool_16)
+        .await
+        .unwrap();
+    }
+
+    let processed = services.process_queue_batch(&state).await.unwrap();
+    assert_eq!(processed, 32);
+    assert_eq!(fake_apns.sends.lock().await.len(), 32);
+
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_event_queue")
+        .fetch_one(&pool_16)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
 }

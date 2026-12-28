@@ -356,6 +356,9 @@ pub struct PushConfig {
     /// Max queue rows to lease per poll
     #[serde(default = "default_push_queue_batch_size")]
     pub queue_batch_size: u32,
+    /// Max queue rows processed concurrently per batch (default: 8)
+    #[serde(default = "default_push_worker_concurrency")]
+    pub worker_concurrency: usize,
     /// Max active devices per account (default: 10)
     #[serde(default = "default_max_active_devices_per_account")]
     pub max_active_devices_per_account: i64,
@@ -413,6 +416,7 @@ impl Default for PushConfig {
             verdict_ttl_seconds: default_push_verdict_ttl_seconds(),
             queue_poll_interval_ms: default_push_queue_poll_interval_ms(),
             queue_batch_size: default_push_queue_batch_size(),
+            worker_concurrency: default_push_worker_concurrency(),
             max_active_devices_per_account: default_max_active_devices_per_account(),
             max_inactive_devices_per_account: default_max_inactive_devices_per_account(),
             max_fanout_per_notification: default_max_fanout_per_notification(),
@@ -538,6 +542,10 @@ fn default_push_queue_poll_interval_ms() -> u64 {
 
 fn default_push_queue_batch_size() -> u32 {
     32
+}
+
+fn default_push_worker_concurrency() -> usize {
+    8
 }
 
 fn default_max_active_devices_per_account() -> i64 {

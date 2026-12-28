@@ -21,11 +21,12 @@ pub mod thread_evidence;
 pub mod thread_mutes;
 pub mod types;
 pub mod wake_envelope;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use dashmap::DashSet;
+use futures_util::StreamExt;
 use sqlx::{Pool, Postgres, Row};
 
 use crate::{
@@ -72,37 +73,24 @@ pub struct HeartbeatLease {
 }
 
 impl HeartbeatLease {
-    /// Starts lease heartbeat by immediately renewing the lease from claim time.
-    /// Returns `Ok(Some(HeartbeatLease))` if renewal succeeded, or `Ok(None)` if the lease was lost/expired.
+    /// Starts lease heartbeat without issuing an immediate DB write because
+    /// `claim_ready` just granted a 30-second lease. Renews every 5 seconds
+    /// while the row remains active.
     pub async fn start(
         queue: PushQueue,
         id: i64,
         lease_token: uuid::Uuid,
         initial_version: i64,
     ) -> Result<Option<Self>> {
-        // Immediate renewal from claim time ensures full lease budget before beginning processing
-        let renewed_version = match queue
-            .extend_lease(id, lease_token, initial_version, 30)
-            .await?
-        {
-            Some(v) => v,
-            None => {
-                tracing::warn!(
-                    id,
-                    "Heartbeat initial lease extension failed: lease expired or lost"
-                );
-                return Ok(None);
-            }
-        };
-
-        let version = Arc::new(std::sync::atomic::AtomicI64::new(renewed_version));
+        let version = Arc::new(std::sync::atomic::AtomicI64::new(initial_version));
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
 
         let q = queue.clone();
         let v = version.clone();
         let join_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-            // First interval tick is immediate, so discard it to wait 5 seconds for next renewal
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // First interval tick is immediate, so discard it to wait 5 seconds for first renewal
             interval.tick().await;
             loop {
                 tokio::select! {
@@ -622,664 +610,701 @@ impl PushServices {
         }
 
         let count = rows.len();
-        let mut revoked_dids: HashSet<String> = HashSet::new();
+        let revoked_dids = Arc::new(DashSet::<String>::new());
         let send_timeout = std::time::Duration::from_secs(self.config.send_timeout_seconds.max(1));
+        let concurrency = self.config.worker_concurrency.max(1);
 
-        for row in rows {
-            let Some(lease_token) = row.lease_token else {
+        let mut results = futures_util::stream::iter(rows)
+            .map(|row| {
+                let services = Arc::clone(self);
+                let state = Arc::clone(state);
+                let revoked_dids = Arc::clone(&revoked_dids);
+                async move {
+                    services
+                        .process_queue_row(&state, row, &revoked_dids, send_timeout)
+                        .await
+                }
+            })
+            .buffer_unordered(concurrency);
+
+        let mut first_error: Option<anyhow::Error> = None;
+        while let Some(res) = results.next().await {
+            if let Err(err) = res {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                } else {
+                    tracing::error!(error = %err, "Additional push queue row failed in batch");
+                }
+            }
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(count)
+    }
+
+    async fn process_queue_row(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        row: types::QueueRow,
+        revoked_dids: &Arc<DashSet<String>>,
+        send_timeout: std::time::Duration,
+    ) -> Result<()> {
+        let Some(lease_token) = row.lease_token else {
+            tracing::warn!(
+                id = row.id,
+                "Skipping claimed queue row without lease token"
+            );
+            return Ok(());
+        };
+        let heartbeat = match HeartbeatLease::start(
+            self.queue.clone(),
+            row.id,
+            lease_token,
+            row.lease_version,
+        )
+        .await
+        {
+            Ok(Some(h)) => h,
+            Ok(None) => {
                 tracing::warn!(
                     id = row.id,
-                    "Skipping claimed queue row without lease token"
+                    "Queue lease expired or was lost before processing; skipping"
                 );
-                continue;
-            };
-            let heartbeat = match HeartbeatLease::start(
-                self.queue.clone(),
-                row.id,
-                lease_token,
-                row.lease_version,
-            )
-            .await
-            {
-                Ok(Some(h)) => h,
-                Ok(None) => {
-                    tracing::warn!(
-                        id = row.id,
-                        "Queue lease expired or was lost before processing; skipping"
-                    );
-                    continue;
-                }
-                Err(err) => {
-                    tracing::warn!(id = row.id, error = %err, "Failed to initialize heartbeat lease; skipping");
-                    continue;
-                }
-            };
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(id = row.id, error = %err, "Failed to initialize heartbeat lease; skipping");
+                return Ok(());
+            }
+        };
 
-            // Fast-path: skip rows for DIDs already known revoked in this batch
-            if revoked_dids.contains(&row.recipient_did) {
-                tracing::debug!(
+        // Fast-path: skip rows for DIDs already known revoked in this batch
+        if revoked_dids.contains(&row.recipient_did) {
+            tracing::debug!(
+                recipient = %row.recipient_did,
+                notification_type = %row.notification_type,
+                "Skipping push event for revoked account (batch cache)"
+            );
+            let (token, version) = heartbeat.stop().await;
+            let _ = self.queue.delete_fenced(row.id, token, version).await;
+            return Ok(());
+        }
+
+        // A chat row without a log revision cannot prove it is unread.
+        // Keep malformed/new and pre-cutover payloads available for review.
+        if row.notification_type == "chat_message"
+            && row
+                .event_record_json
+                .get("logRev")
+                .and_then(|value| value.as_str())
+                .is_none_or(|rev| rev.trim().is_empty())
+        {
+            let (token, version) = heartbeat.stop().await;
+            self.queue
+                .hold_fenced(row.id, token, version, "chat_missing_log_rev")
+                .await?;
+            return Ok(());
+        }
+
+        // A newly enqueued replay is still old: enforce both queue age and
+        // the producer's original source-event timestamp for every type.
+        let age = time::OffsetDateTime::now_utc() - row.created_at;
+        let event_age = Utc::now().timestamp().saturating_sub(row.event_timestamp);
+        if age > time::Duration::hours(24) || event_age > 24 * 60 * 60 {
+            tracing::debug!(
+                recipient = %row.recipient_did,
+                notification_type = %row.notification_type,
+                age_secs = age.whole_seconds(),
+                "Stale push event reached delivery guard (chat alerts are held)"
+            );
+            let (token, version) = heartbeat.stop().await;
+            if row.notification_type == "chat_message" {
+                self.queue
+                    .hold_fenced(row.id, token, version, "stale_chat_alert_requires_review")
+                    .await?;
+            } else {
+                let _ = self.queue.delete_fenced(row.id, token, version).await;
+            }
+            return Ok(());
+        }
+
+        let evaluated =
+            tokio::time::timeout(DECISION_TIMEOUT, self.decision.evaluate(state, self, &row)).await;
+        let evaluated = match evaluated {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                tracing::warn!(
                     recipient = %row.recipient_did,
                     notification_type = %row.notification_type,
-                    "Skipping push event for revoked account (batch cache)"
+                    timeout_secs = DECISION_TIMEOUT.as_secs(),
+                    "Push decision timed out; scheduling retry and moving on"
                 );
                 let (token, version) = heartbeat.stop().await;
-                let _ = self.queue.delete_fenced(row.id, token, version).await;
-                continue;
+                if let Err(update_err) = self
+                    .queue
+                    .retry_later_fenced(row.id, token, version, row.attempts, "decision_timeout")
+                    .await
+                {
+                    tracing::error!(error = %update_err, "Failed to schedule push retry after timeout");
+                }
+                return Ok(());
             }
-
-            // A chat row without a log revision cannot prove it is unread.
-            // Keep malformed/new and pre-cutover payloads available for review.
-            if row.notification_type == "chat_message"
-                && row
-                    .event_record_json
-                    .get("logRev")
-                    .and_then(|value| value.as_str())
-                    .is_none_or(|rev| rev.trim().is_empty())
-            {
+        };
+        // Keep the evidence outside the delivery vector so every device's
+        // final fence revalidates the same immutable fetched observation.
+        let mut thread_evidence = None;
+        let evaluated = evaluated.map(|disposition| match disposition {
+            QueueDisposition::DeliverWithEvidence(deliveries, evidence) => {
+                thread_evidence = Some(evidence);
+                QueueDisposition::Deliver(deliveries)
+            }
+            other => other,
+        });
+        match evaluated {
+            Ok(QueueDisposition::DeliverWithEvidence(..)) => {
+                unreachable!("evidence was extracted above")
+            }
+            Ok(QueueDisposition::Retry(reason)) => {
+                // Missing consent/bootstrap/evidence can recover. Durable
+                // holds are reserved for the existing ambiguous delivery
+                // and chat-review paths, never decision-time readiness.
                 let (token, version) = heartbeat.stop().await;
                 self.queue
-                    .hold_fenced(row.id, token, version, "chat_missing_log_rev")
+                    .retry_later_fenced(row.id, token, version, row.attempts, reason)
                     .await?;
-                continue;
             }
-
-            // A newly enqueued replay is still old: enforce both queue age and
-            // the producer's original source-event timestamp for every type.
-            let age = time::OffsetDateTime::now_utc() - row.created_at;
-            let event_age = Utc::now().timestamp().saturating_sub(row.event_timestamp);
-            if age > time::Duration::hours(24) || event_age > 24 * 60 * 60 {
+            Ok(QueueDisposition::Drop(reason)) => {
                 tracing::debug!(
                     recipient = %row.recipient_did,
                     notification_type = %row.notification_type,
-                    age_secs = age.whole_seconds(),
-                    "Stale push event reached delivery guard (chat alerts are held)"
+                    reason = reason,
+                    "Dropping queued push event"
                 );
                 let (token, version) = heartbeat.stop().await;
-                if row.notification_type == "chat_message" {
-                    self.queue
-                        .hold_fenced(row.id, token, version, "stale_chat_alert_requires_review")
-                        .await?;
-                } else {
-                    let _ = self.queue.delete_fenced(row.id, token, version).await;
+                if let Err(err) = self.queue.delete_fenced(row.id, token, version).await {
+                    tracing::error!(error = %err, "Failed to delete dropped push event");
                 }
-                continue;
             }
+            Ok(QueueDisposition::Deliver(deliveries)) => {
+                let mut transient_error = None;
+                let mut is_revoked = false;
+                let mut is_lease_lost = false;
+                let mut has_held_delivery = false;
+                let mut readiness_hold = None;
+                let mut cached_rollup: Option<Option<rollup::RollupSummary>> = None;
 
-            let evaluated =
-                tokio::time::timeout(DECISION_TIMEOUT, self.decision.evaluate(state, self, &row))
-                    .await;
-            let evaluated = match evaluated {
-                Ok(result) => result,
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        recipient = %row.recipient_did,
-                        notification_type = %row.notification_type,
-                        timeout_secs = DECISION_TIMEOUT.as_secs(),
-                        "Push decision timed out; scheduling retry and moving on"
+                for (registration, mut notification) in deliveries {
+                    let is_fcm_platform = matches!(
+                        registration.platform.to_ascii_lowercase().as_str(),
+                        "android" | "fcm"
                     );
-                    let (token, version) = heartbeat.stop().await;
-                    if let Err(update_err) = self
-                        .queue
-                        .retry_later_fenced(
-                            row.id,
-                            token,
-                            version,
-                            row.attempts,
-                            "decision_timeout",
+                    let (apns_sender, fcm_sender) = if is_fcm_platform {
+                        let Some(fcm) = self.fcm.clone() else {
+                            tracing::debug!(
+                                did = %registration.did,
+                                device_id = %registration.id,
+                                platform = %registration.platform,
+                                "Skipping FCM device because FCM is not configured"
+                            );
+                            continue;
+                        };
+                        (None, Some(fcm))
+                    } else {
+                        let Some(apns) = self.apns.clone() else {
+                            tracing::debug!(
+                                did = %registration.did,
+                                device_id = %registration.id,
+                                platform = %registration.platform,
+                                "Skipping APNs device because APNs is not configured"
+                            );
+                            continue;
+                        };
+                        (Some(apns), None)
+                    };
+
+                    // Phase 1: Run pre-send fence, durable delivery intent, and optional
+                    // rollup inside a single short Postgres transaction, then commit and
+                    // release both the DB connection and advisory locks before network I/O.
+                    let mut tx = match self.queue.pool().begin().await {
+                        Ok(t) => t,
+                        Err(err) => {
+                            transient_error = Some(err.into());
+                            break;
+                        }
+                    };
+                    if let Err(err) = acquire_account_and_device_lock(
+                        &mut tx,
+                        &registration.did,
+                        &registration.device_token,
+                    )
+                    .await
+                    {
+                        let _ = tx.rollback().await;
+                        transient_error = Some(err);
+                        break;
+                    }
+                    let fence_outcome = match self
+                        .verify_pre_send_fence_with_evidence_tx(
+                            &mut tx,
+                            &registration.did,
+                            &row.actor_did,
+                            &registration.device_token,
+                            &row.notification_type,
+                            row.thread_root_uri.as_deref(),
+                            Some((row.id, lease_token, row.auth_generation)),
+                            Some(row.auth_generation),
+                            thread_evidence.as_ref(),
                         )
                         .await
                     {
-                        tracing::error!(error = %update_err, "Failed to schedule push retry after timeout");
-                    }
-                    continue;
-                }
-            };
-            // Keep the evidence outside the delivery vector so every device's
-            // final fence revalidates the same immutable fetched observation.
-            let mut thread_evidence = None;
-            let evaluated = evaluated.map(|disposition| match disposition {
-                QueueDisposition::DeliverWithEvidence(deliveries, evidence) => {
-                    thread_evidence = Some(evidence);
-                    QueueDisposition::Deliver(deliveries)
-                }
-                other => other,
-            });
-            match evaluated {
-                Ok(QueueDisposition::DeliverWithEvidence(..)) => {
-                    unreachable!("evidence was extracted above")
-                }
-                Ok(QueueDisposition::Retry(reason)) => {
-                    // Missing consent/bootstrap/evidence can recover. Durable
-                    // holds are reserved for the existing ambiguous delivery
-                    // and chat-review paths, never decision-time readiness.
-                    let (token, version) = heartbeat.stop().await;
-                    self.queue
-                        .retry_later_fenced(row.id, token, version, row.attempts, reason)
-                        .await?;
-                }
-                Ok(QueueDisposition::Drop(reason)) => {
-                    tracing::debug!(
-                        recipient = %row.recipient_did,
-                        notification_type = %row.notification_type,
-                        reason = reason,
-                        "Dropping queued push event"
-                    );
-                    let (token, version) = heartbeat.stop().await;
-                    if let Err(err) = self.queue.delete_fenced(row.id, token, version).await {
-                        tracing::error!(error = %err, "Failed to delete dropped push event");
-                    }
-                }
-                Ok(QueueDisposition::Deliver(deliveries)) => {
-                    let mut transient_error = None;
-                    let mut is_revoked = false;
-                    let mut is_lease_lost = false;
-                    let mut has_held_delivery = false;
-                    let mut readiness_hold = None;
-                    let mut cached_rollup: Option<Option<rollup::RollupSummary>> = None;
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            tracing::error!(error = %err, "Pre-send fence check failed closed");
+                            transient_error = Some(err);
+                            break;
+                        }
+                    };
 
-                    for (registration, mut notification) in deliveries {
-                        let mut tx = match self.queue.pool().begin().await {
-                            Ok(t) => t,
-                            Err(err) => {
+                    match fence_outcome {
+                        PreSendFenceOutcome::Authorized => {}
+                        PreSendFenceOutcome::Revoked => {
+                            let _ = tx.commit().await;
+                            tracing::info!(
+                                recipient = %row.recipient_did,
+                                "Auth revoked immediately before APNs send; cancelling remaining deliveries"
+                            );
+                            revoked_dids.insert(row.recipient_did.clone());
+                            is_revoked = true;
+                            break;
+                        }
+                        PreSendFenceOutcome::LeaseLost => {
+                            let _ = tx.commit().await;
+                            tracing::warn!(
+                                id = row.id,
+                                recipient = %row.recipient_did,
+                                "Queue lease expired or was reclaimed by another worker; aborting delivery"
+                            );
+                            is_lease_lost = true;
+                            break;
+                        }
+                        PreSendFenceOutcome::DeviceInactive => {
+                            let _ = tx.commit().await;
+                            tracing::info!(
+                                did = %registration.did,
+                                device_id = %registration.id,
+                                "Device is no longer active for recipient; skipping"
+                            );
+                            continue;
+                        }
+                        PreSendFenceOutcome::RestorePending => {
+                            let _ = tx.commit().await;
+                            readiness_hold = Some("preferences_restore_required");
+                            break;
+                        }
+                        PreSendFenceOutcome::EventEvidencePending(reason) => {
+                            let _ = tx.commit().await;
+                            readiness_hold = Some(reason);
+                            break;
+                        }
+                        PreSendFenceOutcome::PreferencesDisabled
+                        | PreSendFenceOutcome::SourceEventBeforeConsent
+                        | PreSendFenceOutcome::ThreadMuted
+                        | PreSendFenceOutcome::ChatRead
+                        | PreSendFenceOutcome::ModerationSuppressed => {
+                            let _ = tx.commit().await;
+                            tracing::info!(
+                                recipient = %row.recipient_did,
+                                outcome = ?fence_outcome,
+                                "Delivery suppressed by preference/mute/moderation fence; skipping device"
+                            );
+                            continue;
+                        }
+                    }
+
+                    let delivery_id = match self
+                        .queue
+                        .begin_device_attempt_tx(&mut tx, &row, &registration, lease_token)
+                        .await
+                    {
+                        Ok(DeviceAttempt::Send(id)) => id,
+                        Ok(DeviceAttempt::AlreadyFinished) => {
+                            let _ = tx.commit().await;
+                            continue;
+                        }
+                        Ok(DeviceAttempt::Held) => {
+                            if let Err(err) = tx.commit().await {
                                 transient_error = Some(err.into());
                                 break;
                             }
-                        };
-                        if let Err(err) = acquire_account_and_device_lock(
-                            &mut tx,
-                            &registration.did,
-                            &registration.device_token,
-                        )
-                        .await
-                        {
+                            has_held_delivery = true;
+                            continue;
+                        }
+                        Ok(DeviceAttempt::LeaseLost) => {
+                            let _ = tx.rollback().await;
+                            is_lease_lost = true;
+                            break;
+                        }
+                        Err(err) => {
                             let _ = tx.rollback().await;
                             transient_error = Some(err);
                             break;
                         }
-                        let fence_outcome = match self
-                            .verify_pre_send_fence_with_evidence_tx(
-                                &mut tx,
-                                &registration.did,
-                                &row.actor_did,
-                                &registration.device_token,
-                                &row.notification_type,
-                                row.thread_root_uri.as_deref(),
-                                Some((row.id, lease_token, row.auth_generation)),
-                                Some(row.auth_generation),
-                                thread_evidence.as_ref(),
-                            )
-                            .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(err) => {
-                                let _ = tx.rollback().await;
-                                tracing::error!(error = %err, "Pre-send fence check failed closed");
-                                transient_error = Some(err);
-                                break;
-                            }
-                        };
+                    };
 
-                        match fence_outcome {
-                            PreSendFenceOutcome::Authorized => {
-                                if rollup::is_rollup_eligible(&row.notification_type) {
-                                    if let (Some(collapse_key), Some(_subject_uri)) = (
-                                        notification.collapse_id.as_deref(),
-                                        row.subject_uri.as_deref(),
-                                    ) {
-                                        let summary = match &cached_rollup {
-                                            Some(cached) => cached.clone(),
-                                            None => {
-                                                let actor_label = notification
-                                                    .custom_data
-                                                    .get("actorLabel")
-                                                    .map(String::as_str)
-                                                    .unwrap_or("Someone");
-                                                match rollup::record_and_summarize_tx(
-                                                    &mut tx,
-                                                    &row,
-                                                    collapse_key,
-                                                    actor_label,
-                                                    time::OffsetDateTime::now_utc(),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(res) => {
-                                                        cached_rollup = Some(res.clone());
-                                                        res
-                                                    }
-                                                    Err(err) => {
-                                                        let _ = tx.rollback().await;
-                                                        transient_error = Some(err);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        };
-                                        if let Some(summary) = summary {
-                                            let has_subject_text = notification.subtitle.is_some();
-                                            decision::apply_rollup_title(
-                                                &mut notification,
-                                                &row.notification_type,
-                                                &summary,
-                                                has_subject_text,
-                                            );
+                    if rollup::is_rollup_eligible(&row.notification_type) {
+                        if let (Some(collapse_key), Some(_subject_uri)) = (
+                            notification.collapse_id.as_deref(),
+                            row.subject_uri.as_deref(),
+                        ) {
+                            let summary = match &cached_rollup {
+                                Some(cached) => cached.clone(),
+                                None => {
+                                    let actor_label = notification
+                                        .custom_data
+                                        .get("actorLabel")
+                                        .map(String::as_str)
+                                        .unwrap_or("Someone");
+                                    match rollup::record_and_summarize_tx(
+                                        &mut tx,
+                                        &row,
+                                        collapse_key,
+                                        actor_label,
+                                        time::OffsetDateTime::now_utc(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => {
+                                            cached_rollup = Some(res.clone());
+                                            res
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.rollback().await;
+                                            transient_error = Some(err);
+                                            break;
                                         }
                                     }
                                 }
+                            };
+                            if let Some(summary) = summary {
+                                let has_subject_text = notification.subtitle.is_some();
+                                decision::apply_rollup_title(
+                                    &mut notification,
+                                    &row.notification_type,
+                                    &summary,
+                                    has_subject_text,
+                                );
                             }
-                            PreSendFenceOutcome::Revoked => {
-                                let _ = tx.commit().await;
+                        }
+                    }
+
+                    // Commit the pre-send fence, durable `attempting` intent, and rollup
+                    // BEFORE starting APNs/FCM network I/O. This releases the `push_db`
+                    // connection and both `pg_advisory_xact_lock` locks immediately.
+                    if let Err(err) = tx.commit().await {
+                        transient_error = Some(err.into());
+                        break;
+                    }
+
+                    notification
+                        .custom_data
+                        .insert("pushDeliveryId".to_string(), delivery_id.to_string());
+
+                    // Phase 2 & 3: Perform network I/O with zero DB connections or advisory
+                    // locks held, then persist the delivery outcome in a separate short write.
+                    if let Some(fcm) = fcm_sender {
+                        let send_fut = fcm.send(&registration, &notification);
+                        let send_res = match tokio::time::timeout(send_timeout, send_fut).await {
+                            Ok(res) => res,
+                            Err(_elapsed) => {
+                                self.queue
+                                    .record_device_outcome(
+                                        delivery_id,
+                                        "held",
+                                        Some("ambiguous_fcm_timeout"),
+                                    )
+                                    .await?;
+                                tracing::warn!(id = row.id, %delivery_id, "FCM acceptance unknown after timeout; holding device delivery");
+                                has_held_delivery = true;
+                                continue;
+                            }
+                        };
+                        let (delivery_state, reason) = match &send_res {
+                            Ok(()) => ("accepted", None),
+                            Err(err) if is_unregistered_fcm_error(err) => {
+                                ("invalid", Some("fcm_unregistered"))
+                            }
+                            Err(err) if is_retryable_fcm_error(err) => {
+                                ("retry", Some("fcm_rejected_retryable"))
+                            }
+                            Err(_) => ("held", Some("ambiguous_or_permanent_fcm_error")),
+                        };
+                        self.queue
+                            .record_device_outcome(delivery_id, delivery_state, reason)
+                            .await?;
+
+                        match send_res {
+                            Ok(()) => {}
+                            Err(err) if is_unregistered_fcm_error(&err) => {
+                                tracing::info!(
+                                    did = %registration.did,
+                                    device_id = %registration.id,
+                                    "Deactivating unregistered FCM token"
+                                );
+                                if let Err(update_err) = self
+                                    .registry
+                                    .deactivate_invalid_token_if_current(
+                                        &registration.did,
+                                        registration.id,
+                                        &registration.device_token,
+                                        row.auth_generation,
+                                        "fcm_unregistered",
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(error = %update_err, "Failed to deactivate unregistered FCM token");
+                                }
+                            }
+                            Err(err) if is_auth_revocation_error(&err) => {
                                 tracing::info!(
                                     recipient = %row.recipient_did,
-                                    "Auth revoked immediately before APNs send; cancelling remaining deliveries"
+                                    error = %err,
+                                    "Auth revoked during delivery; skipping remaining events for account"
                                 );
                                 revoked_dids.insert(row.recipient_did.clone());
                                 is_revoked = true;
                                 break;
                             }
-                            PreSendFenceOutcome::LeaseLost => {
-                                let _ = tx.commit().await;
-                                tracing::warn!(
-                                    id = row.id,
-                                    recipient = %row.recipient_did,
-                                    "Queue lease expired or was reclaimed by another worker; aborting delivery"
-                                );
-                                is_lease_lost = true;
-                                break;
-                            }
-                            PreSendFenceOutcome::DeviceInactive => {
-                                let _ = tx.commit().await;
-                                tracing::info!(
-                                    did = %registration.did,
-                                    device_id = %registration.id,
-                                    "Device is no longer active for recipient; skipping"
-                                );
-                                continue;
-                            }
-                            PreSendFenceOutcome::RestorePending => {
-                                let _ = tx.commit().await;
-                                readiness_hold = Some("preferences_restore_required");
-                                break;
-                            }
-                            PreSendFenceOutcome::EventEvidencePending(reason) => {
-                                let _ = tx.commit().await;
-                                readiness_hold = Some(reason);
-                                break;
-                            }
-                            PreSendFenceOutcome::PreferencesDisabled
-                            | PreSendFenceOutcome::SourceEventBeforeConsent
-                            | PreSendFenceOutcome::ThreadMuted
-                            | PreSendFenceOutcome::ChatRead
-                            | PreSendFenceOutcome::ModerationSuppressed => {
-                                let _ = tx.commit().await;
-                                tracing::info!(
-                                    recipient = %row.recipient_did,
-                                    outcome = ?fence_outcome,
-                                    "Delivery suppressed by preference/mute/moderation fence; skipping device"
-                                );
-                                continue;
-                            }
-                        }
-
-                        let is_fcm_platform = matches!(
-                            registration.platform.to_ascii_lowercase().as_str(),
-                            "android" | "fcm"
-                        );
-                        let (apns_sender, fcm_sender) = if is_fcm_platform {
-                            let Some(fcm) = self.fcm.clone() else {
-                                let _ = tx.commit().await;
-                                tracing::debug!(
-                                    did = %registration.did,
-                                    device_id = %registration.id,
-                                    platform = %registration.platform,
-                                    "Skipping FCM device because FCM is not configured"
-                                );
-                                continue;
-                            };
-                            (None, Some(fcm))
-                        } else {
-                            let Some(apns) = self.apns.clone() else {
-                                let _ = tx.commit().await;
-                                tracing::debug!(
-                                    did = %registration.did,
-                                    device_id = %registration.id,
-                                    platform = %registration.platform,
-                                    "Skipping APNs device because APNs is not configured"
-                                );
-                                continue;
-                            };
-                            (Some(apns), None)
-                        };
-
-                        // Durable intent commits independently while this transaction
-                        // keeps the account/device revocation lock through the send.
-                        let delivery_id = match self
-                            .queue
-                            .begin_device_attempt(&row, &registration, lease_token)
-                            .await
-                        {
-                            Ok(DeviceAttempt::Send(id)) => id,
-                            Ok(DeviceAttempt::AlreadyFinished) => {
-                                let _ = tx.commit().await;
-                                continue;
-                            }
-                            Ok(DeviceAttempt::Held) => {
-                                has_held_delivery = true;
-                                let _ = tx.commit().await;
-                                continue;
-                            }
-                            Ok(DeviceAttempt::LeaseLost) => {
-                                is_lease_lost = true;
-                                let _ = tx.commit().await;
-                                break;
+                            Err(err) if is_retryable_fcm_error(&err) => {
+                                transient_error = Some(err);
                             }
                             Err(err) => {
-                                transient_error = Some(err);
-                                let _ = tx.rollback().await;
-                                break;
+                                tracing::warn!(id = row.id, %delivery_id, error = %err, "FCM outcome held for inspection");
+                                has_held_delivery = true;
+                            }
+                        }
+                    } else if let Some(apns) = apns_sender {
+                        let send_fut = apns.send(&registration, &notification);
+                        let send_res = match tokio::time::timeout(send_timeout, send_fut).await {
+                            Ok(res) => res,
+                            Err(_elapsed) => {
+                                self.queue
+                                    .record_device_outcome(
+                                        delivery_id,
+                                        "held",
+                                        Some("ambiguous_apns_timeout"),
+                                    )
+                                    .await?;
+                                tracing::warn!(id = row.id, %delivery_id, "APNs acceptance unknown after timeout; holding device delivery");
+                                has_held_delivery = true;
+                                continue;
                             }
                         };
-                        notification
-                            .custom_data
-                            .insert("pushDeliveryId".to_string(), delivery_id.to_string());
+                        let (delivery_state, reason) = match &send_res {
+                            Ok(_) => ("accepted", None),
+                            Err(err) if is_invalid_token(err) => {
+                                ("invalid", Some("invalid_apns_token"))
+                            }
+                            Err(err) if is_definite_retryable_rejection(err) => {
+                                ("retry", Some("apns_rejected_retryable"))
+                            }
+                            Err(_) => ("held", Some("ambiguous_or_permanent_apns_error")),
+                        };
+                        // Failure to persist acceptance leaves the intent visible and
+                        // quarantined on restart, rather than sending a second copy.
+                        self.queue
+                            .record_device_outcome(delivery_id, delivery_state, reason)
+                            .await?;
 
-                        if let Some(fcm) = fcm_sender {
-                            let send_fut = fcm.send(&registration, &notification);
-                            let send_res = match tokio::time::timeout(send_timeout, send_fut).await
-                            {
-                                Ok(res) => res,
-                                Err(_elapsed) => {
-                                    self.queue
-                                        .record_device_outcome(
-                                            delivery_id,
-                                            "held",
-                                            Some("ambiguous_fcm_timeout"),
-                                        )
-                                        .await?;
-                                    let _ = tx.commit().await;
-                                    tracing::warn!(id = row.id, %delivery_id, "FCM acceptance unknown after timeout; holding device delivery");
-                                    has_held_delivery = true;
-                                    continue;
-                                }
-                            };
-                            let (delivery_state, reason) = match &send_res {
-                                Ok(()) => ("accepted", None),
-                                Err(err) if is_unregistered_fcm_error(err) => {
-                                    ("invalid", Some("fcm_unregistered"))
-                                }
-                                Err(err) if is_retryable_fcm_error(err) => {
-                                    ("retry", Some("fcm_rejected_retryable"))
-                                }
-                                Err(_) => ("held", Some("ambiguous_or_permanent_fcm_error")),
-                            };
-                            self.queue
-                                .record_device_outcome(delivery_id, delivery_state, reason)
-                                .await?;
-                            let _ = tx.commit().await;
-
-                            match send_res {
-                                Ok(()) => {}
-                                Err(err) if is_unregistered_fcm_error(&err) => {
+                        match send_res {
+                            Ok(delivered_env) => {
+                                if registration.apns_environment.as_deref() != Some(delivered_env) {
                                     tracing::info!(
                                         did = %registration.did,
                                         device_id = %registration.id,
-                                        "Deactivating unregistered FCM token"
+                                        env = delivered_env,
+                                        "Learned APNs environment"
                                     );
-                                    if let Err(update_err) = self
+                                    if let Err(err) = self
                                         .registry
-                                        .deactivate_invalid_token_if_current(
+                                        .set_apns_environment_if_current(
                                             &registration.did,
                                             registration.id,
                                             &registration.device_token,
                                             row.auth_generation,
-                                            "fcm_unregistered",
+                                            delivered_env,
                                         )
                                         .await
                                     {
-                                        tracing::error!(error = %update_err, "Failed to deactivate unregistered FCM token");
-                                    }
-                                }
-                                Err(err) if is_auth_revocation_error(&err) => {
-                                    tracing::info!(
-                                        recipient = %row.recipient_did,
-                                        error = %err,
-                                        "Auth revoked during delivery; skipping remaining events for account"
-                                    );
-                                    revoked_dids.insert(row.recipient_did.clone());
-                                    is_revoked = true;
-                                    break;
-                                }
-                                Err(err) if is_retryable_fcm_error(&err) => {
-                                    transient_error = Some(err);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(id = row.id, %delivery_id, error = %err, "FCM outcome held for inspection");
-                                    has_held_delivery = true;
-                                }
-                            }
-                        } else if let Some(apns) = apns_sender {
-                            let send_fut = apns.send(&registration, &notification);
-                            let send_res = match tokio::time::timeout(send_timeout, send_fut).await
-                            {
-                                Ok(res) => res,
-                                Err(_elapsed) => {
-                                    self.queue
-                                        .record_device_outcome(
-                                            delivery_id,
-                                            "held",
-                                            Some("ambiguous_apns_timeout"),
-                                        )
-                                        .await?;
-                                    let _ = tx.commit().await;
-                                    tracing::warn!(id = row.id, %delivery_id, "APNs acceptance unknown after timeout; holding device delivery");
-                                    has_held_delivery = true;
-                                    continue;
-                                }
-                            };
-                            let (delivery_state, reason) = match &send_res {
-                                Ok(_) => ("accepted", None),
-                                Err(err) if is_invalid_token(err) => {
-                                    ("invalid", Some("invalid_apns_token"))
-                                }
-                                Err(err) if is_definite_retryable_rejection(err) => {
-                                    ("retry", Some("apns_rejected_retryable"))
-                                }
-                                Err(_) => ("held", Some("ambiguous_or_permanent_apns_error")),
-                            };
-                            // Failure to persist acceptance leaves the intent visible and
-                            // quarantined on restart, rather than sending a second copy.
-                            self.queue
-                                .record_device_outcome(delivery_id, delivery_state, reason)
-                                .await?;
-                            let _ = tx.commit().await;
-
-                            match send_res {
-                                Ok(delivered_env) => {
-                                    if registration.apns_environment.as_deref()
-                                        != Some(delivered_env)
-                                    {
-                                        tracing::info!(
+                                        tracing::warn!(
                                             did = %registration.did,
                                             device_id = %registration.id,
                                             env = delivered_env,
-                                            "Learned APNs environment"
+                                            error = %err,
+                                            "Failed to persist learned APNs environment"
                                         );
-                                        if let Err(err) = self
-                                            .registry
-                                            .set_apns_environment_if_current(
-                                                &registration.did,
-                                                registration.id,
-                                                &registration.device_token,
-                                                row.auth_generation,
-                                                delivered_env,
-                                            )
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                did = %registration.did,
-                                                device_id = %registration.id,
-                                                env = delivered_env,
-                                                error = %err,
-                                                "Failed to persist learned APNs environment"
-                                            );
-                                        }
                                     }
                                 }
-                                Err(err) if is_invalid_token(&err) => {
-                                    tracing::info!(
-                                        did = %registration.did,
-                                        device_id = %registration.id,
-                                        "Deactivating invalid APNs token"
-                                    );
-                                    if let Err(update_err) = self
-                                        .registry
-                                        .deactivate_invalid_token_if_current(
-                                            &registration.did,
-                                            registration.id,
-                                            &registration.device_token,
-                                            row.auth_generation,
-                                            "apns_unregistered",
-                                        )
-                                        .await
-                                    {
-                                        tracing::error!(error = %update_err, "Failed to deactivate invalid APNs token");
-                                    }
-                                }
-                                Err(err) if is_auth_revocation_error(&err) => {
-                                    tracing::info!(
-                                        recipient = %row.recipient_did,
-                                        error = %err,
-                                        "Auth revoked during delivery; skipping remaining events for account"
-                                    );
-                                    revoked_dids.insert(row.recipient_did.clone());
-                                    is_revoked = true;
-                                    break;
-                                }
-                                Err(err) if is_definite_retryable_rejection(&err) => {
-                                    transient_error = Some(err);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(id = row.id, %delivery_id, error = %err, "APNs outcome held for inspection");
-                                    has_held_delivery = true;
-                                }
                             }
-                        }
-                    }
-
-                    let (token, final_version) = heartbeat.stop().await;
-
-                    if is_lease_lost {
-                        // Lease lost to another worker — neither acknowledge nor delete
-                        tracing::warn!(id = row.id, "Queue lease lost; skipping acknowledgement");
-                    } else if is_revoked || revoked_dids.contains(&row.recipient_did) {
-                        // Auth was revoked during delivery — terminal deletion
-                        match self.queue.delete_fenced(row.id, token, final_version).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                tracing::warn!(id = row.id, "delete_fenced CAS returned false (lease lost) on revoked delete");
-                            }
-                            Err(err) => {
-                                tracing::error!(error = %err, "Failed to delete revoked-account push event");
-                            }
-                        }
-                    } else if let Some(reason) = readiness_hold {
-                        // Provider/bootstrap evidence can become available on
-                        // retry. A durable hold would strand this event forever.
-                        self.queue
-                            .retry_later_fenced(row.id, token, final_version, row.attempts, reason)
-                            .await?;
-                    } else if let Some(err) = transient_error {
-                        tracing::warn!(
-                            recipient = %row.recipient_did,
-                            notification_type = %row.notification_type,
-                            error = %err,
-                            "Transient push delivery failure; scheduling retry"
-                        );
-                        match self
-                            .queue
-                            .retry_later_fenced(
-                                row.id,
-                                token,
-                                final_version,
-                                row.attempts,
-                                &err.to_string(),
-                            )
-                            .await
-                        {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                tracing::warn!(
-                                    id = row.id,
-                                    "retry_later_fenced CAS returned false (lease lost)"
+                            Err(err) if is_invalid_token(&err) => {
+                                tracing::info!(
+                                    did = %registration.did,
+                                    device_id = %registration.id,
+                                    "Deactivating invalid APNs token"
                                 );
+                                if let Err(update_err) = self
+                                    .registry
+                                    .deactivate_invalid_token_if_current(
+                                        &registration.did,
+                                        registration.id,
+                                        &registration.device_token,
+                                        row.auth_generation,
+                                        "apns_unregistered",
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(error = %update_err, "Failed to deactivate invalid APNs token");
+                                }
                             }
-                            Err(update_err) => {
-                                tracing::error!(error = %update_err, "Failed to schedule push retry");
+                            Err(err) if is_auth_revocation_error(&err) => {
+                                tracing::info!(
+                                    recipient = %row.recipient_did,
+                                    error = %err,
+                                    "Auth revoked during delivery; skipping remaining events for account"
+                                );
+                                revoked_dids.insert(row.recipient_did.clone());
+                                is_revoked = true;
+                                break;
                             }
-                        }
-                    } else if has_held_delivery {
-                        self.queue
-                            .hold_fenced(
-                                row.id,
-                                token,
-                                final_version,
-                                "device_delivery_requires_review",
-                            )
-                            .await?;
-                    } else {
-                        match self.queue.delete_fenced(row.id, token, final_version).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                tracing::warn!(id = row.id, "delete_fenced CAS returned false (lease lost) on delivery acknowledgment");
+                            Err(err) if is_definite_retryable_rejection(&err) => {
+                                transient_error = Some(err);
                             }
                             Err(err) => {
-                                tracing::error!(error = %err, "Failed to delete delivered push event");
+                                tracing::warn!(id = row.id, %delivery_id, error = %err, "APNs outcome held for inspection");
+                                has_held_delivery = true;
                             }
                         }
                     }
                 }
-                Err(err) if is_auth_revocation_error(&err) => {
-                    tracing::info!(
-                        recipient = %row.recipient_did,
-                        error = %err,
-                        "Auth revoked during decision evaluation; skipping remaining events for account"
-                    );
-                    revoked_dids.insert(row.recipient_did.clone());
-                    let (token, version) = heartbeat.stop().await;
-                    if let Err(del_err) = self.queue.delete_fenced(row.id, token, version).await {
-                        tracing::error!(error = %del_err, "Failed to delete revoked-account push event");
+
+                let (token, final_version) = heartbeat.stop().await;
+
+                if is_lease_lost {
+                    // Lease lost to another worker — neither acknowledge nor delete
+                    tracing::warn!(id = row.id, "Queue lease lost; skipping acknowledgement");
+                } else if is_revoked || revoked_dids.contains(&row.recipient_did) {
+                    // Auth was revoked during delivery — terminal deletion
+                    match self.queue.delete_fenced(row.id, token, final_version).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                id = row.id,
+                                "delete_fenced CAS returned false (lease lost) on revoked delete"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "Failed to delete revoked-account push event");
+                        }
                     }
-                }
-                Err(err) if is_unregistered_account_error(&err) => {
-                    tracing::info!(
-                        recipient = %row.recipient_did,
-                        notification_type = %row.notification_type,
-                        "Recipient has no push account; dropping undeliverable event"
-                    );
-                    let (token, version) = heartbeat.stop().await;
-                    if let Err(del_err) = self.queue.delete_fenced(row.id, token, version).await {
-                        tracing::error!(error = %del_err, "Failed to delete undeliverable push event");
-                    }
-                }
-                Err(err) => {
+                } else if let Some(reason) = readiness_hold {
+                    // Provider/bootstrap evidence can become available on
+                    // retry. A durable hold would strand this event forever.
+                    self.queue
+                        .retry_later_fenced(row.id, token, final_version, row.attempts, reason)
+                        .await?;
+                } else if let Some(err) = transient_error {
                     tracing::warn!(
                         recipient = %row.recipient_did,
                         notification_type = %row.notification_type,
                         error = %err,
-                        "Push decision pipeline failed; scheduling retry"
+                        "Transient push delivery failure; scheduling retry"
                     );
-                    let (token, version) = heartbeat.stop().await;
-                    if let Err(update_err) = self
+                    match self
                         .queue
-                        .retry_later_fenced(row.id, token, version, row.attempts, &err.to_string())
+                        .retry_later_fenced(
+                            row.id,
+                            token,
+                            final_version,
+                            row.attempts,
+                            &err.to_string(),
+                        )
                         .await
                     {
-                        tracing::error!(error = %update_err, "Failed to schedule push retry");
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                id = row.id,
+                                "retry_later_fenced CAS returned false (lease lost)"
+                            );
+                        }
+                        Err(update_err) => {
+                            tracing::error!(error = %update_err, "Failed to schedule push retry");
+                        }
+                    }
+                } else if has_held_delivery {
+                    self.queue
+                        .hold_fenced(
+                            row.id,
+                            token,
+                            final_version,
+                            "device_delivery_requires_review",
+                        )
+                        .await?;
+                } else {
+                    match self.queue.delete_fenced(row.id, token, final_version).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(id = row.id, "delete_fenced CAS returned false (lease lost) on delivery acknowledgment");
+                        }
+                        Err(err) => {
+                            tracing::error!(error = %err, "Failed to delete delivered push event");
+                        }
                     }
                 }
             }
+            Err(err) if is_auth_revocation_error(&err) => {
+                tracing::info!(
+                    recipient = %row.recipient_did,
+                    error = %err,
+                    "Auth revoked during decision evaluation; skipping remaining events for account"
+                );
+                revoked_dids.insert(row.recipient_did.clone());
+                let (token, version) = heartbeat.stop().await;
+                if let Err(del_err) = self.queue.delete_fenced(row.id, token, version).await {
+                    tracing::error!(error = %del_err, "Failed to delete revoked-account push event");
+                }
+            }
+            Err(err) if is_unregistered_account_error(&err) => {
+                tracing::info!(
+                    recipient = %row.recipient_did,
+                    notification_type = %row.notification_type,
+                    "Recipient has no push account; dropping undeliverable event"
+                );
+                let (token, version) = heartbeat.stop().await;
+                if let Err(del_err) = self.queue.delete_fenced(row.id, token, version).await {
+                    tracing::error!(error = %del_err, "Failed to delete undeliverable push event");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    recipient = %row.recipient_did,
+                    notification_type = %row.notification_type,
+                    error = %err,
+                    "Push decision pipeline failed; scheduling retry"
+                );
+                let (token, version) = heartbeat.stop().await;
+                if let Err(update_err) = self
+                    .queue
+                    .retry_later_fenced(row.id, token, version, row.attempts, &err.to_string())
+                    .await
+                {
+                    tracing::error!(error = %update_err, "Failed to schedule push retry");
+                }
+            }
         }
-        Ok(count)
+        Ok(())
     }
 
     async fn run_worker_loop(self: Arc<Self>, state: Arc<AppState>) {
