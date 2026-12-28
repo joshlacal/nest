@@ -67,19 +67,38 @@ jobs:
           git -C PetrelCatbird checkout --detach "$overlay"
 
       # The gateway's intel proxy end-to-end test starts a real catbird-intel
-      # Bun server from ../../catbird-intel when the private sibling checkout is
-      # available. catbird-intel is private on GitHub, so public CI clones it
-      # only when CATBIRD_INTEL_READ_TOKEN is configured.
+      # Bun server from ../../catbird-intel. On main, workflow_dispatch, and
+      # same-repo pull requests, CATBIRD_INTEL_READ_TOKEN is required so CI
+      # fails closed instead of silently skipping live Intel verification.
+      # Fork pull requests do not receive repository secrets and skip this
+      # check with an explicit notice in the job summary.
       - name: Check catbird-intel access token
         id: intel-token
         if: matrix.service == 'catbird'
         env:
           CATBIRD_INTEL_READ_TOKEN: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [ -n "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "CATBIRD_REQUIRE_INTEL_E2E=1" >> "$GITHUB_ENV"
+          elif [ "${IS_FORK_PR:-false}" = "true" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping private catbird-intel E2E test for fork pull request (repository secrets are unavailable to forks)."
+            cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ### catbird-intel E2E skipped (fork pull request)
+
+          `CATBIRD_INTEL_READ_TOKEN` is unavailable to fork pull requests; the private `catbird-intel` live E2E test was skipped.
+          EOF
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::error::CATBIRD_INTEL_READ_TOKEN is required on main, workflow_dispatch, and same-repo pull requests."
+            cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ### catbird-intel E2E failed closed
+
+          `CATBIRD_INTEL_READ_TOKEN` is unset on a same-repo branch or `main`. Provision `CATBIRD_INTEL_READ_TOKEN` in repository secrets so live `catbird-intel` proxy verification runs.
+          EOF
+            exit 1
           fi
 
       - name: Clone catbird-intel for the intel proxy end-to-end test
@@ -150,10 +169,180 @@ jobs:
         working-directory: nest/${{ matrix.service }}
         run: cargo test --locked --no-fail-fast
 
-      # The database-backed set AGENTS.md lists, against disposable Postgres and
-      # Redis. Other ignored tests need a paired mls-ds process or a dedicated
-      # environment and run from mls-ds/e2e-tests.
-      - name: Test against disposable Postgres and Redis
-        if: matrix.service == 'catbird'
+  provenance-selftest:
+    name: provenance self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            nest/catbird
+            nest/circle-appview
+
+      - name: Fetch locked dependencies
+        run: |
+          (cd nest/catbird && cargo fetch --locked)
+          (cd nest/circle-appview && cargo fetch --locked)
+
+      - name: Run canonical sibling provenance self-test
+        run: nest/scripts/test/check-canonical-sibling-provenance-test.sh
+
+  circle-appview-shuttle:
+    name: circle-appview shuttle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: nest/circle-appview
+
+      - name: Fetch locked dependencies
+        working-directory: nest/circle-appview
+        run: cargo fetch --locked
+
+      - name: Run Shuttle concurrency proofs
+        working-directory: nest/circle-appview
+        run: cargo test --locked --features shuttle --test shuttle_access_and_nonce
+
+  catbird-disposable-stores:
+    name: catbird disposable stores
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["55473:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis-disposable:
+        image: redis:7
+        ports: ["56383:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      LITE_PUSH_DISPOSABLE: "1"
+      DATABASE_URL: postgres://lite_push_test@127.0.0.1:55473/postgres
+      REDIS_URL: redis://127.0.0.1:56383
+      TASK7_ACCOUNT_CLEANUP_FIXTURE_DATABASE_URL: postgres://lite_push_test@127.0.0.1:55473/task7_fixture
+      TASK7_ACCOUNT_CLEANUP_FIXTURE_REDIS_URL: redis://127.0.0.1:56383
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: nest/catbird
+
+      - name: Fetch locked dependencies
         working-directory: nest/catbird
-        run: cargo test --locked --test push_session_signout -- --include-ignored
+        run: cargo fetch --locked
+
+      - name: Prepare disposable Postgres fixtures
+        run: |
+          command -v psql >/dev/null || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
+          psql -h 127.0.0.1 -p 55473 -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE lite_push_test SUPERUSER LOGIN;
+          CREATE DATABASE task7_fixture OWNER lite_push_test;
+          SQL
+          for f in nest/catbird/migrations/*.up.sql; do
+            psql -h 127.0.0.1 -p 55473 -U lite_push_test -d postgres -v ON_ERROR_STOP=1 -f "$f" >/dev/null
+          done
+
+      # Runs all disposable Postgres and Redis #[ignore] suites in catbird/
+      # with --test-threads=1 to avoid shared-store collisions. Excludes tests
+      # requiring external endpoints (tls_incident), a paired mls-ds worker
+      # (c26_paired_nest, paired_harness, c32_paired_harness), subprocess
+      # helpers (lite_push_failure_injection), and unimplemented TODO stubs
+      # (integration_tests::redis_tests).
+      - name: Run disposable integration test suites
+        working-directory: nest/catbird
+        run: |
+          cargo test --locked --no-fail-fast \
+            --test account_cleanup_discovery \
+            --test account_cleanup_inventory \
+            --test account_data_cli \
+            --test login_apply \
+            --test logout_cleanup \
+            --test logout_writer_fences \
+            --test push_session_signout \
+            --test session_index_expiry \
+            -- --ignored --test-threads=1
+          cargo test --locked --no-fail-fast \
+            --test integration_tests test_task3_ \
+            -- --ignored --test-threads=1
+
+      - name: Run disposable library test suites
+        working-directory: nest/catbird
+        run: |
+          cargo test --locked --no-fail-fast --lib -- --ignored --test-threads=1 \
+            handlers::atproto:: \
+            services::atproto_client:: \
+            services::oauth_upgrade:: \
+            services::redis_auth_store:: \
+            services::push::subscriptions:: \
+            services::chat_poll::

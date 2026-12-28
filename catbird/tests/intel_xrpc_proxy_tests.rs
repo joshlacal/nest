@@ -391,6 +391,12 @@ async fn intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel() {
 
     let intel_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catbird-intel");
     if !intel_dir.exists() {
+        assert_ne!(
+            std::env::var("CATBIRD_REQUIRE_INTEL_E2E").as_deref(),
+            Ok("1"),
+            "CATBIRD_REQUIRE_INTEL_E2E=1 requires private sibling checkout {} to exist",
+            intel_dir.display()
+        );
         eprintln!(
             "skipping intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel: private sibling checkout {} is absent",
             intel_dir.display()
