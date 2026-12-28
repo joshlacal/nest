@@ -18,6 +18,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      services:
+        description: Services to test, build, and publish
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - catbird
+          - circle-appview
 
 permissions:
   contents: read
@@ -32,8 +42,118 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    name: Detect changed services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.detect.outputs.services }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+    steps:
+      - name: Checkout nest
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect affected services
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SERVICES: ${{ inputs.services }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${INPUT_SERVICES:-all}" in
+              catbird) services='["catbird"]' ;;
+              circle-appview) services='["circle-appview"]' ;;
+              *) services='["catbird","circle-appview"]' ;;
+            esac
+            has_changes=true
+          else
+            catbird=false
+            circle_appview=false
+            changed_files=""
+            fallback=false
+
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              if [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ] \
+                && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
+                && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+                changed_files=$(git diff --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}")
+              else
+                fallback=true
+              fi
+            else
+              if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+                && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+                && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+                && git cat-file -e "${PUSH_AFTER_SHA}^{commit}" 2>/dev/null; then
+                changed_files=$(git diff --name-only "${PUSH_BEFORE_SHA}" "${PUSH_AFTER_SHA}")
+              else
+                fallback=true
+              fi
+            fi
+
+            if [ "$fallback" = "true" ]; then
+              catbird=true
+              circle_appview=true
+            else
+              while IFS= read -r path; do
+                case "$path" in
+                  "") ;;
+                  scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|.github/workflows/*)
+                    catbird=true
+                    circle_appview=true
+                    ;;
+                  catbird/*)
+                    catbird=true
+                    ;;
+                  circle-appview/*)
+                    circle_appview=true
+                    ;;
+                esac
+              done <<EOF
+          $changed_files
+          EOF
+            fi
+
+            if [ "$catbird" = "true" ] && [ "$circle_appview" = "true" ]; then
+              services='["catbird","circle-appview"]'
+              has_changes=true
+            elif [ "$catbird" = "true" ]; then
+              services='["catbird"]'
+              has_changes=true
+            elif [ "$circle_appview" = "true" ]; then
+              services='["circle-appview"]'
+              has_changes=true
+            else
+              services='[]'
+              has_changes=false
+            fi
+          fi
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+          echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.has_changes == 'true'
+    uses: ./.github/workflows/nest-ci.yml
+    with:
+      services: ${{ needs.changes.outputs.services }}
+    secrets:
+      CATBIRD_INTEL_READ_TOKEN: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+
   build:
     name: Build ${{ matrix.service }}
+    needs: changes
+    if: needs.changes.outputs.has_changes == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Debian bookworm (glibc 2.36, OpenSSL 3.0) is older than the production
@@ -42,7 +162,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [catbird, circle-appview]
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
     steps:
       - name: Checkout nest
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -135,8 +255,8 @@ jobs:
 
   publish:
     name: Attest and publish ${{ matrix.service }}
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [changes, ci, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.has_changes == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -147,7 +267,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [catbird, circle-appview]
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
     env:
       IMAGE: ghcr.io/joshlacal/nest/${{ matrix.service }}
     steps:
