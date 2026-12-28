@@ -162,54 +162,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // Build CORS layer
-    let cors = if app_config.server.allowed_origins.is_empty() {
-        CorsLayer::permissive()
-    } else {
-        let origins: Vec<axum::http::HeaderValue> = app_config
-            .server
-            .allowed_origins
-            .iter()
-            .filter_map(|o| o.parse().ok())
-            .collect();
-        CorsLayer::new()
-            .allow_origin(origins)
-            .allow_methods([
-                axum::http::Method::GET,
-                axum::http::Method::POST,
-                axum::http::Method::DELETE,
-                axum::http::Method::PUT,
-                axum::http::Method::OPTIONS,
-            ])
-            .allow_headers([
-                axum::http::header::AUTHORIZATION,
-                axum::http::header::CONTENT_TYPE,
-                axum::http::header::ACCEPT,
-                axum::http::HeaderName::from_static("accept-signature"),
-                axum::http::HeaderName::from_static("atproto-accept-labelers"),
-                axum::http::HeaderName::from_static("atproto-proxy"),
-                axum::http::HeaderName::from_static("atproto-space-credential"),
-                axum::http::HeaderName::from_static("atproto-space-audience"),
-                axum::http::HeaderName::from_static("signature-input"),
-                axum::http::HeaderName::from_static("signature"),
-                axum::http::HeaderName::from_static("catbird-chat-read"),
-                axum::http::HeaderName::from_static("catbird-chat-read-signature"),
-                axum::http::HeaderName::from_static("catbird-partridge-write"),
-                axum::http::HeaderName::from_static("catbird-partridge-write-signature"),
-                axum::http::HeaderName::from_static("catbird-partridge-key-proof"),
-                axum::http::HeaderName::from_static("catbird-partridge-revocation-proof"),
-                axum::http::HeaderName::from_static("catbird-require-erasure-completion"),
-                axum::http::HeaderName::from_static("x-catbird-chat-device-id"),
-                axum::http::HeaderName::from_static("x-catbird-device-id"),
-                axum::http::HeaderName::from_static("x-catbird-request-id"),
-            ])
-            .expose_headers([
-                axum::http::HeaderName::from_static("atproto-space-commit"),
-                axum::http::HeaderName::from_static("atproto-space-record"),
-                axum::http::HeaderName::from_static("signature-input"),
-                axum::http::HeaderName::from_static("signature"),
-                axum::http::header::RETRY_AFTER,
-            ])
-    };
+    let cors = build_cors_layer(&app_config.server.allowed_origins)?;
 
     // Start admin metrics server on internal-only port
     let admin_port = app_config.server.admin_port;
@@ -272,6 +225,71 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Build the HTTP CORS layer from configured allowed origins.
+///
+/// In debug builds, an empty allowlist logs a warning and installs `CorsLayer::permissive()`
+/// for local development convenience. In release builds, an empty allowlist fails closed.
+fn build_cors_layer(allowed_origins: &[String]) -> anyhow::Result<CorsLayer> {
+    if allowed_origins.is_empty() {
+        #[cfg(debug_assertions)]
+        {
+            tracing::warn!(
+                "server.allowed_origins is empty; enabling permissive CORS for debug build only"
+            );
+            return Ok(CorsLayer::permissive());
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            anyhow::bail!(
+                "server.allowed_origins must not be empty in release builds; \
+                 configure explicit origins via CATBIRD__SERVER__ALLOWED_ORIGINS"
+            );
+        }
+    }
+
+    let origins = config::validate_allowed_origins(allowed_origins, cfg!(not(debug_assertions)))
+        .map_err(|e| anyhow::anyhow!("Invalid CORS configuration: {e}"))?;
+
+    Ok(CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+            axum::http::Method::PUT,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::ACCEPT,
+            axum::http::HeaderName::from_static("accept-signature"),
+            axum::http::HeaderName::from_static("atproto-accept-labelers"),
+            axum::http::HeaderName::from_static("atproto-proxy"),
+            axum::http::HeaderName::from_static("atproto-space-credential"),
+            axum::http::HeaderName::from_static("atproto-space-audience"),
+            axum::http::HeaderName::from_static("signature-input"),
+            axum::http::HeaderName::from_static("signature"),
+            axum::http::HeaderName::from_static("catbird-chat-read"),
+            axum::http::HeaderName::from_static("catbird-chat-read-signature"),
+            axum::http::HeaderName::from_static("catbird-partridge-write"),
+            axum::http::HeaderName::from_static("catbird-partridge-write-signature"),
+            axum::http::HeaderName::from_static("catbird-partridge-key-proof"),
+            axum::http::HeaderName::from_static("catbird-partridge-revocation-proof"),
+            axum::http::HeaderName::from_static("catbird-require-erasure-completion"),
+            axum::http::HeaderName::from_static("x-catbird-chat-device-id"),
+            axum::http::HeaderName::from_static("x-catbird-device-id"),
+            axum::http::HeaderName::from_static("x-catbird-request-id"),
+        ])
+        .expose_headers([
+            axum::http::HeaderName::from_static("atproto-space-commit"),
+            axum::http::HeaderName::from_static("atproto-space-record"),
+            axum::http::HeaderName::from_static("signature-input"),
+            axum::http::HeaderName::from_static("signature"),
+            axum::http::header::RETRY_AFTER,
+        ]))
 }
 
 /// Wait for SIGTERM or CTRL+C for graceful shutdown
