@@ -290,8 +290,10 @@ impl AppState {
         let config = Arc::new(config);
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
-            .unwrap_or_default();
+            .expect("failed to build shared HTTP client");
         let did_resolver = Arc::new(DidResolver::new(
             config.plc_directory_url.clone(),
             http_client.clone(),
@@ -552,5 +554,198 @@ mod tests {
                 "{invalid} must be rejected"
             );
         }
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for (k, v) in vars {
+                saved.push((*k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.iter().rev() {
+                match prev {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    fn test_config() -> super::Config {
+        super::Config {
+            host: "127.0.0.1".to_string(),
+            port: 3002,
+            database_url: "postgres://postgres:postgres@127.0.0.1:5432/postgres".to_string(),
+            service_did: "did:web:circles.catbird.blue#atproto_circles".to_string(),
+            plc_directory_url: "https://plc.directory".to_string(),
+            identity_relay_url: None,
+            public_appview_url: "https://public.api.bsky.app".to_string(),
+            circle_media_base_url: url::Url::parse("https://media.circles.catbird.blue").unwrap(),
+            appview_base_url: "http://127.0.0.1:3002".to_string(),
+            oauth_key_id: None,
+            oauth_signing_key_path: None,
+            oauth_signing_key_hex: None,
+            push_key_id: "did:web:circles.catbird.blue#atproto_circles".to_string(),
+            push_signing_key_path: None,
+            push_signing_key_hex: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn app_state_http_client_does_not_follow_redirects() {
+        use axum::{
+            http::{header, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = target_hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/target")]) }),
+            )
+            .route(
+                "/target",
+                get(move || {
+                    let hits = target_hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "redirect-target").into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[(
+                "SESSION_ENCRYPTION_KEY",
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            )]);
+            let pool = sqlx::PgPool::connect_lazy(&test_config().database_url).unwrap();
+            super::AppState::new(test_config(), pool).http_client
+        };
+
+        let resp = client
+            .get(format!("http://{addr}/redirect"))
+            .header("Authorization", "Bearer sensitive-service-jwt")
+            .send()
+            .await
+            .expect("request to redirecting endpoint should return 302");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "shared http_client must never follow 302 redirects"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_state_http_client_ignores_http_proxy_env() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let target_app = Router::new().route("/ok", get(|| async { (StatusCode::OK, "direct") }));
+        // Bind on 127.0.0.2 so NO_PROXY=127.0.0.1 shields parallel tests hitting
+        // 127.0.0.1 while still exercising HTTP_PROXY resolution for 127.0.0.2.
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(target_listener, target_app).await.unwrap();
+        });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = proxy_hits.clone();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+        let (client, default_client) = {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                (
+                    "SESSION_ENCRYPTION_KEY",
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                ),
+                ("HTTP_PROXY", Some(&proxy_url)),
+                ("http_proxy", Some(&proxy_url)),
+                ("NO_PROXY", Some("127.0.0.1")),
+                ("no_proxy", Some("127.0.0.1")),
+            ]);
+            let pool = sqlx::PgPool::connect_lazy(&test_config().database_url).unwrap();
+            (
+                super::AppState::new(test_config(), pool).http_client,
+                reqwest::Client::new(),
+            )
+        };
+
+        let resp = client
+            .get(format!("http://{target_addr}/ok"))
+            .send()
+            .await
+            .expect("shared http_client should connect directly ignoring HTTP_PROXY");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "direct");
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "shared http_client must ignore HTTP_PROXY environment variables"
+        );
+
+        // Sanity-check that a default client built under the same env uses HTTP_PROXY.
+        let proxied = default_client
+            .get(format!("http://{target_addr}/ok"))
+            .send()
+            .await
+            .expect("default client should reach mock proxy");
+        assert_eq!(proxied.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "default client should have routed through HTTP_PROXY"
+        );
     }
 }
