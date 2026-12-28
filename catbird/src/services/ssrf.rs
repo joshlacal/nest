@@ -384,6 +384,11 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         return true;
     }
 
+    // Teredo tunneling: 2001::/32 (RFC 4380)
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return true;
+    }
+
     // Documentation: 2001:db8::/32 (RFC 3849)
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         return true;
@@ -434,18 +439,29 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         return true;
     }
 
-    // IPv4-mapped addresses: ::ffff:0:0/96
-    if let Some(ipv4) = ip.to_ipv4_mapped() {
-        return is_private_ipv4(&ipv4);
-    }
-
-    // IPv4-translated (SIIT): ::ffff:0:0:0/96
+    // Deprecated IPv4-compatible addresses: ::/96 (RFC 4291)
     if segments[0] == 0
         && segments[1] == 0
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
-        && segments[5] == 0xffff
+        && segments[5] == 0
+    {
+        return true;
+    }
+
+    // IPv4-mapped addresses: ::ffff:0:0/96
+    if let Some(ipv4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(&ipv4);
+    }
+
+    // IPv4-translated (SIIT): ::ffff:0:0:0/96 (RFC 2765)
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0
     {
         let octet0 = (segments[6] >> 8) as u8;
         let octet1 = (segments[6] & 0xff) as u8;
@@ -455,6 +471,112 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
     }
 
     false
+}
+
+/// Disallowed non-public TLD suffixes for `did:web` domains.
+const DID_WEB_DISALLOWED_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".internal",
+    ".arpa",
+    ".corp",
+    ".lan",
+];
+
+/// Validates a raw `did:web` host segment (before URL interpolation) as a bare
+/// RFC-compliant public domain with no `/`, `?`, `#`, `@`, `\`, whitespace,
+/// literal IP address, or non-443 port.
+///
+/// Returns the normalized lowercase bare domain on success.
+pub fn validate_did_web_host(raw_host: &str) -> AppResult<String> {
+    if raw_host.is_empty() {
+        return Err(AppError::BadRequest("Invalid did:web: empty host".into()));
+    }
+    let decoded = urlencoding::decode(raw_host)
+        .map_err(|e| AppError::BadRequest(format!("Invalid did:web host encoding: {e}")))?;
+
+    if decoded.is_empty()
+        || decoded.len() > 253
+        || decoded.chars().any(|c| {
+            matches!(c, '/' | '?' | '#' | '@' | '\\' | '%') || c.is_whitespace() || c.is_control()
+        })
+    {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: forbidden characters".into(),
+        ));
+    }
+
+    // Only bare host or explicit default HTTPS port :443 is allowed.
+    let bare_host = if let Some((h, port)) = decoded.split_once(':') {
+        if port != "443" || h.contains(':') || h.is_empty() {
+            return Err(AppError::BadRequest(
+                "Invalid did:web host: non-443 port or IPv6 literal not allowed".into(),
+            ));
+        }
+        h
+    } else {
+        decoded.as_ref()
+    };
+
+    let lower = bare_host.to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 253 {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: invalid length".into(),
+        ));
+    }
+
+    // Reject literal IPv4/IPv6 addresses and all-numeric hostnames.
+    if lower.parse::<IpAddr>().is_ok()
+        || lower
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: literal IP addresses are not allowed".into(),
+        ));
+    }
+
+    if is_localhost_hostname(&lower)
+        || DID_WEB_DISALLOWED_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: non-public domain not allowed".into(),
+        ));
+    }
+
+    // Validate RFC 1035 / 1123 domain labels (at least two labels, no empty/leading/trailing hyphens).
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: must be a fully-qualified domain".into(),
+        ));
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(AppError::BadRequest(
+                "Invalid did:web host: malformed domain label".into(),
+            ));
+        }
+    }
+    // TLD must not be all-numeric (RFC 1123 / ICANN).
+    if let Some(tld) = labels.last() {
+        if tld.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest(
+                "Invalid did:web host: numeric TLD not allowed".into(),
+            ));
+        }
+    }
+
+    Ok(lower)
 }
 
 /// Check if a hostname is a localhost variant
@@ -657,5 +779,83 @@ mod tests {
 
         let client = build_hardened_http_client();
         assert!(client.is_ok());
+    }
+
+    #[test]
+    fn test_is_private_ipv6_blocks_siit_compat_and_teredo() {
+        // SIIT IPv4-translated ::ffff:0:0:0/96
+        assert!(is_private_ipv6(
+            &"::ffff:0:127.0.0.1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(
+            &"::ffff:0:169.254.169.254".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(
+            &"::ffff:0:10.0.0.1".parse::<Ipv6Addr>().unwrap()
+        ));
+
+        // Deprecated IPv4-compatible ::/96
+        assert!(is_private_ipv6(&"::127.0.0.1".parse::<Ipv6Addr>().unwrap()));
+        assert!(is_private_ipv6(
+            &"::169.254.169.254".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(&"::8.8.8.8".parse::<Ipv6Addr>().unwrap()));
+
+        // Teredo 2001::/32
+        assert!(is_private_ipv6(
+            &"2001:0000::1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(
+            &"2001:0:4136:e378:8000:63bf:3fff:fdd2"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        ));
+
+        // Public IPv6 remains allowed
+        assert!(!is_private_ipv6(
+            &"2606:2800:220:1:248:1893:25c8:1946"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_validate_did_web_host() {
+        assert_eq!(validate_did_web_host("example.com").unwrap(), "example.com");
+        assert_eq!(
+            validate_did_web_host("Chat.Catbird.Blue").unwrap(),
+            "chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_did_web_host("example.com%3A443").unwrap(),
+            "example.com"
+        );
+
+        for bad in [
+            "",
+            "example.com%2Fadmin",
+            "example.com%3Fq=1",
+            "example.com%23frag",
+            "user%40example.com",
+            "example.com%3A8443",
+            "example.com%3A80",
+            "example.com%20evil",
+            "127.0.0.1",
+            "169.254.169.254",
+            "[::1]",
+            "localhost",
+            "foo.localhost",
+            "foo.local",
+            "foo.internal",
+            "-bad.example.com",
+            "bad-.example.com",
+            "singlelabel",
+            "example.123",
+        ] {
+            assert!(
+                validate_did_web_host(bad).is_err(),
+                "expected validate_did_web_host({bad:?}) to fail"
+            );
+        }
     }
 }

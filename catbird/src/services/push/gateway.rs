@@ -299,12 +299,33 @@ impl From<ServiceAuthDidError> for anyhow::Error {
     }
 }
 
-/// Production HTTP DID resolver with SSRF validation (`SafeDnsResolver` + `validate_pds_url`)
-/// and bounded TTL key caching.
+/// Maximum number of positive or negative cached DID key entries.
+const MAX_DID_KEY_CACHE_ENTRIES: usize = 4_096;
+/// Negative cache TTL for failed DID key lookups.
+const DID_KEY_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+/// Minimum interval between forced refreshes for the same caller DS DID.
+const DID_KEY_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum concurrent outbound DID document fetches.
+const MAX_CONCURRENT_DID_FETCHES: usize = 32;
+/// Pre-authentication per-issuer rate limit for `POST /xrpc/blue.catbird.push.deliver`.
+const PRE_AUTH_ISSUER_BURST: u32 = 60;
+const PRE_AUTH_ISSUER_PER_MIN: u32 = 60;
+const MAX_PRE_AUTH_ISSUER_BUCKETS: usize = 16_384;
+
+type InFlightKeyWatch =
+    tokio::sync::watch::Receiver<Option<std::result::Result<SpaceVerifyingKey, String>>>;
+
+/// Production HTTP DID resolver with SSRF validation (`SafeDnsResolver` + `validate_pds_url`),
+/// single-flight in-flight deduplication, bounded positive/negative TTL caching,
+/// and bounded outbound concurrency.
 pub struct HttpMlsDsIdentityResolver {
     http_client: reqwest::Client,
     plc_directory_url: String,
     ds_key_cache: DashMap<String, (SpaceVerifyingKey, Instant)>,
+    ds_key_negative_cache: DashMap<String, (String, Instant)>,
+    ds_key_refresh_cooldown: DashMap<String, Instant>,
+    ds_key_in_flight: DashMap<String, InFlightKeyWatch>,
+    did_fetch_semaphore: Arc<tokio::sync::Semaphore>,
     /// TTL-bounded cache for `getServiceAuth` (`resolve_user_mls_service_did`).
     /// Strictly separated from `user_push_ds_cache` because `getServiceAuth`
     /// accepts any supported user-declared DS DID while push-key binding
@@ -318,6 +339,7 @@ pub struct HttpMlsDsIdentityResolver {
     /// legacy DID-document `#atproto_mls`.
     declaration_allowed_services: Vec<String>,
     cache_ttl: Duration,
+    negative_cache_ttl: Duration,
 }
 
 /// Deadline for the one public `getRecord` read of a chat declaration.
@@ -368,10 +390,15 @@ impl HttpMlsDsIdentityResolver {
             http_client,
             plc_directory_url: plc_directory_url.into(),
             ds_key_cache: DashMap::new(),
+            ds_key_negative_cache: DashMap::new(),
+            ds_key_refresh_cooldown: DashMap::new(),
+            ds_key_in_flight: DashMap::new(),
+            did_fetch_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DID_FETCHES)),
             user_mls_cache: DashMap::new(),
             user_push_ds_cache: DashMap::new(),
             declaration_allowed_services: Vec::new(),
             cache_ttl: Duration::from_secs(300),
+            negative_cache_ttl: DID_KEY_NEGATIVE_TTL,
         }
     }
 
@@ -502,14 +529,22 @@ impl HttpMlsDsIdentityResolver {
                 .next()
                 .filter(|h| !h.is_empty())
                 .ok_or_else(|| Permanent(anyhow!("missing host in did:web '{did}'")))?;
-            let host = urlencoding::decode(raw_host)
-                .map_err(|e| Permanent(anyhow!("invalid did:web host encoding: {e}")))?;
+            let host = crate::services::ssrf::validate_did_web_host(raw_host)
+                .map_err(|e| Permanent(anyhow!("invalid did:web host in '{did}': {e}")))?;
             let path_segments: Vec<&str> = segments.collect();
             if path_segments.is_empty() {
                 format!("https://{host}/.well-known/did.json")
             } else {
                 for seg in &path_segments {
-                    if seg.is_empty() || *seg == "." || *seg == ".." || seg.contains('/') {
+                    if seg.is_empty()
+                        || *seg == "."
+                        || *seg == ".."
+                        || seg.chars().any(|c| {
+                            matches!(c, '/' | '?' | '#' | '@' | '\\' | '%')
+                                || c.is_whitespace()
+                                || c.is_control()
+                        })
+                    {
                         return Err(Permanent(anyhow!(
                             "invalid path segment in did:web '{did}'"
                         )));
@@ -835,18 +870,113 @@ impl MlsDsIdentityResolver for HttpMlsDsIdentityResolver {
         caller_ds_did: &str,
         force_refresh: bool,
     ) -> Result<SpaceVerifyingKey> {
+        let now = Instant::now();
         if !force_refresh {
             if let Some(entry) = self.ds_key_cache.get(caller_ds_did) {
                 if entry.value().1.elapsed() < self.cache_ttl {
                     return Ok(entry.value().0.clone());
                 }
             }
+            if let Some(neg) = self.ds_key_negative_cache.get(caller_ds_did) {
+                if neg.value().1.elapsed() < self.negative_cache_ttl {
+                    return Err(anyhow!(
+                        "cached DID key resolution failure for {caller_ds_did}: {}",
+                        neg.value().0
+                    ));
+                }
+            }
+        } else if let Some(last_refresh) = self.ds_key_refresh_cooldown.get(caller_ds_did) {
+            if last_refresh.value().elapsed() < DID_KEY_FORCE_REFRESH_COOLDOWN {
+                if let Some(entry) = self.ds_key_cache.get(caller_ds_did) {
+                    return Ok(entry.value().0.clone());
+                }
+                if let Some(neg) = self.ds_key_negative_cache.get(caller_ds_did) {
+                    if neg.value().1.elapsed() < self.negative_cache_ttl {
+                        return Err(anyhow!(
+                            "DID key force-refresh rate limited for {caller_ds_did}: {}",
+                            neg.value().0
+                        ));
+                    }
+                }
+            }
         }
-        let doc_bytes = self.fetch_did_document(caller_ds_did).await?;
-        let vk = parse_atproto_key(caller_ds_did, &doc_bytes)?;
-        self.ds_key_cache
-            .insert(caller_ds_did.to_string(), (vk.clone(), Instant::now()));
-        Ok(vk)
+
+        // Single-flight deduplication: share an in-flight lookup for the same caller DID.
+        let mut follower_rx: Option<InFlightKeyWatch> = None;
+        let leader_tx = match self.ds_key_in_flight.entry(caller_ds_did.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => {
+                follower_rx = Some(occ.get().clone());
+                None
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                vac.insert(rx);
+                Some(tx)
+            }
+        };
+
+        if let Some(mut rx) = follower_rx {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res.map_err(|msg| anyhow!("{msg}"));
+                }
+                if rx.changed().await.is_err() {
+                    return Err(anyhow!(
+                        "in-flight DID key lookup cancelled for {caller_ds_did}"
+                    ));
+                }
+            }
+        }
+
+        let tx = leader_tx.expect("leader_tx present when not follower");
+        if force_refresh {
+            if self.ds_key_refresh_cooldown.len() >= MAX_DID_KEY_CACHE_ENTRIES {
+                self.ds_key_refresh_cooldown
+                    .retain(|_, ts| ts.elapsed() < DID_KEY_FORCE_REFRESH_COOLDOWN);
+            }
+            self.ds_key_refresh_cooldown
+                .insert(caller_ds_did.to_string(), now);
+        }
+
+        let outcome: std::result::Result<SpaceVerifyingKey, String> = async {
+            let _permit = self
+                .did_fetch_semaphore
+                .acquire()
+                .await
+                .map_err(|_| "DID fetch semaphore closed".to_string())?;
+            let doc_bytes = self
+                .fetch_did_document(caller_ds_did)
+                .await
+                .map_err(|e| e.to_string())?;
+            parse_atproto_key(caller_ds_did, &doc_bytes).map_err(|e| e.to_string())
+        }
+        .await;
+
+        match &outcome {
+            Ok(vk) => {
+                if self.ds_key_cache.len() >= MAX_DID_KEY_CACHE_ENTRIES {
+                    self.ds_key_cache
+                        .retain(|_, (_, ts)| ts.elapsed() < self.cache_ttl);
+                }
+                self.ds_key_cache
+                    .insert(caller_ds_did.to_string(), (vk.clone(), Instant::now()));
+                self.ds_key_negative_cache.remove(caller_ds_did);
+            }
+            Err(msg) => {
+                if self.ds_key_negative_cache.len() >= MAX_DID_KEY_CACHE_ENTRIES {
+                    self.ds_key_negative_cache
+                        .retain(|_, (_, ts)| ts.elapsed() < self.negative_cache_ttl);
+                }
+                if self.ds_key_negative_cache.len() < MAX_DID_KEY_CACHE_ENTRIES {
+                    self.ds_key_negative_cache
+                        .insert(caller_ds_did.to_string(), (msg.clone(), Instant::now()));
+                }
+            }
+        }
+
+        let _ = tx.send(Some(outcome.clone()));
+        self.ds_key_in_flight.remove(caller_ds_did);
+        outcome.map_err(|msg| anyhow!("{msg}"))
     }
 }
 
@@ -1252,6 +1382,7 @@ pub struct PushGatewayService {
     jti_replay_cache: DashMap<(String, String), i64>,
     per_key_buckets: DashMap<[u8; 32], TokenBucketState>,
     per_ds_buckets: DashMap<String, TokenBucketState>,
+    pre_auth_issuer_buckets: DashMap<String, TokenBucketState>,
 }
 
 impl PushGatewayService {
@@ -1269,7 +1400,32 @@ impl PushGatewayService {
             jti_replay_cache: DashMap::new(),
             per_key_buckets: DashMap::new(),
             per_ds_buckets: DashMap::new(),
+            pre_auth_issuer_buckets: DashMap::new(),
         }
+    }
+
+    fn allow_pre_auth_issuer(
+        buckets: &DashMap<String, TokenBucketState>,
+        issuer_did: &str,
+        burst: u32,
+        per_min: u32,
+        now: Instant,
+    ) -> bool {
+        if !buckets.contains_key(issuer_did) && buckets.len() >= MAX_PRE_AUTH_ISSUER_BUCKETS {
+            buckets.retain(|_, b| {
+                now.saturating_duration_since(b.last_refill) < Duration::from_secs(120)
+            });
+            if buckets.len() >= MAX_PRE_AUTH_ISSUER_BUCKETS {
+                return false;
+            }
+        }
+        let mut entry = buckets
+            .entry(issuer_did.to_string())
+            .or_insert(TokenBucketState {
+                tokens: f64::from(burst.max(1)),
+                last_refill: now,
+            });
+        entry.try_consume(burst, per_min, now)
     }
 
     /// `own_delivery_service_did` is the delivery service this gateway routes
@@ -1701,6 +1857,19 @@ impl PushGatewayService {
             .decode(sig_b64)
             .map_err(|_| unauthorized("Invalid JWT signature base64url"))?;
         let signing_input = format!("{hdr_b64}.{claims_b64}");
+
+        if !Self::allow_pre_auth_issuer(
+            &self.pre_auth_issuer_buckets,
+            caller_ds_did,
+            PRE_AUTH_ISSUER_BURST,
+            PRE_AUTH_ISSUER_PER_MIN,
+            Instant::now(),
+        ) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": "RateLimitExceeded", "message": "Pre-authentication DID resolution rate limit exceeded" }),
+            ));
+        }
 
         let vk = self
             .resolver
@@ -2788,5 +2957,98 @@ mod wake_dispatch_tests {
             .expect_err("unknown wakeKind must still be rejected");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(err_json["error"], "InvalidRequest");
+    }
+
+    #[tokio::test]
+    async fn fetch_did_document_rejects_percent_encoded_host_injection_before_http() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let resolver = HttpMlsDsIdentityResolver::new(reqwest::Client::new(), server.uri());
+        for bad_did in [
+            "did:web:example.com%2Fadmin",
+            "did:web:example.com%3Fq=1",
+            "did:web:example.com%23frag",
+            "did:web:user%40example.com",
+            "did:web:example.com%3A8443",
+            "did:web:127.0.0.1",
+            "did:web:localhost",
+            "did:web:example.com:..:secret",
+            "did:web:example.com:path%3Fq=1",
+        ] {
+            let err = resolver
+                .fetch_did_document(bad_did)
+                .await
+                .expect_err(&format!("{bad_did} must be rejected before HTTP"));
+            assert!(
+                matches!(err, DidDocumentFetchError::Permanent(_)),
+                "expected Permanent error for {bad_did}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_ds_atproto_key_deduplicates_in_flight_and_negatively_caches_failures() {
+        let server = wiremock::MockServer::start().await;
+        let missing_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/{missing_did}")))
+            .respond_with(wiremock::ResponseTemplate::new(404).set_delay(Duration::from_millis(50)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let resolver = Arc::new(HttpMlsDsIdentityResolver::new(
+            reqwest::Client::new(),
+            server.uri(),
+        ));
+
+        // Three concurrent lookups for the same DID must coalesce into one upstream request.
+        let (r1, r2, r3) = tokio::join!(
+            resolver.resolve_ds_atproto_key(missing_did, false),
+            resolver.resolve_ds_atproto_key(missing_did, false),
+            resolver.resolve_ds_atproto_key(missing_did, false),
+        );
+        assert!(r1.is_err() && r2.is_err() && r3.is_err());
+
+        // Subsequent lookup within the negative-cache TTL must fail without hitting upstream.
+        assert!(resolver
+            .resolve_ds_atproto_key(missing_did, false)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn pre_auth_issuer_rate_limit_blocks_floods() {
+        let buckets = DashMap::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert!(PushGatewayService::allow_pre_auth_issuer(
+                &buckets,
+                "did:web:flood.example",
+                3,
+                3,
+                now
+            ));
+        }
+        assert!(!PushGatewayService::allow_pre_auth_issuer(
+            &buckets,
+            "did:web:flood.example",
+            3,
+            3,
+            now
+        ));
+        // Distinct issuer still has its own quota.
+        assert!(PushGatewayService::allow_pre_auth_issuer(
+            &buckets,
+            "did:web:other.example",
+            3,
+            3,
+            now
+        ));
     }
 }
