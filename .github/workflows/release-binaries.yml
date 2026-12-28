@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 60
     # Debian bookworm (glibc 2.36, OpenSSL 3.0) is older than the production
     # host (Debian 13), so the binary runs there; the same image builds mls-ds.
-    container: rust:1.97.1-bookworm
+    container: rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     strategy:
       fail-fast: false
       matrix:

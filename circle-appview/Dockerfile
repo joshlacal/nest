@@ -3,7 +3,7 @@
 # =============================================================================
 
 # Stage 1: Build
-FROM rust:1.90-slim-bookworm AS builder
+FROM rust:1.90-slim-bookworm@sha256:64232e656c058f4468e8d024e990acff04f0fd5a5c0a88a574dc37773d7325c9 AS builder
 
 WORKDIR /app
 
@@ -30,7 +30,7 @@ WORKDIR /app/nest/circle-appview
 RUN cargo build --release --locked
 
 # Stage 2: Runtime
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 WORKDIR /app
 

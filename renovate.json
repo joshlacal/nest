@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep container image tag and @sha256 digest synchronized in Dockerfiles and GitHub Actions",
+      "matchDatasources": ["docker"],
+      "pinDigests": true
+    },
+    {
+      "description": "Keep GitHub Actions pinned to commit SHAs",
+      "matchManagers": ["github-actions"],
+      "pinDigests": true
+    }
+  ]
+}

@@ -36,7 +36,7 @@ jobs:
         service: [catbird, circle-appview]
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ["5440:5432"]
@@ -45,7 +45,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
       # A throwaway Redis on another port for the disposable-fixture tests.
       redis-disposable:
-        image: redis:7
+        image: redis:7@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
         ports: ["6390:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -55,6 +55,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: nest
+          persist-credentials: false
 
       - name: Clone pinned Petrel siblings
         run: |
@@ -87,6 +88,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: joshlacal/catbird-intel
+          ref: 47578035b589080e88cd5435caf9da68ebd0323c # claude/live-onboarding-20261122
           path: catbird-intel
           token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
           fetch-depth: 1
@@ -95,11 +97,18 @@ jobs:
       - name: Setup Bun
         if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.3"
 
       - name: Install catbird-intel dependencies
         if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
         working-directory: catbird-intel
         run: bun install --frozen-lockfile
+
+      - name: Audit catbird-intel dependencies
+        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
+        working-directory: catbird-intel
+        run: bun audit --audit-level=critical
 
       # Ubuntu's redis-server serves the default config's Redis on 6379, and
       # the OAuth upgrade tests start their own isolated instances from the
@@ -126,6 +135,19 @@ jobs:
 
       - name: Verify sibling provenance
         run: nest/scripts/check-canonical-sibling-provenance.sh "${{ matrix.service }}"
+
+      - name: Install Rust audit tools
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Audit Rust dependencies (cargo audit)
+        working-directory: nest/${{ matrix.service }}
+        run: cargo audit
+
+      - name: Check Rust dependency policy (cargo deny)
+        working-directory: nest/${{ matrix.service }}
+        run: cargo deny --config ../deny.toml check advisories sources
 
       - name: Test environment
         run: |
