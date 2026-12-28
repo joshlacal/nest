@@ -1227,6 +1227,13 @@ async fn handle_upgrade_callback(
 ) -> AppResult<(CookieJar, Response)> {
     let upgrade_service = crate::handlers::oauth_upgrade::get_upgrade_service(&state)?;
 
+    // Peek persisted flow metadata before consuming or canceling the flow so all
+    // success and error redirects target the flow's validated redirect_to URL.
+    let flow_meta = upgrade_service.peek_flow_metadata(&callback.state).await;
+    let flow_redirect_to = flow_meta
+        .as_ref()
+        .map(|(_, redirect_to)| redirect_to.as_str());
+
     // User cancellation or provider error path
     let Some(code) = callback.code else {
         tracing::warn!("OAuth upgrade callback denied or cancelled by user");
@@ -1243,7 +1250,7 @@ async fn handle_upgrade_callback(
                     AppError::AuthTemporarilyUnavailable("OAuth flow cleanup unavailable".into())
                 })?;
         }
-        let target = format!("{FIXED_UPGRADE_CALLBACK_URL}?error=access_denied");
+        let target = build_upgrade_error_redirect(flow_redirect_to, "access_denied");
         return Ok((
             jar,
             Response::builder()
@@ -1257,9 +1264,10 @@ async fn handle_upgrade_callback(
         ));
     };
 
-    let flow_profile = upgrade_service
-        .peek_flow_oauth_profile(&callback.state)
-        .await;
+    let flow_profile = flow_meta
+        .as_ref()
+        .map(|(profile, _)| profile.clone())
+        .unwrap_or_else(crate::services::redis_auth_store::default_oauth_profile);
     let oauth_client = state
         .oauth_client_for_profile(&flow_profile)
         .ok_or_else(|| AppError::Internal("OAuth client not initialized".into()))?;
@@ -1277,7 +1285,7 @@ async fn handle_upgrade_callback(
                     "OAuth upgrade temporarily unavailable; please retry".into(),
                 ));
             }
-            let target = format!("{FIXED_UPGRADE_CALLBACK_URL}?error=invalid_grant");
+            let target = build_upgrade_error_redirect(flow_redirect_to, "invalid_grant");
             return Ok((
                 jar,
                 Response::builder()
@@ -1312,7 +1320,7 @@ async fn handle_upgrade_callback(
                     "OAuth upgrade temporarily unavailable; please retry".into(),
                 ));
             }
-            let target = format!("{FIXED_UPGRADE_CALLBACK_URL}?error=invalid_grant");
+            let target = build_upgrade_error_redirect(flow_redirect_to, "invalid_grant");
             return Ok((
                 jar,
                 Response::builder()
@@ -1327,12 +1335,17 @@ async fn handle_upgrade_callback(
         }
     };
 
-    let mut url = url::Url::parse(FIXED_UPGRADE_CALLBACK_URL).expect("fixed callback URL is valid");
-    url.query_pairs_mut()
-        .append_pair("code", &result.exchange_code);
-    let target = url.to_string();
+    let target = flow_redirect_to
+        .and_then(|r| build_success_redirect_url(r, "code", &result.exchange_code))
+        .unwrap_or_else(|| {
+            let mut url =
+                url::Url::parse(FIXED_UPGRADE_CALLBACK_URL).expect("fixed callback URL is valid");
+            url.query_pairs_mut()
+                .append_pair("code", &result.exchange_code);
+            url.to_string()
+        });
 
-    // Fixed app callback with code parameter only, CookieJar untouched (no cookie set)
+    // Per-flow callback with code parameter only, CookieJar untouched (no cookie set)
     Ok((
         jar,
         Response::builder()
@@ -1347,7 +1360,11 @@ async fn handle_upgrade_callback(
 }
 
 /// Build a provider-error redirect without interpolating request data into a URL.
-fn build_error_redirect(redirect_to: Option<&str>, error: &str) -> String {
+fn build_error_redirect_with_fallback(
+    redirect_to: Option<&str>,
+    error: &str,
+    fallback_url: &str,
+) -> String {
     let target = redirect_to
         .filter(|r| is_allowed_redirect(r))
         .and_then(|r| url::Url::parse(r).ok())
@@ -1365,11 +1382,18 @@ fn build_error_redirect(redirect_to: Option<&str>, error: &str) -> String {
             url.to_string()
         });
     target.unwrap_or_else(|| {
-        let mut url = url::Url::parse("https://catbird.blue/oauth/callback")
-            .expect("fixed callback URL is valid");
+        let mut url = url::Url::parse(fallback_url).expect("fixed callback URL is valid");
         url.query_pairs_mut().append_pair("error", error);
         url.to_string()
     })
+}
+
+fn build_error_redirect(redirect_to: Option<&str>, error: &str) -> String {
+    build_error_redirect_with_fallback(redirect_to, error, "https://catbird.blue/oauth/callback")
+}
+
+fn build_upgrade_error_redirect(redirect_to: Option<&str>, error: &str) -> String {
+    build_error_redirect_with_fallback(redirect_to, error, FIXED_UPGRADE_CALLBACK_URL)
 }
 
 /// Helper to clean up a newly created session at the provider and in Redis on post-callback failure.
@@ -1441,8 +1465,11 @@ async fn resolve_handle_for_did(http_client: &reqwest::Client, did: &str, pds_ur
     }
 }
 
-/// Allowed exact redirect URLs for OAuth callback (native app registered callback).
-const ALLOWED_EXACT_REDIRECT_URLS: &[&str] = &["https://catbird.blue/oauth/callback"];
+/// Allowed exact redirect URLs for OAuth callback (native app registered callbacks).
+const ALLOWED_EXACT_REDIRECT_URLS: &[&str] = &[
+    "https://catbird.blue/oauth/callback",
+    FIXED_UPGRADE_CALLBACK_URL,
+];
 
 /// Allowed redirect origins for OAuth callback (beyond localhost).
 const ALLOWED_REDIRECT_ORIGINS: &[&str] =
@@ -3088,8 +3115,15 @@ mod tests {
 
     #[test]
     fn test_is_allowed_redirect_behavior() {
-        // Allowed exact native callback
+        // Allowed exact native callbacks
         assert!(is_allowed_redirect("https://catbird.blue/oauth/callback"));
+        assert!(is_allowed_redirect(FIXED_UPGRADE_CALLBACK_URL));
+        assert!(!is_allowed_redirect(
+            "https://catbird.blue/oauth/permission-callback#frag"
+        ));
+        assert!(!is_allowed_redirect(
+            "https://user:pass@catbird.blue/oauth/permission-callback"
+        ));
 
         // Allowed production origins
         assert!(is_allowed_redirect("https://catmos.catbird.blue/callback"));
@@ -3303,6 +3337,23 @@ mod tests {
         assert_eq!(
             target,
             "https://catmos.catbird.blue/callback?tab=chat&error=access_denied"
+        );
+
+        // Upgrade error redirect uses per-flow target and falls back to FIXED_UPGRADE_CALLBACK_URL
+        assert_eq!(
+            build_upgrade_error_redirect(
+                Some("https://catmos.catbird.blue/oauth/callback?next=/chat"),
+                "access_denied"
+            ),
+            "https://catmos.catbird.blue/oauth/callback?next=%2Fchat&error=access_denied"
+        );
+        assert_eq!(
+            build_upgrade_error_redirect(None, "invalid_grant"),
+            format!("{FIXED_UPGRADE_CALLBACK_URL}?error=invalid_grant")
+        );
+        assert_eq!(
+            build_upgrade_error_redirect(Some("https://evil.example/cb"), "access_denied"),
+            format!("{FIXED_UPGRADE_CALLBACK_URL}?error=access_denied")
         );
     }
 

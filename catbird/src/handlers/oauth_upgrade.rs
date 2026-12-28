@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::config::{AppState, OAuthConfig};
 use crate::error::{AppError, AppResult};
-use crate::handlers::atproto::{canonicalize_origin, is_valid_base64url_43};
+use crate::handlers::atproto::{canonicalize_origin, is_allowed_redirect, is_valid_base64url_43};
 use crate::models::{
     oauth_upgrade::{
         UpgradeCommitResponse, UpgradeCommitStatus, UpgradeExchangeRequest,
@@ -189,6 +189,21 @@ pub async fn upgrade_start(
         ));
     }
 
+    // 2b. Validate optional redirect_to against shared allowlist (defaulting omitted to FIXED_UPGRADE_CALLBACK_URL)
+    let redirect_to = match payload.redirect_to.as_deref() {
+        Some(raw) => {
+            if !is_allowed_redirect(raw) {
+                return Err(AppError::BadRequest(
+                    "Invalid or disallowed redirect_to URL".into(),
+                ));
+            }
+            raw.to_string()
+        }
+        None => FIXED_UPGRADE_CALLBACK_URL.to_string(),
+    };
+    let canonical_origin = canonicalize_origin(&redirect_to)
+        .ok_or_else(|| AppError::BadRequest("Invalid or disallowed redirect_to URL".into()))?;
+
     // 3. Service allowlist validation
     if !payload.has_only_allowlisted_scopes() {
         return Err(AppError::BadRequest(
@@ -277,13 +292,15 @@ pub async fn upgrade_start(
 
     // 6. Start flow in service
     let start_result = upgrade_service
-        .start_upgrade_flow(
+        .start_upgrade_flow_with_redirect(
             &session_id,
             &session.did,
             &session.granted_scopes,
             &registered_max_scopes,
             &payload.additional_scopes,
             &payload.browser_nonce,
+            &redirect_to,
+            &canonical_origin,
         )
         .await
         .map_err(map_upgrade_error)?;
@@ -310,7 +327,8 @@ pub async fn upgrade_start(
             AppError::Internal("OAuth upgrade operation failed".into())
         })?;
 
-    let redirect_override = if start_result.oauth_profile == "catmos" {
+    let redirect_override = if matches!(start_result.oauth_profile.trim(), "catmos" | "catmos-web")
+    {
         None
     } else {
         Some(
@@ -394,7 +412,7 @@ pub async fn upgrade_exchange(
         return Err(AppError::Unauthorized("Invalid exchange request".into()));
     }
 
-    // 3. Exact Origin header validation (must be https://catbird.blue)
+    // 3. Validate and canonicalize Origin header; composite Redis key lookup enforces exact origin match
     let origin_header = headers.get("origin").and_then(|v| v.to_str().ok());
     let Some(raw_origin) = origin_header else {
         tracing::warn!("Upgrade exchange failed: missing Origin header");
@@ -404,13 +422,6 @@ pub async fn upgrade_exchange(
         tracing::warn!("Upgrade exchange failed: unparseable Origin header");
         return Err(AppError::Unauthorized("Invalid exchange request".into()));
     };
-    if canonical_origin != "https://catbird.blue" {
-        tracing::warn!(
-            "Upgrade exchange failed: Origin mismatch (expected https://catbird.blue, got {})",
-            canonical_origin
-        );
-        return Err(AppError::Unauthorized("Invalid exchange request".into()));
-    }
 
     let upgrade_service = get_upgrade_service(&state)?;
 
@@ -419,6 +430,7 @@ pub async fn upgrade_exchange(
             &session.id.to_string(),
             &payload.code,
             &payload.browser_nonce,
+            &canonical_origin,
         )
         .await
         .map_err(map_upgrade_error)?;
@@ -652,6 +664,7 @@ mod tests {
         let req = UpgradeStartRequest {
             additional_scopes: vec!["identity:handle".to_string()],
             browser_nonce: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_string(),
+            redirect_to: None,
         };
         assert!(req.is_structurally_valid());
         assert!(req.has_only_allowlisted_scopes());
@@ -663,6 +676,7 @@ mod tests {
         let req = UpgradeStartRequest {
             additional_scopes: vec!["account:delete".to_string()],
             browser_nonce: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_string(),
+            redirect_to: None,
         };
         assert!(req.is_structurally_valid());
         assert!(!req.has_only_allowlisted_scopes());

@@ -3322,3 +3322,293 @@ async fn test_upgrade_restart_supersedes_unfinished_flow() {
         .await;
     assert_status(&session_resp, StatusCode::OK, "Old session must stay valid");
 }
+
+#[tokio::test]
+async fn test_upgrade_rejects_disallowed_redirect_to_with_400() {
+    let provider = MockServer::start().await;
+    let did_str = FIXED_TEST_DID;
+    setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+    let (state, server, _service, _redis) = setup_test_server_with_provider(Some(&provider)).await;
+    let old_session_id = Uuid::new_v4().to_string();
+    seed_active_session_with_pds(
+        &state,
+        &old_session_id,
+        did_str,
+        vec!["atproto", "transition:generic"],
+        ISSUER,
+    )
+    .await;
+
+    for bad_redirect in [
+        "https://evil.example/oauth/callback",
+        "https://catbird.blue/other",
+        "https://catmos.catbird.blue.evil.com/callback",
+        "https://user:pass@catmos.catbird.blue/oauth/callback",
+        "http://user@localhost:5173/oauth/callback",
+        "https://catmos.catbird.blue/oauth/callback#fragment",
+        "https://catbird.blue/oauth/permission-callback#fragment",
+        "not-a-url",
+        "",
+    ] {
+        let resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+                "redirect_to": bad_redirect,
+            }))
+            .await;
+        assert_status(
+            &resp,
+            StatusCode::BAD_REQUEST,
+            &format!("Disallowed redirect_to '{bad_redirect}' must be rejected with HTTP 400"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_catmos_web_upgrade_lifecycle_per_origin_and_origin_isolation() {
+    let cases = [
+        (
+            "https://catmos.catbird.blue/oauth/callback",
+            "https://catmos.catbird.blue",
+            "https://catbird.blue",
+        ),
+        (
+            "https://catmos.pages.dev/oauth/callback",
+            "https://catmos.pages.dev",
+            "https://catmos.catbird.blue",
+        ),
+        (
+            "https://pr-42.catmos.pages.dev/oauth/callback",
+            "https://pr-42.catmos.pages.dev",
+            "https://catmos.pages.dev",
+        ),
+        (
+            "http://localhost:5173/oauth/callback",
+            "http://localhost:5173",
+            "http://localhost:3000",
+        ),
+    ];
+
+    for (idx, (redirect_to, expected_origin, wrong_origin)) in cases.iter().enumerate() {
+        let provider = MockServer::start().await;
+        let did_str = FIXED_TEST_DID;
+        setup_mock_oauth_provider(
+            &provider,
+            did_str,
+            "atproto transition:generic identity:handle",
+        )
+        .await;
+        let (state, server, _service, _redis) =
+            setup_test_server_with_provider(Some(&provider)).await;
+        let old_session_id = Uuid::new_v4().to_string();
+        seed_active_session_with_pds(
+            &state,
+            &old_session_id,
+            did_str,
+            vec!["atproto", "transition:generic"],
+            ISSUER,
+        )
+        .await;
+
+        // 1. POST /auth/upgrade with per-flow redirect_to
+        let start_resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .add_header("origin", *expected_origin)
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+                "redirect_to": redirect_to,
+            }))
+            .await;
+        assert_status(
+            &start_resp,
+            StatusCode::OK,
+            &format!("Upgrade start must succeed for {redirect_to}"),
+        );
+
+        let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+        // 2. Callback redirects to the flow's redirect_to with one-time code
+        let callback_resp = server
+            .get(&format!(
+                "/auth/callback?code=mock_catmos_code_{idx}&state={}&iss={}",
+                urlencoding::encode(&upgrade_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(
+            &callback_resp,
+            StatusCode::FOUND,
+            &format!("Upgrade callback must redirect for {redirect_to}"),
+        );
+        let location_str = location_of(&callback_resp);
+        let loc_url = url::Url::parse(&location_str).expect("valid Location URL");
+        let loc_base = format!(
+            "{}://{}{}{}",
+            loc_url.scheme(),
+            loc_url.host_str().unwrap(),
+            loc_url.port().map(|p| format!(":{p}")).unwrap_or_default(),
+            loc_url.path()
+        );
+        assert_eq!(
+            loc_base, *redirect_to,
+            "Callback must redirect to per-flow redirect_to"
+        );
+        let exchange_code = loc_url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("code query param must be present");
+
+        // 3. Exchange with mismatched Origin fails with 401 and MUST NOT consume the exchange record
+        let bad_exchange = server
+            .post("/auth/upgrade/exchange")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .add_header("origin", *wrong_origin)
+            .json(&json!({
+                "code": exchange_code,
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(
+            &bad_exchange,
+            StatusCode::UNAUTHORIZED,
+            &format!("Mismatched origin {wrong_origin} must fail with 401"),
+        );
+
+        // 4. Subsequent exchange with matching Origin still succeeds
+        let good_exchange = server
+            .post("/auth/upgrade/exchange")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .add_header("origin", *expected_origin)
+            .json(&json!({
+                "code": exchange_code,
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(
+            &good_exchange,
+            StatusCode::OK,
+            &format!("Matching origin {expected_origin} must succeed after wrong-origin attempt"),
+        );
+        let exchange_json: serde_json::Value = good_exchange.json();
+        let candidate_id = exchange_json["candidate_session_id"]
+            .as_str()
+            .expect("candidate_session_id");
+
+        // 5. Commit candidate session succeeds
+        let commit_resp = server
+            .post("/auth/upgrade/commit")
+            .add_header(AUTHORIZATION, format!("Bearer {candidate_id}"))
+            .await;
+        assert_status(
+            &commit_resp,
+            StatusCode::OK,
+            &format!("Upgrade commit must succeed for {redirect_to}"),
+        );
+        let commit_json: serde_json::Value = commit_resp.json();
+        assert_eq!(commit_json["status"], "committed");
+    }
+}
+
+#[tokio::test]
+async fn test_catmos_web_upgrade_error_callbacks_redirect_to_flow_target() {
+    let redirect_to = "https://catmos.catbird.blue/oauth/callback?next=/settings";
+
+    // Case A: User denies consent (code omitted) -> redirects to redirect_to with error=access_denied
+    {
+        let provider = MockServer::start().await;
+        let did_str = FIXED_TEST_DID;
+        setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+        let (state, server, _service, _redis) =
+            setup_test_server_with_provider(Some(&provider)).await;
+        let old_session_id = Uuid::new_v4().to_string();
+        seed_active_session_with_pds(
+            &state,
+            &old_session_id,
+            did_str,
+            vec!["atproto", "transition:generic"],
+            ISSUER,
+        )
+        .await;
+
+        let start_resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+                "redirect_to": redirect_to,
+            }))
+            .await;
+        assert_status(&start_resp, StatusCode::OK, "Upgrade start must succeed");
+        let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+        let deny_resp = server
+            .get(&format!(
+                "/auth/callback?error=access_denied&error_description=raw_untrusted&state={}&iss={}",
+                urlencoding::encode(&upgrade_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(&deny_resp, StatusCode::FOUND, "Deny callback must redirect");
+        let loc = location_of(&deny_resp);
+        assert_eq!(
+            loc,
+            "https://catmos.catbird.blue/oauth/callback?next=%2Fsettings&error=access_denied"
+        );
+    }
+
+    // Case B: Upstream token exchange returns scope downgrade -> redirects to redirect_to with error=invalid_grant
+    {
+        let provider = MockServer::start().await;
+        let did_str = FIXED_TEST_DID;
+        // Provider returns only existing scopes (missing requested identity:handle -> ScopeDowngrade)
+        setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+        let (state, server, _service, _redis) =
+            setup_test_server_with_provider(Some(&provider)).await;
+        let old_session_id = Uuid::new_v4().to_string();
+        seed_active_session_with_pds(
+            &state,
+            &old_session_id,
+            did_str,
+            vec!["atproto", "transition:generic"],
+            ISSUER,
+        )
+        .await;
+
+        let start_resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+                "redirect_to": redirect_to,
+            }))
+            .await;
+        assert_status(&start_resp, StatusCode::OK, "Upgrade start must succeed");
+        let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+        let fail_resp = server
+            .get(&format!(
+                "/auth/callback?code=downgraded_code&state={}&iss={}",
+                urlencoding::encode(&upgrade_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(
+            &fail_resp,
+            StatusCode::FOUND,
+            "Failed upgrade callback must redirect",
+        );
+        let loc = location_of(&fail_resp);
+        assert_eq!(
+            loc,
+            "https://catmos.catbird.blue/oauth/callback?next=%2Fsettings&error=invalid_grant"
+        );
+    }
+}
