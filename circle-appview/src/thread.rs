@@ -1,7 +1,7 @@
 use crate::access;
 use crate::config::AppState;
 use crate::error::AppError;
-use crate::feed::{build_post_view, normalize_uri_to_standard_aturi, SPACE_URI_PREFIX};
+use crate::feed::{build_post_view, normalize_uri_to_standard_aturi};
 use crate::hydration::ProfileHydrator;
 use chrono::{DateTime, Utc};
 use petrel_api::generated::app::bsky::actor::defs::ProfileViewBasic;
@@ -17,8 +17,278 @@ use petrel_core::Did;
 use petrel_core::SpaceRef;
 use petrel_core::Tid;
 use sqlx::PgPool;
+use std::collections::{HashMap, HashSet};
 
 const MAX_THREAD_NODES: usize = 500;
+
+/// Recursive CTE that walks `parent_uri` upwards from the target post's immediate parent,
+/// bounded by `parent_height` / remaining node budget and guarded against cycles.
+#[doc(hidden)]
+pub const ANCESTORS_CTE_SQL: &str = r#"
+WITH RECURSIVE ancestors AS (
+    SELECT
+        r.uri,
+        r.cid,
+        r.space_uri,
+        r.author_did,
+        r.record_json,
+        r.indexed_at,
+        r.parent_uri,
+        r.root_uri,
+        r.collection,
+        1::INT AS depth,
+        $6::TEXT[] || ARRAY[
+            r.uri,
+            CASE
+                WHEN LEFT(r.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.uri FROM LENGTH($2) + 2)
+                WHEN LEFT(r.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.uri FROM 6)
+                ELSE r.uri
+            END
+        ] AS visited
+    FROM circle_records r
+    WHERE r.space_uri = $2
+      AND r.uri = ANY($1)
+      AND r.collection = ANY($4)
+      AND r.deleted_at IS NULL
+      AND NOT r.stale_key
+      AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+      AND NOT (r.uri = ANY($6::TEXT[]))
+
+    UNION ALL
+
+    SELECT
+        r.uri,
+        r.cid,
+        r.space_uri,
+        r.author_did,
+        r.record_json,
+        r.indexed_at,
+        r.parent_uri,
+        r.root_uri,
+        r.collection,
+        a.depth + 1 AS depth,
+        a.visited || ARRAY[
+            r.uri,
+            CASE
+                WHEN LEFT(r.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.uri FROM LENGTH($2) + 2)
+                WHEN LEFT(r.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.uri FROM 6)
+                ELSE r.uri
+            END
+        ] AS visited
+    FROM ancestors a
+    JOIN circle_records r
+      ON r.space_uri = $2
+     AND r.uri = ANY(ARRAY[
+         a.parent_uri,
+         CASE
+             WHEN LEFT(a.parent_uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(a.parent_uri FROM LENGTH($2) + 2)
+             WHEN LEFT(a.parent_uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(a.parent_uri FROM 6)
+             ELSE a.parent_uri
+         END
+     ])
+     AND r.collection = ANY($4)
+     AND r.deleted_at IS NULL
+     AND NOT r.stale_key
+     AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+     AND NOT (r.uri = ANY(a.visited))
+    WHERE a.depth < $5
+      AND a.parent_uri IS NOT NULL
+)
+SELECT
+    a.uri,
+    a.cid,
+    a.space_uri,
+    a.author_did,
+    a.record_json,
+    a.indexed_at,
+    a.parent_uri,
+    a.root_uri,
+    a.collection
+FROM ancestors a
+JOIN circles c
+  ON c.space_uri = a.space_uri
+ AND c.deleted_at IS NULL
+ AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
+JOIN circle_member_cache m
+  ON m.space_uri = a.space_uri
+ AND m.member_did = $3
+ AND m.can_read = true
+ORDER BY a.depth ASC
+LIMIT $5
+"#;
+
+/// Recursive CTE that traverses replies downwards up to `max_depth` and `budget`,
+/// preserving deterministic `(depth ASC, created_at ASC, uri ASC)` ordering and cycle safety.
+#[doc(hidden)]
+pub const REPLIES_CTE_SQL: &str = r#"
+WITH RECURSIVE reply_tree AS (
+    (
+        SELECT
+            r.uri,
+            r.cid,
+            r.space_uri,
+            r.author_did,
+            r.record_json,
+            r.indexed_at,
+            r.created_at,
+            r.parent_uri,
+            r.root_uri,
+            r.collection,
+            1::INT AS depth,
+            $1::TEXT[] || ARRAY[
+                r.uri,
+                CASE
+                    WHEN LEFT(r.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.uri FROM LENGTH($2) + 2)
+                    WHEN LEFT(r.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.uri FROM 6)
+                    ELSE r.uri
+                END
+            ] AS path
+        FROM circle_records r
+        WHERE r.space_uri = $2
+          AND r.parent_uri = ANY($1)
+          AND r.collection = ANY($4)
+          AND r.deleted_at IS NULL
+          AND NOT r.stale_key
+          AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+          AND NOT (r.uri = ANY($1::TEXT[]))
+        ORDER BY r.created_at ASC, r.uri ASC
+        LIMIT $6
+    )
+
+    UNION ALL
+
+    SELECT
+        r.uri,
+        r.cid,
+        r.space_uri,
+        r.author_did,
+        r.record_json,
+        r.indexed_at,
+        r.created_at,
+        r.parent_uri,
+        r.root_uri,
+        r.collection,
+        t.depth + 1 AS depth,
+        t.path || ARRAY[
+            r.uri,
+            CASE
+                WHEN LEFT(r.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.uri FROM LENGTH($2) + 2)
+                WHEN LEFT(r.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.uri FROM 6)
+                ELSE r.uri
+            END
+        ] AS path
+    FROM reply_tree t
+    JOIN circle_records r
+      ON r.space_uri = $2
+     AND r.parent_uri = ANY(ARRAY[
+         t.uri,
+         CASE
+             WHEN LEFT(t.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(t.uri FROM LENGTH($2) + 2)
+             WHEN LEFT(t.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(t.uri FROM 6)
+             ELSE t.uri
+         END
+     ])
+     AND r.collection = ANY($4)
+     AND r.deleted_at IS NULL
+     AND NOT r.stale_key
+     AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+     AND NOT (r.uri = ANY(t.path))
+    WHERE t.depth < $5
+)
+SELECT
+    rt.uri,
+    rt.cid,
+    rt.space_uri,
+    rt.author_did,
+    rt.record_json,
+    rt.indexed_at,
+    rt.created_at,
+    rt.parent_uri,
+    rt.root_uri,
+    rt.collection,
+    rt.depth
+FROM reply_tree rt
+JOIN circles c
+  ON c.space_uri = rt.space_uri
+ AND c.deleted_at IS NULL
+ AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
+ AND c.app_access_granted = true
+JOIN circle_member_cache m
+  ON m.space_uri = rt.space_uri
+ AND m.member_did = $3
+ AND m.can_read = true
+JOIN circle_member_cache_meta meta
+  ON meta.space_uri = rt.space_uri
+ AND meta.app_access_granted = true
+ AND meta.access_epoch = c.access_epoch
+ AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
+ORDER BY rt.depth ASC, rt.created_at ASC, rt.uri ASC
+LIMIT $6
+"#;
+
+/// Batched like counts and viewer like URI lookup across all collected thread nodes.
+#[doc(hidden)]
+pub const BATCH_LIKES_SQL: &str = r#"
+SELECT
+    l.post_uri,
+    COUNT(*)::BIGINT AS like_count,
+    MAX(CASE WHEN l.author_did = $3 THEN l.uri END) AS viewer_like_uri
+FROM circle_likes l
+JOIN circle_records lr
+  ON lr.space_uri = l.space_uri
+ AND lr.uri = l.uri
+ AND lr.deleted_at IS NULL
+ AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+WHERE l.space_uri = $1
+  AND l.post_uri = ANY($2)
+GROUP BY l.post_uri
+"#;
+
+/// Batched active reply counts across all collected thread nodes.
+#[doc(hidden)]
+pub const BATCH_REPLY_COUNTS_SQL: &str = r#"
+SELECT
+    rep.parent_uri,
+    COUNT(*)::BIGINT AS reply_count
+FROM circle_records rep
+WHERE rep.space_uri = $1
+  AND rep.parent_uri = ANY($2)
+  AND rep.collection = ANY($3)
+  AND rep.deleted_at IS NULL
+  AND NOT rep.stale_key
+  AND rep.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+  AND (
+      rep.root_uri IS NULL
+      OR EXISTS (
+          SELECT 1 FROM circle_records root
+          WHERE root.space_uri = $1
+            AND root.uri = ANY(ARRAY[
+                rep.root_uri,
+                CASE
+                    WHEN LEFT(rep.root_uri, LENGTH($1) + 1) = $1 || '/' THEN 'at://' || SUBSTRING(rep.root_uri FROM LENGTH($1) + 2)
+                    WHEN LEFT(rep.root_uri, 5) = 'at://' THEN $1 || '/' || SUBSTRING(rep.root_uri FROM 6)
+                    ELSE rep.root_uri
+                END
+            ])
+            AND root.deleted_at IS NULL
+            AND NOT root.stale_key
+            AND root.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+            AND root.collection = ANY($3)
+      )
+  )
+GROUP BY rep.parent_uri
+"#;
+
+#[derive(Debug, Clone)]
+struct ThreadNodeRow {
+    uri: String,
+    cid: String,
+    author_did: String,
+    record_json: serde_json::Value,
+    indexed_at: DateTime<Utc>,
+    parent_uri: Option<String>,
+    collection: String,
+}
 
 #[derive(Debug, Clone)]
 struct RawThreadNode {
@@ -27,11 +297,37 @@ struct RawThreadNode {
     author_did: String,
     record_json: serde_json::Value,
     indexed_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
     like_count: i64,
     reply_count: i64,
     viewer_like_uri: Option<String>,
     collection: String,
     replies: Vec<RawThreadNode>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct EngagementStats {
+    like_count: i64,
+    reply_count: i64,
+    viewer_like_uri: Option<String>,
+}
+
+/// Returns all URI representations (original, standard `at://`, and Space-scoped `at:space/...`)
+/// for `uri` within `space_uri`, deduplicated.
+fn uri_variants(uri: &str, space_uri: &str) -> Vec<String> {
+    let mut variants = Vec::with_capacity(2);
+    variants.push(uri.to_string());
+    let std_uri = normalize_uri_to_standard_aturi(uri);
+    if std_uri != uri {
+        variants.push(std_uri.clone());
+    }
+    if let Some(rest) = std_uri.strip_prefix("at://") {
+        let space_scoped = format!("{space_uri}/{rest}");
+        if space_scoped != uri && space_scoped != std_uri {
+            variants.push(space_scoped);
+        }
+    }
+    variants
 }
 
 /// `build_post_view` for a thread node. An encrypted-Circle envelope node never carries a
@@ -49,7 +345,7 @@ fn build_thread_post_view(
     reply_count: i64,
     viewer_like_uri: Option<&str>,
     space_uri: &str,
-    author_profile: petrel_api::generated::app::bsky::actor::defs::ProfileViewBasic,
+    author_profile: ProfileViewBasic,
     media_base_url: &url::Url,
 ) -> Result<PostView, AppError> {
     let mut view = build_post_view(
@@ -87,16 +383,29 @@ pub async fn get_post_thread(
     // 1. Verify space exists and active member access
     access::check_member_access(state, space_uri, user_did).await?;
 
-    let circle_row: Option<(String, String, String, Option<bool>)> = sqlx::query_as(
+    // Query 1: Circle metadata + latest key version folded into a single query
+    let circle_row: Option<(String, String, String, Option<bool>, Option<i64>)> = sqlx::query_as(
         r#"
         SELECT
             c.circle_id,
             c.display_name,
             c.authority_did,
-            pref.muted
+            pref.muted,
+            (
+                SELECT k.key_version
+                FROM circle_keys k
+                WHERE k.space_uri = c.space_uri
+                ORDER BY k.key_version DESC
+                LIMIT 1
+            ) AS latest_key_version
         FROM circles c
-        LEFT JOIN circle_preferences pref ON pref.space_uri = c.space_uri AND pref.member_did = $2
-        WHERE c.space_uri = $1 AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids) AND c.app_access_granted = true
+        LEFT JOIN circle_preferences pref
+          ON pref.space_uri = c.space_uri
+         AND pref.member_did = $2
+        WHERE c.space_uri = $1
+          AND c.deleted_at IS NULL
+          AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
+          AND c.app_access_granted = true
         "#,
     )
     .bind(space_uri)
@@ -104,9 +413,12 @@ pub async fn get_post_thread(
     .fetch_optional(&state.db)
     .await?;
 
-    let (circle_id, circle_name, circle_owner, circle_muted) = match circle_row {
+    let (circle_id, circle_name, circle_owner, circle_muted, latest_key_version) = match circle_row
+    {
         None => return Err(AppError::NotFound("Space not found".into())),
-        Some((c_id, name, owner, muted)) => (c_id, name, owner, muted.unwrap_or(false)),
+        Some((c_id, name, owner, muted, key_ver)) => {
+            (c_id, name, owner, muted.unwrap_or(false), key_ver)
+        }
     };
 
     let circle_tid = Tid::parse(&circle_id)
@@ -124,32 +436,25 @@ pub async fn get_post_thread(
         owner: circle_owner_did,
         member_count: None,
         muted: Some(circle_muted),
-        latest_key_version: crate::feed::summary_key_version(&state.db, space_uri).await?,
+        latest_key_version,
         extra_data: None,
     };
 
-    // 2. Fetch target post (must be in same space and authorized)
-    let alt_post_uri = if post_uri.starts_with(SPACE_URI_PREFIX) {
-        normalize_uri_to_standard_aturi(post_uri)
-    } else if let Some(rest) = post_uri.strip_prefix("at://") {
-        format!("{space_uri}/{rest}")
-    } else {
-        post_uri.to_string()
-    };
+    // Query 2: Fetch target post along with root/parent active checks
+    let post_uri_variants = uri_variants(post_uri, space_uri);
 
     let root_row: Option<(
-        String,           // uri
-        String,           // cid
-        String,           // space_uri
-        String,           // author_did
-        serde_json::Value,// record_json
-        DateTime<Utc>,    // indexed_at
-        Option<String>,   // parent_uri
-        Option<String>,   // root_uri
-        i64,              // like_count
-        i64,              // reply_count
-        Option<String>,   // viewer_like_uri
-        String,           // collection
+        String,            // uri
+        String,            // cid
+        String,            // space_uri
+        String,            // author_did
+        serde_json::Value, // record_json
+        DateTime<Utc>,     // indexed_at
+        Option<String>,    // parent_uri
+        Option<String>,    // root_uri
+        String,            // collection
+        bool,              // root_is_active
+        bool,              // parent_is_active
     )> = sqlx::query_as(
         r#"
         SELECT
@@ -161,53 +466,61 @@ pub async fn get_post_thread(
             r.indexed_at,
             r.parent_uri,
             r.root_uri,
-            (SELECT count(*) FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE (l.post_uri = r.uri OR REGEXP_REPLACE(l.post_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') OR l.post_uri = $1 OR l.post_uri = $2) AND l.space_uri = $3) AS like_count,
+            r.collection,
             (
-                SELECT count(*)
-                FROM circle_records rep
-                WHERE (
-                    rep.parent_uri = r.uri
-                    OR REGEXP_REPLACE(rep.parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')
-                    OR rep.parent_uri = $1
-                    OR rep.parent_uri = $2
-                    OR REGEXP_REPLACE(rep.parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE($1, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')
+                r.root_uri IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM circle_records root
+                    WHERE root.space_uri = $2
+                      AND root.uri = ANY(ARRAY[
+                          r.root_uri,
+                          CASE
+                              WHEN LEFT(r.root_uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.root_uri FROM LENGTH($2) + 2)
+                              WHEN LEFT(r.root_uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.root_uri FROM 6)
+                              ELSE r.root_uri
+                          END
+                      ])
+                      AND root.deleted_at IS NULL
+                      AND NOT root.stale_key
+                      AND root.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
                 )
-                  AND rep.space_uri = $3
-                  AND rep.deleted_at IS NULL AND NOT rep.stale_key AND rep.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                  AND (
-                      rep.root_uri IS NULL
-                      OR EXISTS (
-                          SELECT 1 FROM circle_records root
-                          WHERE (root.uri = rep.root_uri OR REGEXP_REPLACE(root.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(rep.root_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1'))
-                            AND root.space_uri = $3
-                            AND root.deleted_at IS NULL AND NOT root.stale_key AND root.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                            AND root.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-                      )
-                  )
-                  AND (
-                      rep.parent_uri IS NULL
-                      OR EXISTS (
-                          SELECT 1 FROM circle_records p
-                          WHERE (p.uri = rep.parent_uri OR REGEXP_REPLACE(p.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(rep.parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1'))
-                            AND p.space_uri = $3
-                            AND p.deleted_at IS NULL AND NOT p.stale_key AND p.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                            AND p.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-                      )
-                  )
-            ) AS reply_count,
-            (SELECT l.uri FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE (l.post_uri = r.uri OR REGEXP_REPLACE(l.post_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') OR l.post_uri = $1 OR l.post_uri = $2) AND l.space_uri = $3 AND l.author_did = $4) AS viewer_like_uri,
-        r.collection
+            ) AS root_is_active,
+            (
+                r.parent_uri IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM circle_records p
+                    WHERE p.space_uri = $2
+                      AND p.uri = ANY(ARRAY[
+                          r.parent_uri,
+                          CASE
+                              WHEN LEFT(r.parent_uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.parent_uri FROM LENGTH($2) + 2)
+                              WHEN LEFT(r.parent_uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.parent_uri FROM 6)
+                              ELSE r.parent_uri
+                          END
+                      ])
+                      AND p.deleted_at IS NULL
+                      AND NOT p.stale_key
+                      AND p.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
+                )
+            ) AS parent_is_active
         FROM circle_records r
-        JOIN circles c ON c.space_uri = r.space_uri AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
-        JOIN circle_member_cache m ON m.space_uri = r.space_uri AND m.member_did = $4 AND m.can_read = true
-        WHERE (r.uri = $1 OR r.uri = $2)
-          AND r.space_uri = $3
+        JOIN circles c
+          ON c.space_uri = r.space_uri
+         AND c.deleted_at IS NULL
+         AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
+        JOIN circle_member_cache m
+          ON m.space_uri = r.space_uri
+         AND m.member_did = $3
+         AND m.can_read = true
+        WHERE r.space_uri = $2
+          AND r.uri = ANY($1)
           AND r.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-          AND r.deleted_at IS NULL AND NOT r.stale_key AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+          AND r.deleted_at IS NULL
+          AND NOT r.stale_key
+          AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
         "#,
     )
-    .bind(post_uri)
-    .bind(&alt_post_uri)
+    .bind(&post_uri_variants)
     .bind(space_uri)
     .bind(user_did)
     .fetch_optional(&state.db)
@@ -216,34 +529,27 @@ pub async fn get_post_thread(
     let root_data = match root_row {
         Some(row) => row,
         None => {
-            let post_exists: Option<(Option<DateTime<Utc>>, Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT deleted_at, parent_uri, root_uri FROM circle_records WHERE (uri = $1 OR uri = $2) AND space_uri = $3 AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
-            )
-            .bind(post_uri)
-            .bind(&alt_post_uri)
-            .bind(space_uri)
-            .fetch_optional(&state.db)
-            .await?;
+            let post_exists: Option<(Option<DateTime<Utc>>, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT deleted_at, parent_uri, root_uri FROM circle_records WHERE space_uri = $2 AND uri = ANY($1) AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
+                )
+                .bind(&post_uri_variants)
+                .bind(space_uri)
+                .fetch_optional(&state.db)
+                .await?;
 
             if let Some((Some(_), parent_u, root_u)) = post_exists {
-                let has_active_context = if let Some(ref p_u) = parent_u {
-                    let parent_active: Option<(i32,)> = sqlx::query_as(
-                        "SELECT 1 FROM circle_records WHERE (uri = $1 OR uri = CASE WHEN $1 LIKE 'at:space/%' THEN 'at://' || SUBSTRING($1 FROM '^at:space/[^/]+/(.*)$') ELSE $1 END) AND space_uri = $2 AND deleted_at IS NULL AND NOT stale_key AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
+                let context_uri = parent_u.or(root_u);
+                let has_active_context = if let Some(ref ctx_u) = context_uri {
+                    let ctx_variants = uri_variants(ctx_u, space_uri);
+                    let active: Option<(i32,)> = sqlx::query_as(
+                        "SELECT 1 FROM circle_records WHERE space_uri = $2 AND uri = ANY($1) AND deleted_at IS NULL AND NOT stale_key AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
                     )
-                    .bind(p_u)
+                    .bind(&ctx_variants)
                     .bind(space_uri)
                     .fetch_optional(&state.db)
                     .await?;
-                    parent_active.is_some()
-                } else if let Some(ref r_u) = root_u {
-                    let root_active: Option<(i32,)> = sqlx::query_as(
-                        "SELECT 1 FROM circle_records WHERE (uri = $1 OR uri = CASE WHEN $1 LIKE 'at:space/%' THEN 'at://' || SUBSTRING($1 FROM '^at:space/[^/]+/(.*)$') ELSE $1 END) AND space_uri = $2 AND deleted_at IS NULL AND NOT stale_key AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
-                    )
-                    .bind(r_u)
-                    .bind(space_uri)
-                    .fetch_optional(&state.db)
-                    .await?;
-                    root_active.is_some()
+                    active.is_some()
                 } else {
                     false
                 };
@@ -258,188 +564,149 @@ pub async fn get_post_thread(
             ));
         }
     };
+
     // `includeEncrypted` absent/false omits encrypted nodes. The validator keeps envelopes
     // and plaintext posts in separate Space types (an encrypted Space holds only
     // envelopes, a plaintext Space none), so an envelope anchor means every node of this
     // thread is encrypted: omit the thread as not found; plaintext threads are unaffected.
-    if !include_encrypted && root_data.11 == crate::feed::ENCRYPTED_POST_COLLECTION {
+    if !include_encrypted && root_data.8 == crate::feed::ENCRYPTED_POST_COLLECTION {
         return Err(AppError::NotFound(
             "Post record not found in this Space".into(),
         ));
     }
+
     // If the requested post is a reply, verify that its root and parent posts exist and are not deleted
-    if let Some(ref r_uri) = root_data.7 {
-        let root_active: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM circle_records WHERE (uri = $1 OR uri = CASE WHEN $1 LIKE 'at:space/%' THEN 'at://' || SUBSTRING($1 FROM '^at:space/[^/]+/(.*)$') ELSE $1 END) AND space_uri = $2 AND deleted_at IS NULL AND NOT stale_key AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
-        )
-        .bind(r_uri)
-        .bind(space_uri)
-        .fetch_optional(&state.db)
-        .await?;
-        if root_active.is_none() {
-            return Err(AppError::NotFound(
-                "Root post was deleted or does not exist".into(),
-            ));
-        }
+    if !root_data.9 {
+        return Err(AppError::NotFound(
+            "Root post was deleted or does not exist".into(),
+        ));
     }
-    if let Some(ref p_uri) = root_data.6 {
-        let parent_active: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM circle_records WHERE (uri = $1 OR uri = CASE WHEN $1 LIKE 'at:space/%' THEN 'at://' || SUBSTRING($1 FROM '^at:space/[^/]+/(.*)$') ELSE $1 END) AND space_uri = $2 AND deleted_at IS NULL AND NOT stale_key AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')",
-        )
-        .bind(p_uri)
-        .bind(space_uri)
-        .fetch_optional(&state.db)
-        .await?;
-        if parent_active.is_none() {
-            return Err(AppError::NotFound(
-                "Parent post was deleted or does not exist".into(),
-            ));
-        }
+    if !root_data.10 {
+        return Err(AppError::NotFound(
+            "Parent post was deleted or does not exist".into(),
+        ));
     }
+
+    let allowed_collections: Vec<&str> = if include_encrypted {
+        vec!["app.bsky.feed.post", crate::feed::ENCRYPTED_POST_COLLECTION]
+    } else {
+        vec!["app.bsky.feed.post"]
+    };
 
     let mut remaining_budget: usize = MAX_THREAD_NODES.saturating_sub(1);
     let db_root_uri = root_data.0.clone();
 
-    // 3. Walk parent_uri chain upwards up to parent_height
-    let mut ancestors: Vec<(
-        String,
-        String,
-        String,
-        String,
-        serde_json::Value,
-        DateTime<Utc>,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-        Option<String>,
-        String,
-    )> = Vec::new();
-
-    let mut current_parent_uri = root_data.6.clone();
+    // Query 3: Walk parent_uri chain upwards in a single bounded recursive CTE
+    let max_ancestors = parent_height.min(remaining_budget);
+    let mut ancestors: Vec<ThreadNodeRow> = Vec::new();
     let mut terminal_not_found: Option<String> = None;
 
-    while let Some(p_uri) = current_parent_uri {
-        if ancestors.len() >= parent_height || remaining_budget == 0 {
-            break;
-        }
+    if max_ancestors > 0 {
+        if let Some(ref immediate_parent_uri) = root_data.6 {
+            let initial_parent_variants = uri_variants(immediate_parent_uri, space_uri);
+            let initial_visited = uri_variants(&db_root_uri, space_uri);
 
-        let alt_p_uri = if p_uri.starts_with(SPACE_URI_PREFIX) {
-            normalize_uri_to_standard_aturi(&p_uri)
-        } else if let Some(rest) = p_uri.strip_prefix("at://") {
-            format!("{space_uri}/{rest}")
-        } else {
-            p_uri.clone()
-        };
+            let ancestor_rows: Vec<(
+                String,            // uri
+                String,            // cid
+                String,            // space_uri
+                String,            // author_did
+                serde_json::Value, // record_json
+                DateTime<Utc>,     // indexed_at
+                Option<String>,    // parent_uri
+                Option<String>,    // root_uri
+                String,            // collection
+            )> = sqlx::query_as(ANCESTORS_CTE_SQL)
+                .bind(&initial_parent_variants)
+                .bind(space_uri)
+                .bind(user_did)
+                .bind(&allowed_collections)
+                .bind(max_ancestors as i64)
+                .bind(&initial_visited)
+                .fetch_all(&state.db)
+                .await?;
 
-        let p_row: Option<(
-            String,           // uri
-            String,           // cid
-            String,           // space_uri
-            String,           // author_did
-            serde_json::Value,// record_json
-            DateTime<Utc>,    // indexed_at
-            Option<String>,   // parent_uri
-            Option<String>,   // root_uri
-            i64,              // like_count
-            i64,              // reply_count
-            Option<String>,   // viewer_like_uri
-            String,           // collection
-        )> = sqlx::query_as(
-            r#"
-            SELECT
-                r.uri,
-                r.cid,
-                r.space_uri,
-                r.author_did,
-                r.record_json,
-                r.indexed_at,
-                r.parent_uri,
-                r.root_uri,
-                (SELECT count(*) FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE (l.post_uri = r.uri OR REGEXP_REPLACE(l.post_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') OR l.post_uri = $1 OR l.post_uri = $2) AND l.space_uri = $3) AS like_count,
-                (
-                    SELECT count(*)
-                    FROM circle_records rep
-                    WHERE (
-                        rep.parent_uri = r.uri
-                        OR REGEXP_REPLACE(rep.parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')
-                        OR rep.parent_uri = $1
-                        OR rep.parent_uri = $2
-                        OR REGEXP_REPLACE(rep.parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE($1, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')
-                    )
-                      AND rep.space_uri = $3
-                      AND rep.deleted_at IS NULL AND NOT rep.stale_key AND rep.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                      AND (
-                          rep.root_uri IS NULL
-                          OR EXISTS (
-                              SELECT 1 FROM circle_records root
-                              WHERE (root.uri = rep.root_uri OR REGEXP_REPLACE(root.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(rep.root_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1'))
-                                AND root.space_uri = $3
-                                AND root.deleted_at IS NULL AND NOT root.stale_key AND root.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                                AND root.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-                          )
-                      )
-                      AND (
-                          rep.parent_uri IS NULL
-                          OR EXISTS (
-                              SELECT 1 FROM circle_records p
-                              WHERE (p.uri = rep.parent_uri OR REGEXP_REPLACE(p.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(rep.parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1'))
-                                AND p.space_uri = $3
-                                AND p.deleted_at IS NULL AND NOT p.stale_key AND p.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-                                AND p.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-                          )
-                      )
-                ) AS reply_count,
-                (SELECT l.uri FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE (l.post_uri = r.uri OR REGEXP_REPLACE(l.post_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') OR l.post_uri = $1 OR l.post_uri = $2) AND l.space_uri = $3 AND l.author_did = $4) AS viewer_like_uri,
-            r.collection
-            FROM circle_records r
-            JOIN circles c ON c.space_uri = r.space_uri AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
-            JOIN circle_member_cache m ON m.space_uri = r.space_uri AND m.member_did = $4 AND m.can_read = true
-            WHERE (r.uri = $1 OR r.uri = $2)
-              AND r.space_uri = $3
-              AND r.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-              AND r.deleted_at IS NULL AND NOT r.stale_key AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-            "#,
-        )
-        .bind(&p_uri)
-        .bind(&alt_p_uri)
-        .bind(space_uri)
-        .bind(user_did)
-        .fetch_optional(&state.db)
-        .await?;
-
-        match p_row {
-            Some(row) => {
-                remaining_budget = remaining_budget.saturating_sub(1);
-                current_parent_uri = row.6.clone();
-                ancestors.push(row);
+            ancestors.reserve(ancestor_rows.len());
+            for row in ancestor_rows {
+                ancestors.push(ThreadNodeRow {
+                    uri: row.0,
+                    cid: row.1,
+                    author_did: row.3,
+                    record_json: row.4,
+                    indexed_at: row.5,
+                    parent_uri: row.6,
+                    collection: row.8,
+                });
             }
-            None => {
-                terminal_not_found = Some(p_uri);
-                break;
+
+            remaining_budget = remaining_budget.saturating_sub(ancestors.len());
+
+            if ancestors.len() < max_ancestors {
+                let mut visited_std: HashSet<String> = HashSet::with_capacity(ancestors.len() + 1);
+                visited_std.insert(normalize_uri_to_standard_aturi(&db_root_uri));
+                for anc in &ancestors {
+                    visited_std.insert(normalize_uri_to_standard_aturi(&anc.uri));
+                }
+
+                let next_parent_uri = ancestors
+                    .last()
+                    .map(|a| a.parent_uri.as_deref())
+                    .unwrap_or(Some(immediate_parent_uri.as_str()));
+
+                if let Some(p_uri) = next_parent_uri {
+                    // Only mark as NotFoundPost when termination wasn't caused by a cycle.
+                    if !visited_std.contains(&normalize_uri_to_standard_aturi(p_uri)) {
+                        terminal_not_found = Some(p_uri.to_string());
+                    }
+                }
             }
         }
     }
 
-    // 4. Build replies recursively downwards
-    let mut remaining_budget_ref = remaining_budget;
-    let raw_replies = fetch_thread_replies_set_based(
+    // Query 4: Fetch reply subtree in a single bounded recursive CTE
+    let reply_rows = if depth > 0 && remaining_budget > 0 {
+        fetch_thread_replies_cte(
+            &state.db,
+            user_did,
+            &db_root_uri,
+            space_uri,
+            &allowed_collections,
+            depth,
+            remaining_budget,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    // Queries 5 & 6: Batched engagement lookups across all collected thread nodes
+    let mut node_uris: Vec<&str> = Vec::with_capacity(1 + ancestors.len() + reply_rows.len());
+    node_uris.push(&db_root_uri);
+    for anc in &ancestors {
+        node_uris.push(&anc.uri);
+    }
+    for rep in &reply_rows {
+        node_uris.push(&rep.uri);
+    }
+
+    let engagement = fetch_batched_engagement(
         &state.db,
-        user_did,
-        &db_root_uri,
         space_uri,
-        depth,
-        &mut remaining_budget_ref,
+        user_did,
+        &allowed_collections,
+        &node_uris,
     )
     .await?;
 
+    let raw_replies = assemble_reply_tree(reply_rows, &engagement);
+
     // 5. Collect all DIDs across root, ancestors, and replies for deduplicated bounded hydration
-    let mut all_dids = std::collections::HashSet::new();
+    let mut all_dids = HashSet::new();
     all_dids.insert(root_data.3.clone());
     for anc in &ancestors {
-        all_dids.insert(anc.3.clone());
+        all_dids.insert(anc.author_did.clone());
     }
-    fn collect_reply_dids(nodes: &[RawThreadNode], dids: &mut std::collections::HashSet<String>) {
+    fn collect_reply_dids(nodes: &[RawThreadNode], dids: &mut HashSet<String>) {
         for node in nodes {
             dids.insert(node.author_did.clone());
             collect_reply_dids(&node.replies, dids);
@@ -456,16 +723,19 @@ pub async fn get_post_thread(
         .cloned()
         .unwrap_or_else(|| ProfileHydrator::unavailable_profile(&root_data.3));
 
+    let root_std_uri = normalize_uri_to_standard_aturi(&root_data.0);
+    let root_eng = engagement.get(&root_std_uri);
+
     let root_post_view = build_thread_post_view(
-        &root_data.11,
+        &root_data.8,
         &root_data.0,
         &root_data.1,
         &root_data.3,
         &root_data.4,
         root_data.5,
-        root_data.8,
-        root_data.9,
-        root_data.10.as_deref(),
+        root_eng.map(|e| e.like_count).unwrap_or(0),
+        root_eng.map(|e| e.reply_count).unwrap_or(0),
+        root_eng.and_then(|e| e.viewer_like_uri.as_deref()),
         space_uri,
         root_profile,
         &state.config.circle_media_base_url,
@@ -487,20 +757,23 @@ pub async fn get_post_thread(
 
     for anc in ancestors.iter().rev() {
         let anc_profile = profiles
-            .get(&anc.3)
+            .get(&anc.author_did)
             .cloned()
-            .unwrap_or_else(|| ProfileHydrator::unavailable_profile(&anc.3));
+            .unwrap_or_else(|| ProfileHydrator::unavailable_profile(&anc.author_did));
+
+        let anc_std_uri = normalize_uri_to_standard_aturi(&anc.uri);
+        let anc_eng = engagement.get(&anc_std_uri);
 
         let anc_post_view = build_thread_post_view(
-            &anc.11,
-            &anc.0,
-            &anc.1,
-            &anc.3,
-            &anc.4,
-            anc.5,
-            anc.8,
-            anc.9,
-            anc.10.as_deref(),
+            &anc.collection,
+            &anc.uri,
+            &anc.cid,
+            &anc.author_did,
+            &anc.record_json,
+            anc.indexed_at,
+            anc_eng.map(|e| e.like_count).unwrap_or(0),
+            anc_eng.map(|e| e.reply_count).unwrap_or(0),
+            anc_eng.and_then(|e| e.viewer_like_uri.as_deref()),
             space_uri,
             anc_profile,
             &state.config.circle_media_base_url,
@@ -519,7 +792,7 @@ pub async fn get_post_thread(
 
     fn assemble_replies(
         nodes: Vec<RawThreadNode>,
-        profiles: &std::collections::HashMap<String, ProfileViewBasic>,
+        profiles: &HashMap<String, ProfileViewBasic>,
         space_uri: &str,
         media_base_url: &url::Url,
     ) -> Result<Vec<ThreadViewPostReplies>, AppError> {
@@ -597,224 +870,207 @@ pub async fn get_post_thread(
     })
 }
 
-#[allow(clippy::type_complexity)]
-async fn fetch_replies_batch(
-    pool: &PgPool,
-    parent_uris: &[String],
-    space_uri: &str,
-    user_did: &str,
-    budget: usize,
-) -> Result<
-    Vec<(
-        String,
-        String,
-        String,
-        String,
-        serde_json::Value,
-        DateTime<Utc>,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-        Option<String>,
-        String,
-    )>,
-    AppError,
-> {
-    if parent_uris.is_empty() || budget == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut all_match_uris = Vec::new();
-    for p in parent_uris {
-        all_match_uris.push(p.clone());
-        if p.starts_with(SPACE_URI_PREFIX) {
-            all_match_uris.push(normalize_uri_to_standard_aturi(p));
-        } else if let Some(rest) = p.strip_prefix("at://") {
-            all_match_uris.push(format!("{space_uri}/{rest}"));
-        }
-    }
-
-    // Normalize context and count replies once per batch. Repeating the
-    // nested context lookup for each of 500 rows can outlive the access TTL.
-    let rows = sqlx::query_as(
-        r#"
-        WITH active_context AS MATERIALIZED (
-            SELECT uri, collection,
-                REGEXP_REPLACE(uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') AS canonical_uri,
-                REGEXP_REPLACE(parent_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') AS canonical_parent,
-                REGEXP_REPLACE(root_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') AS canonical_root
-            FROM circle_records
-            WHERE space_uri = $2 AND deleted_at IS NULL AND NOT stale_key
-              AND author_did NOT IN (SELECT did FROM circle_inactive_dids)
-        ), reply_counts AS (
-            SELECT rep.canonical_parent, count(*) AS count
-            FROM active_context rep
-            WHERE (rep.canonical_root IS NULL OR EXISTS (
-                SELECT 1 FROM active_context root
-                WHERE root.canonical_uri = rep.canonical_root
-                  AND root.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-            )) AND (rep.canonical_parent IS NULL OR EXISTS (
-                SELECT 1 FROM active_context parent
-                WHERE parent.canonical_uri = rep.canonical_parent
-                  AND parent.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-            ))
-            GROUP BY rep.canonical_parent
-        )
-        SELECT
-            r.uri,
-            r.cid,
-            r.space_uri,
-            r.author_did,
-            r.record_json,
-            r.indexed_at,
-            r.parent_uri,
-            r.root_uri,
-            (SELECT count(*) FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE (l.post_uri = r.uri OR REGEXP_REPLACE(l.post_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')) AND l.space_uri = r.space_uri) AS like_count,
-            COALESCE(reply_counts.count, 0) AS reply_count,
-            (SELECT l.uri FROM circle_likes l JOIN circle_records lr ON lr.uri = l.uri AND lr.deleted_at IS NULL AND lr.author_did NOT IN (SELECT did FROM circle_inactive_dids) WHERE (l.post_uri = r.uri OR REGEXP_REPLACE(l.post_uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1') = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')) AND l.space_uri = r.space_uri AND l.author_did = $3) AS viewer_like_uri,
-        r.collection
-        FROM circle_records r
-        LEFT JOIN reply_counts ON reply_counts.canonical_parent = REGEXP_REPLACE(r.uri, '^.*(did:[^/]+/(?:app\.bsky\.|blue\.catbird\.circle\.post/).*)$', 'at://\1')
-        JOIN circles c ON c.space_uri = r.space_uri AND c.deleted_at IS NULL AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids) AND c.app_access_granted = true
-        JOIN circle_member_cache m ON m.space_uri = r.space_uri AND m.member_did = $3 AND m.can_read = true
-        JOIN circle_member_cache_meta meta ON meta.space_uri = r.space_uri AND meta.app_access_granted = true AND meta.access_epoch = c.access_epoch AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
-        WHERE r.parent_uri = ANY($1)
-          AND r.space_uri = $2
-          AND r.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
-          AND r.deleted_at IS NULL AND NOT r.stale_key AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-        ORDER BY r.created_at ASC, r.uri ASC
-        LIMIT $4
-        "#,
-    )
-    .bind(&all_match_uris)
-    .bind(space_uri)
-    .bind(user_did)
-    .bind(budget as i64)
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows)
+#[derive(Debug, Clone)]
+struct ReplyRow {
+    uri: String,
+    cid: String,
+    author_did: String,
+    record_json: serde_json::Value,
+    indexed_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+    parent_uri: Option<String>,
+    collection: String,
+    depth: usize,
 }
 
-async fn fetch_thread_replies_set_based(
+#[allow(clippy::type_complexity)]
+async fn fetch_thread_replies_cte(
     pool: &PgPool,
     user_did: &str,
-    root_parent_uri: &str,
+    root_uri: &str,
     space_uri: &str,
+    allowed_collections: &[&str],
     max_depth: usize,
-    budget: &mut usize,
-) -> Result<Vec<RawThreadNode>, AppError> {
-    if max_depth == 0 || *budget == 0 {
+    budget: usize,
+) -> Result<Vec<ReplyRow>, AppError> {
+    if max_depth == 0 || budget == 0 {
         return Ok(Vec::new());
     }
 
-    let mut current_level_parents = vec![root_parent_uri.to_string()];
-    let mut levels: Vec<Vec<(String, RawThreadNode)>> = Vec::new();
+    let root_variants = uri_variants(root_uri, space_uri);
 
-    let mut current_depth = 0;
-    while current_depth < max_depth && *budget > 0 && !current_level_parents.is_empty() {
-        let rows =
-            fetch_replies_batch(pool, &current_level_parents, space_uri, user_did, *budget).await?;
-        if rows.is_empty() {
-            break;
+    let rows: Vec<(
+        String,            // uri
+        String,            // cid
+        String,            // space_uri
+        String,            // author_did
+        serde_json::Value, // record_json
+        DateTime<Utc>,     // indexed_at
+        DateTime<Utc>,     // created_at
+        Option<String>,    // parent_uri
+        Option<String>,    // root_uri
+        String,            // collection
+        i32,               // depth
+    )> = sqlx::query_as(REPLIES_CTE_SQL)
+        .bind(&root_variants)
+        .bind(space_uri)
+        .bind(user_did)
+        .bind(allowed_collections)
+        .bind(max_depth as i32)
+        .bind(budget as i64)
+        .fetch_all(pool)
+        .await?;
+
+    let mut seen_uris = HashSet::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if seen_uris.insert(row.0.clone()) {
+            out.push(ReplyRow {
+                uri: row.0,
+                cid: row.1,
+                author_did: row.3,
+                record_json: row.4,
+                indexed_at: row.5,
+                created_at: row.6,
+                parent_uri: row.7,
+                collection: row.9,
+                depth: row.10.max(1) as usize,
+            });
         }
-
-        let count = rows.len();
-        *budget = budget.saturating_sub(count);
-
-        let mut next_level_parents = Vec::new();
-        let mut level_nodes = Vec::with_capacity(count);
-
-        for row in rows {
-            let parent_key = row.6.clone().unwrap_or_default();
-            let uri = row.0.clone();
-            next_level_parents.push(uri);
-            level_nodes.push((
-                parent_key,
-                RawThreadNode {
-                    uri: row.0,
-                    cid: row.1,
-                    author_did: row.3,
-                    record_json: row.4,
-                    indexed_at: row.5,
-                    like_count: row.8,
-                    reply_count: row.9,
-                    viewer_like_uri: row.10,
-                    collection: row.11,
-                    replies: Vec::new(),
-                },
-            ));
-        }
-
-        levels.push(level_nodes);
-        current_level_parents = next_level_parents;
-        current_depth += 1;
     }
 
-    if levels.is_empty() {
-        return Ok(Vec::new());
+    Ok(out)
+}
+
+async fn fetch_batched_engagement(
+    pool: &PgPool,
+    space_uri: &str,
+    user_did: &str,
+    allowed_collections: &[&str],
+    node_uris: &[&str],
+) -> Result<HashMap<String, EngagementStats>, AppError> {
+    if node_uris.is_empty() {
+        return Ok(HashMap::new());
     }
 
-    // Iteratively attach children to parents from deepest level up
+    let mut variant_set = HashSet::with_capacity(node_uris.len() * 2);
+    let mut all_variants = Vec::with_capacity(node_uris.len() * 2);
+    for uri in node_uris {
+        for v in uri_variants(uri, space_uri) {
+            if variant_set.insert(v.clone()) {
+                all_variants.push(v);
+            }
+        }
+    }
+
+    let mut stats: HashMap<String, EngagementStats> = HashMap::with_capacity(node_uris.len());
+
+    // Query 5: Batched like counts and viewer like URI
+    let like_rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(BATCH_LIKES_SQL)
+        .bind(space_uri)
+        .bind(&all_variants)
+        .bind(user_did)
+        .fetch_all(pool)
+        .await?;
+
+    for (post_uri, like_count, viewer_like_uri) in like_rows {
+        let std_uri = normalize_uri_to_standard_aturi(&post_uri);
+        let entry = stats.entry(std_uri).or_default();
+        entry.like_count += like_count;
+        if entry.viewer_like_uri.is_none() {
+            entry.viewer_like_uri = viewer_like_uri;
+        }
+    }
+
+    // Query 6: Batched reply counts
+    let reply_count_rows: Vec<(String, i64)> = sqlx::query_as(BATCH_REPLY_COUNTS_SQL)
+        .bind(space_uri)
+        .bind(&all_variants)
+        .bind(allowed_collections)
+        .fetch_all(pool)
+        .await?;
+
+    for (parent_uri, reply_count) in reply_count_rows {
+        let std_uri = normalize_uri_to_standard_aturi(&parent_uri);
+        let entry = stats.entry(std_uri).or_default();
+        entry.reply_count += reply_count;
+    }
+
+    Ok(stats)
+}
+
+fn assemble_reply_tree(
+    rows: Vec<ReplyRow>,
+    engagement: &HashMap<String, EngagementStats>,
+) -> Vec<RawThreadNode> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+
+    let max_depth = rows.iter().map(|r| r.depth).max().unwrap_or(0);
+    let mut levels: Vec<Vec<(String, RawThreadNode)>> = vec![Vec::new(); max_depth];
+
+    for row in rows {
+        let std_uri = normalize_uri_to_standard_aturi(&row.uri);
+        let eng = engagement.get(&std_uri);
+        let parent_std = row
+            .parent_uri
+            .as_deref()
+            .map(normalize_uri_to_standard_aturi)
+            .unwrap_or_default();
+
+        let node = RawThreadNode {
+            uri: row.uri,
+            cid: row.cid,
+            author_did: row.author_did,
+            record_json: row.record_json,
+            indexed_at: row.indexed_at,
+            created_at: row.created_at,
+            like_count: eng.map(|e| e.like_count).unwrap_or(0),
+            reply_count: eng.map(|e| e.reply_count).unwrap_or(0),
+            viewer_like_uri: eng.and_then(|e| e.viewer_like_uri.clone()),
+            collection: row.collection,
+            replies: Vec::new(),
+        };
+
+        if let Some(level) = levels.get_mut(row.depth - 1) {
+            level.push((parent_std, node));
+        }
+    }
+
+    // Attach children to parents from deepest level up, preserving deterministic
+    // sibling ordering (created_at ASC, uri ASC).
     for d in (1..levels.len()).rev() {
         let child_level = std::mem::take(&mut levels[d]);
-        let mut children_by_parent: std::collections::HashMap<String, Vec<RawThreadNode>> =
-            std::collections::HashMap::new();
-        for (parent_uri, node) in child_level {
-            let normalized_parent = if parent_uri.starts_with(SPACE_URI_PREFIX) {
-                normalize_uri_to_standard_aturi(&parent_uri)
-            } else {
-                parent_uri.clone()
-            };
-            children_by_parent
-                .entry(parent_uri.clone())
-                .or_default()
-                .push(node.clone());
-            if normalized_parent != parent_uri {
-                children_by_parent
-                    .entry(normalized_parent)
-                    .or_default()
-                    .push(node);
-            }
+        let mut children_by_parent: HashMap<String, Vec<RawThreadNode>> = HashMap::new();
+        for (parent_std, node) in child_level {
+            children_by_parent.entry(parent_std).or_default().push(node);
         }
 
-        for (_parent_key, parent_node) in &mut levels[d - 1] {
-            let p_uri = &parent_node.uri;
-            let norm_p_uri = normalize_uri_to_standard_aturi(p_uri);
-            let mut matched_children: Vec<RawThreadNode> = Vec::new();
-            let mut seen_uris = std::collections::HashSet::new();
-
-            let mut candidates = Vec::new();
-            if let Some(c) = children_by_parent.remove(p_uri) {
-                candidates.extend(c);
+        for (_parent_std, parent_node) in &mut levels[d - 1] {
+            let p_std = normalize_uri_to_standard_aturi(&parent_node.uri);
+            if let Some(mut children) = children_by_parent.remove(&p_std) {
+                children.sort_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.uri.cmp(&b.uri))
+                });
+                parent_node.replies.extend(children);
             }
-            if let Some(c) = children_by_parent.remove(&norm_p_uri) {
-                candidates.extend(c);
-            }
-            if let Some(rest) = p_uri.strip_prefix("at://") {
-                let space_scoped = format!("{space_uri}/{rest}");
-                if let Some(c) = children_by_parent.remove(&space_scoped) {
-                    candidates.extend(c);
-                }
-            }
-
-            for child in candidates {
-                if seen_uris.insert(child.uri.clone()) {
-                    matched_children.push(child);
-                }
-            }
-
-            matched_children.sort_by(|a, b| {
-                a.indexed_at
-                    .cmp(&b.indexed_at)
-                    .then_with(|| a.uri.cmp(&b.uri))
-            });
-            parent_node.replies.extend(matched_children);
         }
     }
 
-    let top_level = levels.into_iter().next().unwrap_or_default();
-    let result = top_level.into_iter().map(|(_, node)| node).collect();
-    Ok(result)
+    let mut top_level: Vec<RawThreadNode> = levels
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, node)| node)
+        .collect();
+    top_level.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.uri.cmp(&b.uri))
+    });
+    top_level
 }
