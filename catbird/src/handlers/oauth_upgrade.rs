@@ -128,12 +128,16 @@ pub fn map_upgrade_error(err: UpgradeError) -> AppError {
             AppError::Unauthorized("Old session is inactive or logged out".into())
         }
         UpgradeError::Redis(e) => {
+            let safe_err = crate::error::sanitize_error_message(&e.to_string());
             tracing::error!(
                 category = "redis",
-                error = %e,
+                error = %safe_err,
                 "Redis operation failed during OAuth upgrade"
             );
-            AppError::Internal("OAuth upgrade operation failed".into())
+            AppError::service_unavailable_with_retry(
+                "OAuth upgrade service is temporarily unavailable. Please retry.",
+                crate::error::DEFAULT_RETRY_AFTER_SECONDS,
+            )
         }
         UpgradeError::Serialization(e) => {
             tracing::error!(
@@ -334,7 +338,7 @@ pub async fn upgrade_start(
     // and the PAR's scope comes from the client metadata rather than from
     // `AuthorizeOptions`, so the request is built per call. See
     // `services::oauth_authorize`.
-    let auth_url = match crate::services::oauth_authorize::start_auth_with_raw_scopes(
+    let auth_url = match crate::services::oauth_authorize::start_auth_with_raw_scopes_checked(
         oauth_client,
         &auth_identifier,
         &parsed_scopes,
@@ -346,22 +350,25 @@ pub async fn upgrade_start(
     {
         Ok(auth_url) => auth_url,
         Err(err) => {
+            let safe_err = crate::error::sanitize_error_message(&err.to_string());
             tracing::error!(
                 category = "oauth",
-                error = %err,
+                error = %safe_err,
                 "OAuth authorization initiation failed during OAuth upgrade"
             );
             if let Err(cleanup_err) = upgrade_service.cancel_or_deny_flow(&flow_state).await {
+                let safe_cleanup = crate::error::sanitize_error_message(&cleanup_err.to_string());
                 tracing::error!(
                     category = "cleanup",
-                    error = %cleanup_err,
+                    error = %safe_cleanup,
                     "OAuth upgrade flow cleanup failed after authorization initiation failure"
                 );
-                return Err(AppError::AuthTemporarilyUnavailable(
-                    "OAuth authorization is temporarily unavailable; please retry".into(),
+                return Err(AppError::service_unavailable_with_retry(
+                    "OAuth authorization is temporarily unavailable; please retry",
+                    crate::error::DEFAULT_RETRY_AFTER_SECONDS,
                 ));
             }
-            return Err(AppError::OAuth("Authorization initiation failed".into()));
+            return Err(crate::handlers::atproto::map_oauth_start_error(err));
         }
     };
 
@@ -698,21 +705,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_map_upgrade_error_redis_failure() {
+    #[tokio::test]
+    async fn test_map_upgrade_error_redis_failure() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
         let redis_err = redis::RedisError::from((
             redis::ErrorKind::ResponseError,
             "connection timed out to redis://sensitive-auth@host:6379",
         ));
         let app_err = map_upgrade_error(UpgradeError::Redis(redis_err));
-        match app_err {
-            AppError::Internal(msg) => {
-                assert_eq!(msg, "OAuth upgrade operation failed");
-                assert!(!msg.contains("redis://"));
-                assert!(!msg.contains("sensitive-auth"));
+        match &app_err {
+            AppError::ServiceUnavailableWithRetry {
+                message,
+                retry_after,
+            } => {
+                assert_eq!(*retry_after, crate::error::DEFAULT_RETRY_AFTER_SECONDS);
+                assert!(!message.contains("redis://"));
+                assert!(!message.contains("sensitive-auth"));
             }
-            other => panic!("Expected AppError::Internal, got {:?}", other),
+            other => panic!(
+                "Expected AppError::ServiceUnavailableWithRetry, got {:?}",
+                other
+            ),
         }
+
+        let resp = app_err.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], "TemporarilyUnavailable");
+        assert!(!body_str.contains("redis://"));
+        assert!(!body_str.contains("sensitive-auth"));
     }
 
     #[test]

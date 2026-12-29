@@ -46,11 +46,6 @@ impl<'a> Reader<'a> {
         u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
-    fn u24(&mut self) -> usize {
-        let bytes = self.take(3);
-        (bytes[0] as usize) << 16 | (bytes[1] as usize) << 8 | bytes[2] as usize
-    }
-
     fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
