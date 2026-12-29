@@ -143,6 +143,7 @@ pub fn extract_session_id_from_headers(
     ))
 }
 
+#[cfg(test)]
 fn extract_session_id(req: &Request<Body>) -> Result<String, AppError> {
     extract_session_id_from_headers(req.headers())
 }

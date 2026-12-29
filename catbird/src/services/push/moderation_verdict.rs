@@ -867,6 +867,7 @@ struct ActorFilterEvidence {
     refresh_at: Option<i64>,
 }
 
+#[cfg(test)]
 fn actor_filter_evidence_from_profile(
     profile: &Value,
     actor_did: &str,

@@ -16,6 +16,10 @@ use super::{
 pub struct PushDecisionEngine;
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Short-lived per-notification disposition; boxing adds heap allocation on delivery"
+)]
 pub enum QueueDisposition {
     Drop(&'static str),
     /// Readiness may recover; retry under the normal queue age/lease limits.

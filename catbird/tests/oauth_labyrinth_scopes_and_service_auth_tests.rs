@@ -342,10 +342,10 @@ async fn par_requests_exact_partridge_space_scopes_and_old_scope_sessions_must_u
     let dpop_jwk = petrel_fixture::dpop_key();
     let session = |session_id: &str, scopes: &[String]| ClientSessionData {
         account_did: did.clone(),
-        session_id: session_id.to_string().into(),
+        session_id: session_id.to_string(),
         host_url: url::Url::parse(origin.as_str()).unwrap().to_owned(),
-        authserver_url: origin.clone().into(),
-        authserver_token_endpoint: format!("{origin}/oauth/token").into(),
+        authserver_url: origin.clone(),
+        authserver_token_endpoint: format!("{origin}/oauth/token"),
         authserver_revocation_endpoint: None,
         scopes: ScopeSet::parse(&scopes.join(" ")).unwrap(),
         dpop_data: DpopClientData {
@@ -354,10 +354,10 @@ async fn par_requests_exact_partridge_space_scopes_and_old_scope_sessions_must_u
             dpop_host_nonce: "".into(),
         },
         token_set: TokenSet {
-            iss: origin.clone().into(),
+            iss: origin.clone(),
             sub: did.clone(),
-            aud: origin.clone().into(),
-            scope: Some(scopes.join(" ").into()),
+            aud: origin.clone(),
+            scope: Some(scopes.join(" ")),
             refresh_token: Some("ref".into()),
             access_token: "acc".into(),
             token_type: OAuthTokenType::DPoP,

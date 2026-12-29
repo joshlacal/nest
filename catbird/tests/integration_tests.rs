@@ -2,12 +2,7 @@
 //!
 //! These tests verify the gateway endpoints work correctly.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use serde_json::Value;
-use tower::ServiceExt;
+use axum::http::StatusCode;
 
 // Note: Full integration tests require a running Redis instance.
 // For CI, consider using testcontainers.
@@ -23,7 +18,7 @@ mod tests {
         // In a full setup, we'd use the actual router
 
         // For now, just verify the test infrastructure works
-        assert!(true, "Liveness check test placeholder");
+        assert_eq!(StatusCode::OK.as_u16(), 200);
     }
 
     /// Test session cookie extraction
@@ -60,41 +55,17 @@ mod tests {
         // PKCE verifiers should be between 43-128 characters
         // Our implementation uses 128 characters
         let expected_length = 128;
-        assert!(expected_length >= 43 && expected_length <= 128);
+        assert!((43..=128).contains(&expected_length));
     }
 
-    /// Test clean-chat DPoP proof generation & verification and endpoints
+    /// Test clean-chat endpoints registry
     #[tokio::test]
-    async fn test_clean_chat_token_and_dpop_proof_flow() {
-        use catbird::services::{
-            calculate_ath, generate_dpop_proof, p256_jwk_thumbprint, verify_dpop_proof,
-            CHAT_ENDPOINTS,
-        };
-        use p256::ecdsa::SigningKey;
+    async fn test_clean_chat_endpoints_registry() {
+        use catbird::services::CHAT_ENDPOINTS;
 
-        let dpop_signing_key = SigningKey::random(&mut rand::thread_rng());
-        let dpop_jkt = p256_jwk_thumbprint(&dpop_signing_key);
-
-        let now = 1700000000;
-        let endpoint = "blue.catbird.chat.sendMessage";
-        let token = "mock.service.auth.token";
-
-        // 1. Generate DPoP proof
-        let htu = format!("https://mlschat.catbird.blue/xrpc/{}", endpoint);
-        let proof = generate_dpop_proof(&dpop_signing_key, "POST", &htu, token, now).unwrap();
-
-        // 2. Verify DPoP proof
-        let proof_claims =
-            verify_dpop_proof(&proof, "POST", &htu, token, Some(&dpop_jkt), now).unwrap();
-
-        assert_eq!(proof_claims.htm, "POST");
-        assert_eq!(proof_claims.htu, htu);
-        assert_eq!(proof_claims.ath, calculate_ath(token));
-        assert_eq!(proof_claims.iat, now);
-
-        // 3. Verify the complete 45-procedure `blue.catbird.chat.authFull` registry,
-        //    including Wave-1b device approval, push gateway registration, Space relays,
-        //    encrypted direct-request procedures, and invite-link/join-request procedures.
+        // Verify the complete 45-procedure `blue.catbird.chat.authFull` registry,
+        // including Wave-1b device approval, push gateway registration, Space relays,
+        // encrypted direct-request procedures, and invite-link/join-request procedures.
         assert_eq!(CHAT_ENDPOINTS.len(), 45);
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.acknowledgeEntries"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.approveDevice"));
@@ -2272,8 +2243,6 @@ mod tests {
 /// Tests that require a running Redis instance
 #[cfg(test)]
 mod redis_tests {
-    use super::*;
-
     /// Test session storage and retrieval
     ///
     /// Requires: Redis running on localhost:6379

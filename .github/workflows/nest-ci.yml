@@ -114,6 +114,7 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
         with:
           toolchain: 1.97.1
+          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
@@ -145,6 +146,10 @@ jobs:
             echo "::add-mask::$key"
             echo "SESSION_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
           fi
+
+      - name: Clippy
+        working-directory: nest/${{ matrix.service }}
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
         working-directory: nest/${{ matrix.service }}
