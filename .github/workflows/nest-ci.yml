@@ -88,6 +88,50 @@ jobs:
           CIRCLE_APPVIEW_DOCKERFILE: ${{ steps.filter.outputs.circle_appview_dockerfile }}
         run: ./scripts/compute-service-matrix.sh --with-dockerfiles
 
+  static-checks:
+    name: Static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Read rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rustfmt
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: |
+          mapfile -d '' rust_files < <(find catbird circle-appview -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z)
+          if (( ${#rust_files[@]} == 0 )); then
+            echo "No Rust files found under catbird/ or circle-appview/" >&2
+            exit 1
+          fi
+          rustfmt --edition 2021 --check "${rust_files[@]}"
+
+      - name: Lint shell scripts with ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          mapfile -d '' shell_scripts < <(find scripts ops -type f -name '*.sh' -print0 | sort -z)
+          if (( ${#shell_scripts[@]} == 0 )); then
+            echo "No shell scripts found under scripts/ or ops/" >&2
+            exit 1
+          fi
+          shellcheck "${shell_scripts[@]}"
+
   test:
     name: ${{ matrix.service }}
     needs: changes
@@ -186,6 +230,7 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
@@ -198,6 +243,10 @@ jobs:
 
       - name: Verify sibling provenance
         run: nest/scripts/check-canonical-sibling-provenance.sh "${{ matrix.service }}"
+
+      - name: Clippy
+        working-directory: nest/${{ matrix.service }}
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test environment
         run: |
@@ -273,7 +322,7 @@ jobs:
 
   ci-gate:
     name: nest CI gate
-    needs: [changes, test, validate-dockerfiles]
+    needs: [changes, static-checks, test, validate-dockerfiles]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -281,13 +330,18 @@ jobs:
       - name: Verify required jobs succeeded or were skipped
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
           TEST_RESULT: ${{ needs.test.result }}
           DOCKERFILE_RESULT: ${{ needs.validate-dockerfiles.result }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} test=${TEST_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
+          echo "changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$STATIC_CHECKS_RESULT" != "success" ]; then
+            echo "static-checks job did not succeed: $STATIC_CHECKS_RESULT" >&2
             exit 1
           fi
           if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then
