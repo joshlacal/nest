@@ -51,7 +51,7 @@ jobs:
       has_changes: ${{ steps.detect.outputs.has_changes }}
     steps:
       - name: Checkout nest
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
@@ -62,13 +62,17 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SERVICES: ${{ inputs.services }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           PUSH_AFTER_SHA: ${{ github.sha }}
         run: |
           set -eu
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Always run both required build checks on pull requests (including
+            # single-service and documentation-only PRs) so branch protection
+            # checks are never omitted.
+            services='["catbird","circle-appview"]'
+            has_changes=true
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             case "${INPUT_SERVICES:-all}" in
               catbird) services='["catbird"]' ;;
               circle-appview) services='["circle-appview"]' ;;
@@ -81,23 +85,14 @@ jobs:
             changed_files=""
             fallback=false
 
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              if [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ] \
-                && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
-                && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
-                changed_files=$(git diff --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}")
-              else
-                fallback=true
-              fi
+            if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+              && [ -n "${PUSH_AFTER_SHA:-}" ] \
+              && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
+              && git cat-file -e "${PUSH_AFTER_SHA}^{commit}" 2>/dev/null; then
+              changed_files=$(git diff --name-only "${PUSH_BEFORE_SHA}" "${PUSH_AFTER_SHA}")
             else
-              if [ -n "${PUSH_BEFORE_SHA:-}" ] \
-                && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
-                && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null \
-                && git cat-file -e "${PUSH_AFTER_SHA}^{commit}" 2>/dev/null; then
-                changed_files=$(git diff --name-only "${PUSH_BEFORE_SHA}" "${PUSH_AFTER_SHA}")
-              else
-                fallback=true
-              fi
+              fallback=true
             fi
 
             if [ "$fallback" = "true" ]; then

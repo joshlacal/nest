@@ -52,20 +52,11 @@ jobs:
       services: ${{ steps.detect.outputs.services }}
       has_changes: ${{ steps.detect.outputs.has_changes }}
     steps:
-      - name: Checkout nest
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
       - name: Resolve services
         id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SERVICES: ${{ inputs.services }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eu
           if [ "$EVENT_NAME" = "workflow_call" ]; then
@@ -87,47 +78,11 @@ jobs:
             esac
             has_changes=true
           else
-            catbird=false
-            circle_appview=false
-            if [ -n "${BASE_SHA:-}" ] && [ -n "${HEAD_SHA:-}" ] \
-              && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
-              && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              changed_files=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
-              while IFS= read -r path; do
-                case "$path" in
-                  "") ;;
-                  scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|.github/workflows/*)
-                    catbird=true
-                    circle_appview=true
-                    ;;
-                  catbird/*)
-                    catbird=true
-                    ;;
-                  circle-appview/*)
-                    circle_appview=true
-                    ;;
-                esac
-              done <<EOF
-          $changed_files
-          EOF
-            else
-              catbird=true
-              circle_appview=true
-            fi
-
-            if [ "$catbird" = "true" ] && [ "$circle_appview" = "true" ]; then
-              services='["catbird","circle-appview"]'
-              has_changes=true
-            elif [ "$catbird" = "true" ]; then
-              services='["catbird"]'
-              has_changes=true
-            elif [ "$circle_appview" = "true" ]; then
-              services='["circle-appview"]'
-              has_changes=true
-            else
-              services='[]'
-              has_changes=false
-            fi
+            # Always run both required service checks on pull requests (including
+            # single-service and documentation-only PRs) so branch protection
+            # checks are never omitted.
+            services='["catbird","circle-appview"]'
+            has_changes=true
           fi
           echo "services=$services" >> "$GITHUB_OUTPUT"
           echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
@@ -235,6 +190,9 @@ jobs:
 
       - name: Verify sibling provenance
         run: nest/scripts/check-canonical-sibling-provenance.sh "${{ matrix.service }}"
+
+      - name: Test workflow service selection
+        run: nest/scripts/test/workflow-service-selection-test.sh
 
       - name: Check formatting
         working-directory: nest/${{ matrix.service }}
