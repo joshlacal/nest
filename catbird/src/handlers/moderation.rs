@@ -858,6 +858,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),

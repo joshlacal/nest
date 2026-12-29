@@ -1,7 +1,7 @@
 //! Real SQL, Worker, and APNs barrier regression tests for Nest push security hardening (Task 2 Round 3)
 
 use catbird::{
-    config::{AppConfig, AppState, PushConfig},
+    config::{AppState, PushConfig},
     models::CatbirdSession,
     services::push::{
         apns::{ApnsNotification, ApnsSender},
@@ -10,13 +10,13 @@ use catbird::{
             ActivitySubscriptionPreference, PushPreferencesDocument, RegisterPushInput,
             RegistrationRow,
         },
-        HeartbeatLease, PreSendFenceOutcome, PushServices,
+        PreSendFenceOutcome, PushServices,
     },
 };
 use chrono::Utc;
 use serde_json::json;
-use sqlx::{Pool, Postgres, Row};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use sqlx::{Pool, Postgres};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Barrier;
 use uuid::Uuid;
@@ -139,8 +139,10 @@ fn make_services(
     pool: Pool<Postgres>,
     auth_store: Arc<catbird::services::RedisAuthStore>,
 ) -> PushServices {
-    let mut config = PushConfig::default();
-    config.service_did = Some("did:web:push.catbird.blue".to_string());
+    let config = PushConfig {
+        service_did: Some("did:web:push.catbird.blue".to_string()),
+        ..Default::default()
+    };
     PushServices::new(pool, config)
         .unwrap()
         .with_auth_store(auth_store)
@@ -159,6 +161,8 @@ async fn make_test_app_state(
             base_url: "http://127.0.0.1:3000".into(),
             allowed_origins: vec![],
             trusted_proxies: vec![],
+            max_active_streams: 64,
+            max_xrpc_streams: 512,
         },
         redis: catbird::config::RedisConfig {
             url: "redis://127.0.0.1:6379".into(),
@@ -209,6 +213,7 @@ async fn make_test_app_state(
         dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
         session_encryption_key: Some(cleanup_auth::KEY),
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
         session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1306,11 +1311,13 @@ async fn test_concurrent_quota_final_slot_race_and_fanout() {
     let pool = test_db.pool.clone();
     let auth_store = test_db.auth_store.clone();
 
-    let mut config = PushConfig::default();
-    config.service_did = Some("did:web:push.catbird.blue".to_string());
-    config.max_active_devices_per_account = 2;
-    config.max_inactive_devices_per_account = 3;
-    config.max_fanout_per_notification = 2;
+    let config = PushConfig {
+        service_did: Some("did:web:push.catbird.blue".to_string()),
+        max_active_devices_per_account: 2,
+        max_inactive_devices_per_account: 3,
+        max_fanout_per_notification: 2,
+        ..Default::default()
+    };
     let services = Arc::new(
         PushServices::new(pool.clone(), config)
             .unwrap()
