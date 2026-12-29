@@ -14,6 +14,7 @@ use p256::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::config::ApnsConfig;
 
@@ -553,6 +554,42 @@ impl ApnsClient {
     }
 }
 
+/// Maximum serialized UTF-8 byte length permitted by APNs for alert payloads.
+pub const APNS_MAX_PAYLOAD_BYTES: usize = 4096;
+
+pub(super) const ELLIPSIS: &str = "\u{2026}";
+pub(super) const ELLIPSIS_JSON_BYTES: usize = ELLIPSIS.len();
+pub(super) const MIN_BODY_JSON_BYTES: usize = 128;
+pub(super) const MIN_LABEL_JSON_BYTES: usize = 64;
+
+/// Optional or redundant custom metadata keys that may be dropped in priority
+/// order when truncating alert copy alone is not enough to fit `APNS_MAX_PAYLOAD_BYTES`.
+const OPTIONAL_DATA_KEYS: &[&str] = &[
+    "messageText",
+    "actorLabel",
+    super::alert_image::IMAGE_URL_KEY,
+    "actorAvatarUrl",
+    "thread-id",
+    "threadRootUri",
+    "subjectUri",
+    "eventPath",
+    "eventCid",
+    "eventTimestamp",
+];
+
+/// Core routing and delivery metadata preserved in the safe reduced fallback
+/// payload whenever it fits.
+pub(super) const CORE_DATA_KEYS: &[&str] = &[
+    "reason",
+    "type",
+    "recipientDid",
+    "actorDid",
+    "senderDid",
+    "convoId",
+    "messageId",
+    "pushDeliveryId",
+];
+
 // The title, body and custom data can hold post or message text, so `Debug`
 // leaves them out.
 impl fmt::Debug for ApnsNotification {
@@ -579,36 +616,39 @@ pub struct ApnsNotification {
 }
 
 #[derive(Clone, Serialize)]
-struct ApnsAlert<'a> {
-    title: &'a str,
+struct AlertPayload {
+    title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    subtitle: Option<&'a str>,
-    body: &'a str,
+    subtitle: Option<String>,
+    body: String,
 }
 
+// Own the serialized `aps` dictionary so `build_payload` can measure and budget
+// the exact JSON payload (including `thread-id`, `interruption-level`, repeated
+// labels, JSON escaping, and custom metadata) to the 4,096-byte APNs limit.
 #[derive(Clone, Serialize)]
-struct NotificationAps<'a> {
-    alert: ApnsAlert<'a>,
-    sound: &'a str,
+struct NotificationAps {
+    alert: AlertPayload,
+    sound: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    category: Option<&'a str>,
+    category: Option<&'static str>,
     #[serde(rename = "mutable-content", skip_serializing_if = "Option::is_none")]
     mutable_content: Option<u8>,
     #[serde(rename = "thread-id", skip_serializing_if = "Option::is_none")]
-    thread_id: Option<&'a str>,
+    thread_id: Option<String>,
     #[serde(rename = "interruption-level", skip_serializing_if = "Option::is_none")]
-    interruption_level: Option<&'a str>,
+    interruption_level: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
-struct NotificationPayload<'a> {
+pub(super) struct NotificationPayload<'a> {
     #[serde(skip)]
     options: ApnsRequestOptions<'a>,
     #[serde(skip)]
     device_token: &'a str,
-    aps: NotificationAps<'a>,
+    aps: NotificationAps,
     #[serde(flatten)]
-    data: BTreeMap<&'a str, Value>,
+    data: BTreeMap<String, Value>,
 }
 
 // The payload holds the alert text and device token, so print none of it.
@@ -620,9 +660,319 @@ impl fmt::Debug for NotificationPayload<'_> {
 }
 
 impl NotificationPayload<'_> {
-    fn to_json_string(&self) -> Result<String> {
+    pub(super) fn to_json_string(&self) -> Result<String> {
         serde_json::to_string(self).context("Failed to serialize APNs notification payload")
     }
+}
+
+/// Exact UTF-8 byte length of `value` after JSON string escaping (excluding the
+/// surrounding quotes), matching `serde_json::to_string`.
+pub(super) fn json_escaped_len(value: &str) -> usize {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Truncates `value` on Unicode extended grapheme cluster boundaries so that
+/// its JSON-escaped UTF-8 byte length is at most `max_json_bytes`.
+pub(super) fn truncate_to_json_bytes(value: &str, max_json_bytes: usize) -> String {
+    if json_escaped_len(value) <= max_json_bytes {
+        return value.to_string();
+    }
+    if max_json_bytes < ELLIPSIS_JSON_BYTES {
+        return String::new();
+    }
+    let budget = max_json_bytes - ELLIPSIS_JSON_BYTES;
+    let graphemes: Vec<&str> = value.graphemes(true).collect();
+    let mut used = 0usize;
+    let mut fit = 0usize;
+    for g in &graphemes {
+        let g_len = json_escaped_len(g);
+        if used + g_len > budget {
+            break;
+        }
+        used += g_len;
+        fit += 1;
+    }
+    let cut = if fit < graphemes.len() && graphemes[fit] == " " {
+        fit
+    } else {
+        match graphemes[..fit].iter().rposition(|g| *g == " ") {
+            Some(idx) if idx >= fit / 2 && idx > 0 => idx,
+            _ => fit,
+        }
+    };
+    let mut out = String::with_capacity(
+        graphemes[..cut].iter().map(|g| g.len()).sum::<usize>() + ELLIPSIS.len(),
+    );
+    for g in &graphemes[..cut] {
+        out.push_str(g);
+    }
+    out.push_str(ELLIPSIS);
+    out
+}
+
+/// Like `truncate_to_json_bytes`, preserving surrounding curly quotation marks
+/// (`“...”`) for liked/reposted post previews when space allows.
+pub(super) fn truncate_body_preserving_quotes(value: &str, max_json_bytes: usize) -> String {
+    if json_escaped_len(value) <= max_json_bytes {
+        return value.to_string();
+    }
+    if let Some(inner) = value
+        .strip_prefix('\u{201C}')
+        .and_then(|s| s.strip_suffix('\u{201D}'))
+    {
+        const QUOTE_WRAP_BYTES: usize = '\u{201C}'.len_utf8() + '\u{201D}'.len_utf8();
+        if max_json_bytes >= QUOTE_WRAP_BYTES + ELLIPSIS_JSON_BYTES {
+            let cut = truncate_to_json_bytes(inner, max_json_bytes - QUOTE_WRAP_BYTES);
+            return format!("\u{201C}{cut}\u{201D}");
+        }
+    }
+    truncate_to_json_bytes(value, max_json_bytes)
+}
+
+pub(super) fn safe_fallback_body(notification: &ApnsNotification) -> &'static str {
+    if notification.custom_data.get("type").map(String::as_str) == Some("chat_message") {
+        return "New message";
+    }
+    match notification.custom_data.get("reason").map(String::as_str) {
+        Some("like") => "Liked your post",
+        Some("via_like") => "Liked your repost",
+        Some("repost") => "Reposted your post",
+        Some("via_repost") => "Reposted your repost",
+        Some("follow") => "Followed you",
+        Some("reply") => "Replied to you",
+        Some("mention") => "Mentioned you",
+        Some("quote") => "Quoted your post",
+        Some("activity_post") => "Posted",
+        Some("activity_reply") => "Replied",
+        _ => "New notification",
+    }
+}
+
+fn serialized_payload_len(payload: &NotificationPayload<'_>) -> Result<usize> {
+    Ok(serde_json::to_vec(payload)?.len())
+}
+
+fn fit_payload_to_apns_limit(
+    payload: &mut NotificationPayload<'_>,
+    notification: &ApnsNotification,
+) -> Result<()> {
+    let mut current_len = serialized_payload_len(payload)?;
+    if current_len <= APNS_MAX_PAYLOAD_BYTES {
+        return Ok(());
+    }
+
+    // Stage 1: Shrink `body` (and synced `messageText` when present) on
+    // grapheme boundaries down to `MIN_BODY_JSON_BYTES`.
+    let body_json_len = json_escaped_len(&payload.aps.alert.body);
+    if body_json_len > MIN_BODY_JSON_BYTES {
+        let excess = current_len - APNS_MAX_PAYLOAD_BYTES;
+        let synced_message_text = payload.data.get("messageText").and_then(Value::as_str)
+            == Some(payload.aps.alert.body.as_str());
+        let copies = if synced_message_text { 2 } else { 1 };
+        let needed_per_copy = excess.div_ceil(copies);
+        let target = body_json_len
+            .saturating_sub(needed_per_copy)
+            .max(MIN_BODY_JSON_BYTES);
+        if target < body_json_len {
+            payload.aps.alert.body =
+                truncate_body_preserving_quotes(&payload.aps.alert.body, target);
+            if synced_message_text {
+                payload.data.insert(
+                    "messageText".to_string(),
+                    Value::String(payload.aps.alert.body.clone()),
+                );
+            }
+            current_len = serialized_payload_len(payload)?;
+            if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                return Ok(());
+            }
+        }
+    }
+
+    // Stage 2: Shrink repeated actor labels (`actorLabel` and `title`) and
+    // oversized `subtitle` on grapheme boundaries down to `MIN_LABEL_JSON_BYTES`.
+    let excess = current_len - APNS_MAX_PAYLOAD_BYTES;
+    let title_json_len = json_escaped_len(&payload.aps.alert.title);
+    let actor_label = payload
+        .data
+        .get("actorLabel")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(label) = actor_label {
+        let label_json_len = json_escaped_len(&label);
+        if label == payload.aps.alert.title && label_json_len > MIN_LABEL_JSON_BYTES {
+            let needed_per_copy = excess.div_ceil(2);
+            let target = label_json_len
+                .saturating_sub(needed_per_copy)
+                .max(MIN_LABEL_JSON_BYTES);
+            if target < label_json_len {
+                let shrunk = truncate_to_json_bytes(&label, target);
+                payload.aps.alert.title = shrunk.clone();
+                payload
+                    .data
+                    .insert("actorLabel".to_string(), Value::String(shrunk));
+                current_len = serialized_payload_len(payload)?;
+                if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        } else {
+            if label_json_len > MIN_LABEL_JSON_BYTES {
+                let target = label_json_len
+                    .saturating_sub(excess)
+                    .max(MIN_LABEL_JSON_BYTES);
+                if target < label_json_len {
+                    let shrunk = truncate_to_json_bytes(&label, target);
+                    payload
+                        .data
+                        .insert("actorLabel".to_string(), Value::String(shrunk));
+                    current_len = serialized_payload_len(payload)?;
+                    if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                        return Ok(());
+                    }
+                }
+            }
+            let excess = current_len - APNS_MAX_PAYLOAD_BYTES;
+            if title_json_len > MIN_LABEL_JSON_BYTES {
+                let target = title_json_len
+                    .saturating_sub(excess)
+                    .max(MIN_LABEL_JSON_BYTES);
+                if target < title_json_len {
+                    payload.aps.alert.title =
+                        truncate_to_json_bytes(&payload.aps.alert.title, target);
+                    current_len = serialized_payload_len(payload)?;
+                    if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    } else if title_json_len > MIN_LABEL_JSON_BYTES {
+        let target = title_json_len
+            .saturating_sub(excess)
+            .max(MIN_LABEL_JSON_BYTES);
+        if target < title_json_len {
+            payload.aps.alert.title = truncate_to_json_bytes(&payload.aps.alert.title, target);
+            current_len = serialized_payload_len(payload)?;
+            if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(subtitle) = payload.aps.alert.subtitle.as_deref() {
+        let sub_len = json_escaped_len(subtitle);
+        if sub_len > MIN_LABEL_JSON_BYTES {
+            let excess = current_len - APNS_MAX_PAYLOAD_BYTES;
+            let target = sub_len.saturating_sub(excess).max(MIN_LABEL_JSON_BYTES);
+            if target < sub_len {
+                payload.aps.alert.subtitle = Some(truncate_to_json_bytes(subtitle, target));
+                current_len = serialized_payload_len(payload)?;
+                if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Stage 3: Drop optional or redundant custom metadata keys in priority order.
+    for key in OPTIONAL_DATA_KEYS {
+        if payload.data.remove(*key).is_some() {
+            current_len = serialized_payload_len(payload)?;
+            if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                return Ok(());
+            }
+        }
+    }
+
+    // Stage 4: Shrink visible alert copy further and omit `subtitle` if needed.
+    let body_json_len = json_escaped_len(&payload.aps.alert.body);
+    if body_json_len > ELLIPSIS_JSON_BYTES {
+        let excess = current_len - APNS_MAX_PAYLOAD_BYTES;
+        let target = body_json_len
+            .saturating_sub(excess)
+            .max(ELLIPSIS_JSON_BYTES);
+        if target < body_json_len {
+            payload.aps.alert.body =
+                truncate_body_preserving_quotes(&payload.aps.alert.body, target);
+            current_len = serialized_payload_len(payload)?;
+            if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                return Ok(());
+            }
+        }
+    }
+    let title_json_len = json_escaped_len(&payload.aps.alert.title);
+    if title_json_len > ELLIPSIS_JSON_BYTES {
+        let excess = current_len - APNS_MAX_PAYLOAD_BYTES;
+        let target = title_json_len
+            .saturating_sub(excess)
+            .max(ELLIPSIS_JSON_BYTES);
+        if target < title_json_len {
+            payload.aps.alert.title = truncate_to_json_bytes(&payload.aps.alert.title, target);
+            current_len = serialized_payload_len(payload)?;
+            if current_len <= APNS_MAX_PAYLOAD_BYTES {
+                return Ok(());
+            }
+        }
+    }
+    if payload.aps.alert.subtitle.take().is_some() {
+        current_len = serialized_payload_len(payload)?;
+        if current_len <= APNS_MAX_PAYLOAD_BYTES {
+            return Ok(());
+        }
+    }
+
+    // Stage 5: Safe reduced payload fallback. Drop non-core custom metadata,
+    // substitute short safe alert copy, and trim oversized routing fields if
+    // necessary so the serialized payload never exceeds `APNS_MAX_PAYLOAD_BYTES`.
+    let non_core_keys: Vec<String> = payload
+        .data
+        .keys()
+        .filter(|k| !CORE_DATA_KEYS.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    for key in non_core_keys {
+        payload.data.remove(&key);
+    }
+    payload.aps.alert.title = "Catbird".to_string();
+    payload.aps.alert.subtitle = None;
+    payload.aps.alert.body = safe_fallback_body(notification).to_string();
+    current_len = serialized_payload_len(payload)?;
+    if current_len <= APNS_MAX_PAYLOAD_BYTES {
+        return Ok(());
+    }
+
+    if payload.aps.thread_id.take().is_some() {
+        current_len = serialized_payload_len(payload)?;
+        if current_len <= APNS_MAX_PAYLOAD_BYTES {
+            return Ok(());
+        }
+    }
+
+    while current_len > APNS_MAX_PAYLOAD_BYTES {
+        let Some(largest_key) = payload
+            .data
+            .iter()
+            .max_by_key(|(k, v)| k.len() + serde_json::to_string(v).map_or(0, |s| s.len()))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        payload.data.remove(&largest_key);
+        current_len = serialized_payload_len(payload)?;
+    }
+
+    ensure!(
+        current_len <= APNS_MAX_PAYLOAD_BYTES,
+        "APNs payload exceeds {APNS_MAX_PAYLOAD_BYTES}-byte limit ({current_len} bytes)"
+    );
+    Ok(())
 }
 
 /// The bird's call for this kind of push: a sound file bundled with the app
@@ -644,7 +994,7 @@ fn sound_for(notification: &ApnsNotification) -> &'static str {
     }
 }
 
-fn build_payload<'a>(
+pub(super) fn build_payload<'a>(
     topic: &'a str,
     registration: &'a RegistrationRow,
     notification: &'a ApnsNotification,
@@ -654,7 +1004,6 @@ fn build_payload<'a>(
         "APNs notification recipient does not match device registration"
     );
 
-    let subtitle = notification.subtitle.as_deref().filter(|s| !s.is_empty());
     let category = notification.category.or_else(|| {
         (notification.custom_data.get("type").map(String::as_str) == Some("chat_message"))
             .then_some("CHAT_MESSAGE")
@@ -668,7 +1017,6 @@ fn build_payload<'a>(
         uuid::Uuid::parse_str(delivery_id).context("Invalid APNs delivery identifier")?;
     }
     let collapse_id = notification.collapse_id.as_deref().or(delivery_id);
-
     let options = ApnsRequestOptions {
         apns_topic: Some(topic),
         apns_priority: Some(ApnsPriority::High),
@@ -682,33 +1030,40 @@ fn build_payload<'a>(
         apns_id: delivery_id,
     };
 
-    let mut data: BTreeMap<&'a str, Value> = BTreeMap::new();
+    let mut data = BTreeMap::new();
     for (key, value) in &notification.custom_data {
         ensure!(key != "aps", "APNs custom data cannot replace aps");
-        data.insert(key.as_str(), Value::String(value.clone()));
+        data.insert(key.clone(), Value::String(value.clone()));
     }
     if let Some(ref thread_id) = notification.thread_id {
         // Preserve the existing custom field for older consumers as well.
-        data.insert("thread-id", Value::String(thread_id.clone()));
+        data.insert("thread-id".to_string(), Value::String(thread_id.clone()));
     }
 
-    Ok(NotificationPayload {
+    let mut payload = NotificationPayload {
         options,
         device_token: &registration.device_token,
         aps: NotificationAps {
-            alert: ApnsAlert {
-                title: &notification.title,
-                subtitle,
-                body: &notification.body,
+            alert: AlertPayload {
+                title: notification.title.clone(),
+                subtitle: notification
+                    .subtitle
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                body: notification.body.clone(),
             },
             sound: sound_for(notification),
             category,
             mutable_content: notification.mutable_content.then_some(1),
-            thread_id: notification.thread_id.as_deref(),
+            thread_id: notification.thread_id.clone(),
             interruption_level: notification.interruption_level,
         },
         data,
-    })
+    };
+
+    fit_payload_to_apns_limit(&mut payload, notification)?;
+    Ok(payload)
 }
 
 #[async_trait::async_trait]
@@ -1380,5 +1735,275 @@ mod tests {
     #[test]
     fn apns_http_client_builds_with_rustls_tls13_and_http2() {
         let _client = build_apns_http_client().expect("APNs HTTP/2 rustls client should build");
+    }
+
+    #[test]
+    fn json_escaped_len_matches_serde_json() {
+        let samples = [
+            "",
+            "plain ascii",
+            "\"quotes\" and \\backslashes\\",
+            "line1\nline2\r\ttab\x08\x0c",
+            "\x00\x01\x02\x1b\x1f",
+            "👨\u{200d}👩\u{200d}👧\u{200d}👦 e\u{0301} 日本語 …",
+        ];
+        for sample in samples {
+            let encoded = serde_json::to_string(sample).unwrap();
+            assert_eq!(
+                json_escaped_len(sample),
+                encoded.len() - 2,
+                "mismatch for {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_to_json_bytes_respects_graphemes_word_boundaries_and_escapes() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(family.len(), 25);
+
+        // 2 family emoji (50 bytes) + ellipsis (3 bytes) = 53 bytes <= 60;
+        // 3rd family emoji would be 78 bytes > 60.
+        let cut = truncate_to_json_bytes(&family.repeat(5), 60);
+        assert_eq!(cut, format!("{}{ELLIPSIS}", family.repeat(2)));
+        assert!(json_escaped_len(&cut) <= 60);
+
+        // Control chars expand 6x in JSON (`\u0001`). Budget 21 => 3 chars (18) + ellipsis (3).
+        let ctrl = "\x01".repeat(10);
+        let cut_ctrl = truncate_to_json_bytes(&ctrl, 21);
+        assert_eq!(cut_ctrl, format!("{}{ELLIPSIS}", "\x01".repeat(3)));
+        assert_eq!(json_escaped_len(&cut_ctrl), 21);
+
+        // Word-boundary trimming and tiny budgets.
+        assert_eq!(
+            truncate_to_json_bytes("hello world foo", 12),
+            "hello\u{2026}"
+        );
+        assert_eq!(truncate_to_json_bytes("hello", 3), ELLIPSIS);
+        assert_eq!(truncate_to_json_bytes("hello", 2), "");
+        assert_eq!(truncate_to_json_bytes("hello", 0), "");
+    }
+
+    #[test]
+    fn family_emoji_post_and_display_name_fit_apns_4096_byte_limit() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(family.len(), 25);
+
+        // 120 family emoji in a post (3,000 UTF-8 bytes) and 25 in a display name
+        // (625 bytes, repeated in `title` and `actorLabel` = 1,250 bytes) total
+        // 4,250 bytes before JSON overhead.
+        let body = family.repeat(120);
+        let display_name = family.repeat(25);
+        assert_eq!(body.len(), 3000);
+        assert_eq!(display_name.len(), 625);
+        assert_eq!(body.len() + display_name.len() * 2, 4250);
+
+        let registration = registration();
+        let notification = ApnsNotification {
+            title: display_name.clone(),
+            subtitle: Some("Replied to you".to_string()),
+            body,
+            user_did: registration.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "reply".to_string()),
+                ("recipientDid".to_string(), registration.did.clone()),
+                ("actorDid".to_string(), "did:plc:alice123".to_string()),
+                ("actorLabel".to_string(), display_name.clone()),
+                (
+                    "eventCid".to_string(),
+                    "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".to_string(),
+                ),
+                (
+                    "eventPath".to_string(),
+                    "app.bsky.feed.post/3k2yihcrp6f2c".to_string(),
+                ),
+                ("eventTimestamp".to_string(), "1700000000".to_string()),
+                (
+                    "subjectUri".to_string(),
+                    "at://did:plc:recipient/app.bsky.feed.post/3rootpost".to_string(),
+                ),
+                (
+                    "threadRootUri".to_string(),
+                    "at://did:plc:recipient/app.bsky.feed.post/3rootpost".to_string(),
+                ),
+                (
+                    "actorAvatarUrl".to_string(),
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/bafkreiavatar@jpeg"
+                        .to_string(),
+                ),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+            ]),
+            mutable_content: true,
+            thread_id: Some("replies:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: None,
+        };
+
+        let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
+        let serialized = payload.to_json_string().unwrap();
+        assert!(
+            serialized.len() <= APNS_MAX_PAYLOAD_BYTES,
+            "serialized APNs payload was {} bytes (> {APNS_MAX_PAYLOAD_BYTES})",
+            serialized.len()
+        );
+
+        let json: Value = serde_json::from_str(&serialized).unwrap();
+        let final_body = json["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(final_body.ends_with(ELLIPSIS));
+        let prefix = final_body.strip_suffix(ELLIPSIS).unwrap();
+        assert!(!prefix.is_empty());
+        assert!(
+            prefix.graphemes(true).all(|g| g == family),
+            "truncation must stay on grapheme boundaries"
+        );
+        assert_eq!(json["aps"]["alert"]["title"], display_name);
+        assert_eq!(json["aps"]["alert"]["subtitle"], "Replied to you");
+        assert_eq!(json["actorLabel"], display_name);
+    }
+
+    #[test]
+    fn json_escapes_in_copy_and_metadata_fit_apns_4096_byte_limit() {
+        // Raw UTF-8 bytes are well under 4,096, but JSON escaping (`\u0001` = 6
+        // bytes, `\"` and `\\` = 2 bytes) pushes the unbudgeted payload past 4,096.
+        let body = format!("{}\"{}\\", "\x01".repeat(450), "\x02".repeat(200));
+        let display_name = format!("Alice \"{}\"", "\\\x01".repeat(80));
+        assert!(
+            body.len() + display_name.len() * 2 < APNS_MAX_PAYLOAD_BYTES,
+            "raw bytes should be under 4096 so JSON escaping is what triggers budgeting"
+        );
+
+        let registration = registration();
+        let notification = ApnsNotification {
+            title: display_name.clone(),
+            subtitle: Some("Mentioned you".to_string()),
+            body,
+            user_did: registration.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "mention".to_string()),
+                ("recipientDid".to_string(), registration.did.clone()),
+                ("actorDid".to_string(), "did:plc:alice123".to_string()),
+                ("actorLabel".to_string(), display_name),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+            ]),
+            mutable_content: true,
+            thread_id: Some("mentions:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: None,
+        };
+
+        let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
+        let serialized = payload.to_json_string().unwrap();
+        assert!(
+            serialized.len() <= APNS_MAX_PAYLOAD_BYTES,
+            "serialized APNs payload with JSON escapes was {} bytes (> {APNS_MAX_PAYLOAD_BYTES})",
+            serialized.len()
+        );
+
+        let json: Value = serde_json::from_str(&serialized).unwrap();
+        let final_body = json["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(final_body.ends_with(ELLIPSIS));
+        assert_eq!(json["aps"]["alert"]["subtitle"], "Mentioned you");
+    }
+
+    #[test]
+    fn chat_duplicate_message_text_and_quoted_like_body_budget_cleanly() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let registration = registration();
+
+        // Chat duplicates `body` in `custom_data["messageText"]`.
+        let mut chat = chat_notification();
+        chat.body = family.repeat(120);
+        chat.custom_data
+            .insert("messageText".to_string(), chat.body.clone());
+        let chat_payload = build_payload("blue.catbird", &registration, &chat).unwrap();
+        let chat_serialized = chat_payload.to_json_string().unwrap();
+        assert!(chat_serialized.len() <= APNS_MAX_PAYLOAD_BYTES);
+        let chat_json: Value = serde_json::from_str(&chat_serialized).unwrap();
+        assert_eq!(chat_json["aps"]["alert"]["body"], chat_json["messageText"]);
+        let chat_body = chat_json["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(chat_body.ends_with(ELLIPSIS));
+        assert!(chat_body
+            .strip_suffix(ELLIPSIS)
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+
+        // Liked post quotes the subject in curly quotes `“...”`.
+        let display_name = family.repeat(25);
+        let like = ApnsNotification {
+            title: format!("{display_name} liked your post"),
+            subtitle: Some("Your post".to_string()),
+            body: format!("\u{201C}{}\u{201D}", family.repeat(120)),
+            user_did: registration.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "like".to_string()),
+                ("recipientDid".to_string(), registration.did.clone()),
+                ("actorLabel".to_string(), display_name),
+            ]),
+            mutable_content: false,
+            thread_id: Some("likes:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            interruption_level: Some("passive"),
+            collapse_id: None,
+            category: None,
+        };
+        let like_payload = build_payload("blue.catbird", &registration, &like).unwrap();
+        let like_serialized = like_payload.to_json_string().unwrap();
+        assert!(like_serialized.len() <= APNS_MAX_PAYLOAD_BYTES);
+        let like_json: Value = serde_json::from_str(&like_serialized).unwrap();
+        let like_body = like_json["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(like_body.starts_with('\u{201C}'));
+        assert!(like_body.ends_with("\u{2026}\u{201D}"));
+    }
+
+    #[test]
+    fn oversized_custom_metadata_falls_back_to_safe_reduced_payload() {
+        let registration = registration();
+        let notification = ApnsNotification {
+            title: "Robin".to_string(),
+            subtitle: Some("Replied to you".to_string()),
+            body: "hello".to_string(),
+            user_did: registration.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "reply".to_string()),
+                ("recipientDid".to_string(), registration.did.clone()),
+                ("actorDid".to_string(), "did:plc:alice123".to_string()),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+                ("oversizedExtra".to_string(), "x".repeat(5000)),
+            ]),
+            mutable_content: true,
+            thread_id: Some("t".repeat(5000)),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: None,
+        };
+
+        let payload = build_payload("blue.catbird", &registration, &notification).unwrap();
+        let serialized = payload.to_json_string().unwrap();
+        assert!(
+            serialized.len() <= APNS_MAX_PAYLOAD_BYTES,
+            "fallback payload was {} bytes (> {APNS_MAX_PAYLOAD_BYTES})",
+            serialized.len()
+        );
+        let json: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(json["aps"]["alert"]["title"], "Catbird");
+        assert_eq!(json["aps"]["alert"]["body"], "Replied to you");
+        assert!(json.get("oversizedExtra").is_none());
+        assert_eq!(json["recipientDid"], registration.did);
+        assert_eq!(json["reason"], "reply");
+        assert_eq!(
+            json["pushDeliveryId"],
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
     }
 }

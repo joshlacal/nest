@@ -801,6 +801,7 @@ dependencies = [
  "tower_governor",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "url",
  "urlencoding",
  "uuid",

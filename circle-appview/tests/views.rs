@@ -1853,6 +1853,41 @@ async fn thread_orphan_reply_with_deleted_root_or_parent_returns_not_found(pool:
     );
 }
 
+fn parse_actors_query(req: &Request<Body>) -> Vec<String> {
+    let query = req.uri().query().unwrap_or("");
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter_map(|(k, v)| (k == "actors").then(|| v.into_owned()))
+        .collect()
+}
+
+fn mock_detailed_profile(did: &str, handle: &str) -> ProfileViewDetailed {
+    ProfileViewDetailed {
+        did: Did::parse(did).unwrap(),
+        handle: Handle::parse(handle).unwrap(),
+        display_name: None,
+        avatar: None,
+        associated: None,
+        banner: None,
+        created_at: None,
+        debug: None,
+        description: None,
+        followers_count: None,
+        follows_count: None,
+        indexed_at: None,
+        joined_via_starter_pack: None,
+        labels: None,
+        links: None,
+        pinned_post: None,
+        posts_count: None,
+        pronouns: None,
+        status: None,
+        verification: None,
+        viewer: None,
+        website: None,
+        extra_data: None,
+    }
+}
+
 #[tokio::test]
 async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_failure_with_controlled_mock(
 ) {
@@ -1864,7 +1899,7 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
 
     // Controlled local mock AppView HTTP server
     let mock_app = Router::new().route(
-        "/xrpc/app.bsky.actor.getProfile",
+        "/xrpc/app.bsky.actor.getProfiles",
         get(move |req: Request<Body>| {
             let counter = counter_clone.clone();
             let auth = auth_clone.clone();
@@ -1874,16 +1909,16 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
                     auth.store(true, Ordering::SeqCst);
                 }
 
-                let query = req.uri().query().unwrap_or("");
-                let actor = query.strip_prefix("actor=").unwrap_or("");
+                let actors = parse_actors_query(&req);
+                let mut profiles = Vec::new();
 
-                if actor == "did:plc:alice-mock" {
-                    let output = ProfileViewDetailed {
-                        did: Did::parse("did:plc:alice-mock").unwrap(),
-                        handle: Handle::parse("alice.mock").unwrap(),
-                        display_name: Some(String::from("Alice Mock")),
-                        avatar: Some(Uri::parse("https://cdn.bsky.app/avatar.jpg").unwrap()),
-                        associated: Some(Box::new(ProfileAssociated {
+                for actor in actors {
+                    if actor == "did:plc:alice-mock" {
+                        let mut output = mock_detailed_profile("did:plc:alice-mock", "alice.mock");
+                        output.display_name = Some(String::from("Alice Mock"));
+                        output.avatar =
+                            Some(Uri::parse("https://cdn.bsky.app/avatar.jpg").unwrap());
+                        output.associated = Some(Box::new(ProfileAssociated {
                             chat: None,
                             feedgens: None,
                             labeler: None,
@@ -1892,57 +1927,21 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
                             activity_subscription: None,
                             germ: None,
                             extra_data: None,
-                        })),
-                        banner: None,
-                        created_at: circle_appview::datetime::from_utc(Utc::now()),
-                        debug: None,
-                        description: None,
-                        followers_count: None,
-                        follows_count: None,
-                        indexed_at: None,
-                        joined_via_starter_pack: None,
-                        labels: None,
-                        links: None,
-                        pinned_post: None,
-                        posts_count: None,
-                        pronouns: Some(String::from("she/her")),
-                        status: None,
-                        verification: None,
-                        viewer: None,
-                        website: None,
-                        extra_data: None,
-                    };
-                    Json(output).into_response()
-                } else if actor == "did:plc:mismatched" {
-                    let output = ProfileViewDetailed {
-                        did: Did::parse("did:plc:some-other-did").unwrap(),
-                        handle: Handle::parse("other.mock").unwrap(),
-                        display_name: None,
-                        avatar: None,
-                        associated: None,
-                        banner: None,
-                        created_at: None,
-                        debug: None,
-                        description: None,
-                        followers_count: None,
-                        follows_count: None,
-                        indexed_at: None,
-                        joined_via_starter_pack: None,
-                        labels: None,
-                        links: None,
-                        pinned_post: None,
-                        posts_count: None,
-                        pronouns: None,
-                        status: None,
-                        verification: None,
-                        viewer: None,
-                        website: None,
-                        extra_data: None,
-                    };
-                    Json(output).into_response()
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        }));
+                        output.created_at = circle_appview::datetime::from_utc(Utc::now());
+                        output.pronouns = Some(String::from("she/her"));
+                        profiles.push(output);
+                    } else if actor == "did:plc:mismatched" {
+                        profiles.push(mock_detailed_profile(
+                            "did:plc:some-other-did",
+                            "other.mock",
+                        ));
+                    }
+                    // Unknown/error DIDs like did:plc:charlie-error are omitted from the batch response
                 }
+
+                Json(petrel_api::generated::app::bsky::actor::get_profiles::Output::new(profiles))
+                    .into_response()
             }
         }),
     );
@@ -1984,7 +1983,8 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
         "Must be served from 5-minute cache"
     );
 
-    // 3. Batch fetch with concurrency -> Alice cached, Charlie fails (falls back), Mismatched fails (falls back)
+    // 3. Batch fetch -> Alice cached, Charlie omitted (falls back), Mismatched ignored (falls back)
+    // Both uncached DIDs are sent in a single getProfiles request (req_counter becomes 2).
     let batch = hydrator
         .get_profiles(&[
             "did:plc:alice-mock",
@@ -1993,6 +1993,11 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
         ])
         .await;
     assert_eq!(batch.len(), 3);
+    assert_eq!(
+        req_counter.load(Ordering::SeqCst),
+        2,
+        "Uncached DIDs in a single get_profiles call must be batched into one getProfiles request"
+    );
     assert_eq!(
         batch.get("did:plc:alice-mock").unwrap().handle.as_str(),
         "alice.mock"
@@ -2045,7 +2050,7 @@ async fn profile_hydration_cached_for_five_minutes_and_fallback_unavailable_on_f
     );
     assert_eq!(
         req_counter.load(Ordering::SeqCst),
-        4,
+        3,
         "Must re-fetch from server after 5-minute cache expiry"
     );
 }
@@ -2059,7 +2064,7 @@ async fn profile_hydration_global_concurrency_ceiling_enforces_maximum_eight_par
     let max_clone = max_concurrent_seen.clone();
 
     let mock_app = Router::new().route(
-        "/xrpc/app.bsky.actor.getProfile",
+        "/xrpc/app.bsky.actor.getProfiles",
         get(move |req: Request<Body>| {
             let active = active_clone.clone();
             let max_seen = max_clone.clone();
@@ -2083,34 +2088,13 @@ async fn profile_hydration_global_concurrency_ceiling_enforces_maximum_eight_par
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 active.fetch_sub(1, Ordering::SeqCst);
 
-                let query = req.uri().query().unwrap_or("");
-                let actor = query.strip_prefix("actor=").unwrap_or("");
-                let output = ProfileViewDetailed {
-                    did: Did::parse(actor).unwrap(),
-                    handle: Handle::parse("user.test").unwrap(),
-                    display_name: None,
-                    avatar: None,
-                    associated: None,
-                    banner: None,
-                    created_at: None,
-                    debug: None,
-                    description: None,
-                    followers_count: None,
-                    follows_count: None,
-                    indexed_at: None,
-                    joined_via_starter_pack: None,
-                    links: None,
-                    labels: None,
-                    pinned_post: None,
-                    posts_count: None,
-                    pronouns: None,
-                    status: None,
-                    verification: None,
-                    viewer: None,
-                    website: None,
-                    extra_data: None,
-                };
-                Json(output).into_response()
+                let actors = parse_actors_query(&req);
+                let profiles = actors
+                    .iter()
+                    .map(|actor| mock_detailed_profile(actor, "user.test"))
+                    .collect();
+                Json(petrel_api::generated::app::bsky::actor::get_profiles::Output::new(profiles))
+                    .into_response()
             }
         }),
     );
@@ -2145,6 +2129,297 @@ async fn profile_hydration_global_concurrency_ceiling_enforces_maximum_eight_par
         "Global concurrency ceiling of 8 permits must never be exceeded (saw {max_seen})"
     );
     assert!(max_seen > 1, "Must have processed requests concurrently");
+}
+
+#[tokio::test]
+async fn profile_hydration_batches_into_chunks_of_25_actors() {
+    let batch_sizes = Arc::new(parking_lot::Mutex::new(Vec::<usize>::new()));
+    let batch_sizes_clone = batch_sizes.clone();
+
+    let mock_app = Router::new().route(
+        "/xrpc/app.bsky.actor.getProfiles",
+        get(move |req: Request<Body>| {
+            let batch_sizes = batch_sizes_clone.clone();
+            async move {
+                let actors = parse_actors_query(&req);
+                batch_sizes.lock().push(actors.len());
+                let profiles = actors
+                    .iter()
+                    .map(|actor| {
+                        let suffix = actor.rsplit('-').next().unwrap_or("0");
+                        mock_detailed_profile(actor, &format!("user{suffix}.test"))
+                    })
+                    .collect();
+                Json(petrel_api::generated::app::bsky::actor::get_profiles::Output::new(profiles))
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let hydrator = ProfileHydrator::new(format!("http://{addr}"), reqwest::Client::new());
+
+    // 60 unique DIDs plus duplicates -> must chunk into 25, 25, 10
+    let owned_dids: Vec<String> = (1..=60)
+        .map(|i| format!("did:plc:batch-actor-{i}"))
+        .collect();
+    let mut query_refs: Vec<&str> = owned_dids.iter().map(String::as_str).collect();
+    query_refs.push(owned_dids[0].as_str());
+    query_refs.push(owned_dids[59].as_str());
+
+    let profiles = hydrator.get_profiles(&query_refs).await;
+    assert_eq!(profiles.len(), 60);
+    for i in 1..=60 {
+        let did = format!("did:plc:batch-actor-{i}");
+        let profile = profiles.get(&did).expect("profile must be present");
+        assert_eq!(profile.handle.as_str(), format!("user{i}.test"));
+    }
+
+    let mut sizes = batch_sizes.lock().clone();
+    sizes.sort_unstable();
+    assert_eq!(
+        sizes,
+        vec![10, 25, 25],
+        "60 unique DIDs must be batched into chunks of at most 25 actors"
+    );
+
+    // Second call must be served entirely from cache with 0 new requests
+    let cached = hydrator.get_profiles(&query_refs).await;
+    assert_eq!(cached.len(), 60);
+    assert_eq!(batch_sizes.lock().len(), 3);
+}
+
+#[tokio::test]
+async fn profile_hydration_coalesces_inflight_dids_and_survives_caller_cancellation() {
+    let total_requests = Arc::new(AtomicUsize::new(0));
+    let requested_dids = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+    let total_clone = total_requests.clone();
+    let dids_clone = requested_dids.clone();
+
+    let mock_app = Router::new().route(
+        "/xrpc/app.bsky.actor.getProfiles",
+        get(move |req: Request<Body>| {
+            let total = total_clone.clone();
+            let dids = dids_clone.clone();
+            async move {
+                total.fetch_add(1, Ordering::SeqCst);
+                let actors = parse_actors_query(&req);
+                dids.lock().extend(actors.iter().cloned());
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let profiles = actors
+                    .iter()
+                    .map(|actor| mock_detailed_profile(actor, "coalesced.test"))
+                    .collect();
+                Json(petrel_api::generated::app::bsky::actor::get_profiles::Output::new(profiles))
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let hydrator = Arc::new(ProfileHydrator::new(
+        format!("http://{addr}"),
+        reqwest::Client::new(),
+    ));
+
+    // 1. 10 concurrent callers asking for the exact same DID via get_profile and get_profiles
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        let h = hydrator.clone();
+        handles.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                h.get_profile("did:plc:coalesce-shared").await
+            } else {
+                h.get_profiles(&["did:plc:coalesce-shared"])
+                    .await
+                    .remove("did:plc:coalesce-shared")
+                    .unwrap()
+            }
+        }));
+    }
+
+    for h in handles {
+        let p = h.await.unwrap();
+        assert_eq!(p.did.as_str(), "did:plc:coalesce-shared");
+        assert_eq!(p.handle.as_str(), "coalesced.test");
+    }
+
+    assert_eq!(
+        total_requests.load(Ordering::SeqCst),
+        1,
+        "Concurrent callers for the same DID must coalesce into a single upstream request"
+    );
+
+    // 2. Cancelled caller must not stall another waiter sharing the same in-flight DID
+    let h1 = hydrator.clone();
+    let caller_a = tokio::spawn(async move { h1.get_profile("did:plc:cancel-shared").await });
+
+    // Give caller_a a brief moment to claim the DID in-flight
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    let h2 = hydrator.clone();
+    let caller_b = tokio::spawn(async move { h2.get_profile("did:plc:cancel-shared").await });
+
+    // Yield so caller_b attaches to the in-flight receiver, then abort caller_a
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    caller_a.abort();
+
+    let result_b = tokio::time::timeout(std::time::Duration::from_secs(2), caller_b)
+        .await
+        .expect("Waiter must not stall after claiming caller is cancelled")
+        .unwrap();
+    assert_eq!(result_b.did.as_str(), "did:plc:cancel-shared");
+    assert_eq!(result_b.handle.as_str(), "coalesced.test");
+
+    let cancel_fetches = requested_dids
+        .lock()
+        .iter()
+        .filter(|d| d.as_str() == "did:plc:cancel-shared")
+        .count();
+    assert_eq!(
+        cancel_fetches, 1,
+        "Coalesced DID must still be fetched only once even when the first caller cancels"
+    );
+}
+
+#[tokio::test]
+async fn profile_hydration_batch_http_error_and_unexpected_did_isolation() {
+    let mock_app = Router::new().route(
+        "/xrpc/app.bsky.actor.getProfiles",
+        get(move |req: Request<Body>| async move {
+            let actors = parse_actors_query(&req);
+            if actors.iter().any(|a| a == "did:plc:trigger-500") {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+
+            let mut profiles = Vec::new();
+            for actor in actors {
+                if actor == "did:plc:valid-in-batch" {
+                    profiles.push(mock_detailed_profile(&actor, "valid.test"));
+                }
+            }
+            // Inject an unexpected DID that was never requested
+            profiles.push(mock_detailed_profile(
+                "did:plc:unexpected-injected",
+                "injected.test",
+            ));
+
+            Json(petrel_api::generated::app::bsky::actor::get_profiles::Output::new(profiles))
+                .into_response()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let hydrator = ProfileHydrator::new(format!("http://{addr}"), reqwest::Client::new());
+
+    // Partial batch: valid DID hydrated, omitted DID falls back, unexpected DID ignored & not cached
+    let partial = hydrator
+        .get_profiles(&["did:plc:valid-in-batch", "did:plc:omitted-in-batch"])
+        .await;
+    assert_eq!(partial.len(), 2);
+    assert_eq!(
+        partial
+            .get("did:plc:valid-in-batch")
+            .unwrap()
+            .handle
+            .as_str(),
+        "valid.test"
+    );
+    assert_eq!(
+        partial
+            .get("did:plc:omitted-in-batch")
+            .unwrap()
+            .handle
+            .as_str(),
+        "handle.invalid"
+    );
+    assert!(!partial.contains_key("did:plc:unexpected-injected"));
+    assert_eq!(
+        hydrator.cached_count().await,
+        2,
+        "Unexpected DID must not be inserted into cache"
+    );
+
+    // HTTP 500 batch error maps affected DIDs to unavailable_profile without failing
+    let errored = hydrator
+        .get_profiles(&["did:plc:trigger-500", "did:plc:alongside-500"])
+        .await;
+    assert_eq!(errored.len(), 2);
+    assert_eq!(
+        errored.get("did:plc:trigger-500").unwrap().handle.as_str(),
+        "handle.invalid"
+    );
+    assert_eq!(
+        errored
+            .get("did:plc:alongside-500")
+            .unwrap()
+            .handle
+            .as_str(),
+        "handle.invalid"
+    );
+}
+
+#[tokio::test]
+async fn profile_hydration_get_profile_enforces_capacity_and_zero_capacity() {
+    let mock_app = Router::new().route(
+        "/xrpc/app.bsky.actor.getProfiles",
+        get(move |req: Request<Body>| async move {
+            let actors = parse_actors_query(&req);
+            let profiles = actors
+                .iter()
+                .map(|actor| mock_detailed_profile(actor, "bounded.test"))
+                .collect();
+            Json(petrel_api::generated::app::bsky::actor::get_profiles::Output::new(profiles))
+                .into_response()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    // get_profile must enforce capacity bounds
+    let bounded =
+        ProfileHydrator::with_capacity(format!("http://{addr}"), reqwest::Client::new(), 5);
+    for i in 0..12 {
+        let did = format!("did:plc:single-cap-{i}");
+        let profile = bounded.get_profile(&did).await;
+        assert_eq!(profile.handle.as_str(), "bounded.test");
+    }
+    assert_eq!(
+        bounded.cached_count().await,
+        5,
+        "get_profile must enforce configured cache capacity"
+    );
+
+    // capacity == 0 must never insert entries or loop indefinitely
+    let zero_cap =
+        ProfileHydrator::with_capacity(format!("http://{addr}"), reqwest::Client::new(), 0);
+    let profile = zero_cap.get_profile("did:plc:zero-cap-1").await;
+    assert_eq!(profile.handle.as_str(), "bounded.test");
+    assert_eq!(
+        zero_cap.cached_count().await,
+        0,
+        "Zero-capacity hydrator must not retain entries"
+    );
 }
 
 #[test]
