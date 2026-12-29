@@ -5,7 +5,9 @@
 //! dangerous destinations.
 
 use crate::error::{AppError, AppResult};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+pub use nest_security::{is_private_ip, is_private_ipv4, is_private_ipv6};
+use nest_security::{is_reserved_or_local_hostname, is_true_localhost_hostname};
+use std::net::{IpAddr, Ipv4Addr};
 use url::{Host, Url};
 
 /// Validates a PDS URL to prevent SSRF attacks.
@@ -71,10 +73,8 @@ pub fn validate_pds_url(url: &str) -> AppResult<()> {
             }
         }
         Host::Domain(domain) => {
-            // Check for localhost variants
-            let domain_lower = domain.to_lowercase();
-            if is_localhost_hostname(&domain_lower) {
-                // Allow localhost only in debug mode with HTTP
+            if is_true_localhost_hostname(domain) {
+                // Allow true localhost only in debug mode (including HTTP)
                 #[cfg(debug_assertions)]
                 {
                     tracing::debug!(scheme = %scheme, host = %host_str, "SSRF: Allowing localhost in debug mode");
@@ -89,6 +89,13 @@ pub fn validate_pds_url(url: &str) -> AppResult<()> {
                         "Invalid PDS URL: localhost not allowed".to_string(),
                     ));
                 }
+            }
+
+            if is_reserved_or_local_hostname(domain) {
+                tracing::warn!(scheme = %scheme, host = %host_str, "SSRF: Blocked reserved/local hostname");
+                return Err(AppError::BadRequest(
+                    "Invalid PDS URL: reserved or local hostname not allowed".to_string(),
+                ));
             }
         }
     }
@@ -121,7 +128,7 @@ pub async fn resolve_and_validate_public_url(url: &str) -> AppResult<(Url, std::
     }
 
     #[cfg(debug_assertions)]
-    if is_localhost_hostname(host) {
+    if is_true_localhost_hostname(host) {
         let addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         return Ok((parsed, addr));
     }
@@ -166,7 +173,7 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             #[cfg(debug_assertions)]
-            if is_localhost_hostname(&host) {
+            if is_true_localhost_hostname(&host) {
                 let addrs: Vec<std::net::SocketAddr> = vec![std::net::SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     0,
@@ -174,6 +181,14 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
                 let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send + 'static> =
                     Box::new(addrs.into_iter());
                 return Ok(iter);
+            }
+
+            if is_reserved_or_local_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF: Host {host} is a reserved or local hostname"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
 
             let addrs = match tokio::net::lookup_host((host.as_str(), 0)).await {
@@ -264,207 +279,6 @@ pub fn build_hardened_raw_http_client() -> Result<reqwest::Client, reqwest::Erro
 /// Maximum response size allowed for OAuth metadata and token responses (2MB)
 pub const MAX_OAUTH_RESPONSE_SIZE: usize = 2 * 1024 * 1024;
 
-/// Check if an IP address is in a private, loopback, or otherwise restricted range
-pub fn is_private_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ipv4) => is_private_ipv4(ipv4),
-        IpAddr::V6(ipv6) => is_private_ipv6(ipv6),
-    }
-}
-
-/// Check if an IPv4 address is private/restricted
-pub fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
-    let octets = ip.octets();
-
-    // Current network ("this host"): 0.0.0.0/8
-    if octets[0] == 0 {
-        return true;
-    }
-
-    // Loopback: 127.0.0.0/8
-    if ip.is_loopback() || octets[0] == 127 {
-        return true;
-    }
-
-    // Private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-    if octets[0] == 10 {
-        return true;
-    }
-    if octets[0] == 172 && (octets[1] >= 16 && octets[1] <= 31) {
-        return true;
-    }
-    if octets[0] == 192 && octets[1] == 168 {
-        return true;
-    }
-
-    // Carrier-grade NAT / Shared address space: 100.64.0.0/10
-    if octets[0] == 100 && (octets[1] >= 64 && octets[1] <= 127) {
-        return true;
-    }
-
-    // Link-local: 169.254.0.0/16
-    if ip.is_link_local() || (octets[0] == 169 && octets[1] == 254) {
-        return true;
-    }
-
-    // IETF Protocol Assignments: 192.0.0.0/24
-    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
-        return true;
-    }
-
-    // Documentation ranges: 192.0.2.0/24 (TEST-NET-1), 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
-    if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-    {
-        return true;
-    }
-
-    // 6to4 relay anycast: 192.88.99.0/24
-    if octets[0] == 192 && octets[1] == 88 && octets[2] == 99 {
-        return true;
-    }
-
-    // RFC 2544 Benchmarking: 198.18.0.0/15 (198.18.0.0 - 198.19.255.255)
-    if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
-        return true;
-    }
-
-    // Multicast: 224.0.0.0/4 (224.0.0.0 - 239.255.255.255)
-    if ip.is_multicast() || (octets[0] >= 224 && octets[0] <= 239) {
-        return true;
-    }
-
-    // Reserved for future use / Broadcast: 240.0.0.0/4 (240.0.0.0 - 255.255.255.255)
-    if octets[0] >= 240 {
-        return true;
-    }
-
-    // Broadcast
-    if ip.is_broadcast() {
-        return true;
-    }
-
-    false
-}
-
-/// Check if an IPv6 address is private/restricted
-pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
-    // Loopback: ::1
-    if ip.is_loopback() {
-        return true;
-    }
-
-    // Unspecified: ::
-    if ip.is_unspecified() {
-        return true;
-    }
-
-    // Multicast: ff00::/8
-    if ip.is_multicast() {
-        return true;
-    }
-    let segments = ip.segments();
-    if (segments[0] & 0xff00) == 0xff00 {
-        return true;
-    }
-
-    // Unique local addresses: fc00::/7 (fc00:: - fdff::)
-    if (segments[0] & 0xfe00) == 0xfc00 {
-        return true;
-    }
-
-    // Link-local: fe80::/10 (fe80:: - febf::)
-    if (segments[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-
-    // Deprecated Site-Local: fec0::/10 (fec0:: - feff::, RFC 3879)
-    if (segments[0] & 0xffc0) == 0xfec0 {
-        return true;
-    }
-
-    // Documentation: 2001:db8::/32 (RFC 3849)
-    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return true;
-    }
-
-    // Benchmarking: 2001:2::/48 (RFC 5180, RFC 8218)
-    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
-        return true;
-    }
-
-    // Documentation: 3fff::/20 (RFC 9637)
-    if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0x0000 {
-        return true;
-    }
-
-    // Discard-Only Address Block: 100::/64 (RFC 6666) and Dummy IPv6 Prefix: 100:0:0:1::/64 (RFC 8504)
-    if segments[0] == 0x0100
-        && segments[1] == 0
-        && segments[2] == 0
-        && (segments[3] == 0 || segments[3] == 1)
-    {
-        return true;
-    }
-
-    // Local-Use IPv4/IPv6 Translation: 64:ff9b:1::/48 (RFC 8215)
-    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
-        return true;
-    }
-
-    // IPv4/IPv6 translation: 64:ff9b::/96 (RFC 6052)
-    if segments[0] == 0x0064
-        && segments[1] == 0xff9b
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0
-    {
-        return true;
-    }
-
-    // 6to4: 2002::/16
-    if segments[0] == 0x2002 {
-        return true;
-    }
-
-    // Segment Routing over IPv6 (SRv6) SIDs: 5f00::/16 (RFC 9602)
-    if segments[0] == 0x5f00 {
-        return true;
-    }
-
-    // IPv4-mapped addresses: ::ffff:0:0/96
-    if let Some(ipv4) = ip.to_ipv4_mapped() {
-        return is_private_ipv4(&ipv4);
-    }
-
-    // IPv4-translated (SIIT): ::ffff:0:0:0/96
-    if segments[0] == 0
-        && segments[1] == 0
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0xffff
-    {
-        let octet0 = (segments[6] >> 8) as u8;
-        let octet1 = (segments[6] & 0xff) as u8;
-        let octet2 = (segments[7] >> 8) as u8;
-        let octet3 = (segments[7] & 0xff) as u8;
-        return is_private_ipv4(&Ipv4Addr::new(octet0, octet1, octet2, octet3));
-    }
-
-    false
-}
-
-/// Check if a hostname is a localhost variant
-fn is_localhost_hostname(host: &str) -> bool {
-    host == "localhost"
-        || host == "localhost.localdomain"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,12 +359,31 @@ mod tests {
         assert!(validate_pds_url("https://[64:ff9b:0:1::]").is_ok()); // outside
         assert!(validate_pds_url("https://[64:ff9b:2::]").is_ok()); // outside
 
-        // IPv6 Benchmarking: 2001:2::/48 (RFC 5180)
-        assert!(validate_pds_url("https://[2001:2::]").is_err()); // start
-        assert!(validate_pds_url("https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]").is_err()); // end
-        assert!(validate_pds_url("https://[2001:2:1::]").is_ok()); // outside
-        assert!(validate_pds_url("https://[2001:1:ffff:ffff:ffff:ffff:ffff:ffff]").is_ok()); // outside
-        assert!(validate_pds_url("https://[2001:3::]").is_ok()); // outside
+        // IPv4 IETF Protocol Assignments: 192.0.0.0/24 with IANA exceptions
+        assert!(validate_pds_url("https://192.0.0.1").is_err());
+        assert!(validate_pds_url("https://192.0.0.8").is_err());
+        assert!(validate_pds_url("https://192.0.0.9").is_ok()); // PCP Anycast (RFC 7723)
+        assert!(validate_pds_url("https://192.0.0.10").is_ok()); // TURN Anycast (RFC 8155)
+        assert!(validate_pds_url("https://192.0.0.11").is_err());
+
+        // IPv6 IETF Protocol Assignments: 2001::/23 (non-global subranges blocked)
+        assert!(validate_pds_url("https://[2001::1]").is_err()); // Teredo (RFC 4380)
+        assert!(validate_pds_url("https://[2001:2::]").is_err()); // Benchmarking start
+        assert!(validate_pds_url("https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]").is_err()); // Benchmarking end
+        assert!(validate_pds_url("https://[2001:2:1::]").is_err()); // Non-global inside 2001::/23
+        assert!(validate_pds_url("https://[2001:1:ffff:ffff:ffff:ffff:ffff:ffff]").is_err()); // Non-global inside 2001::/23
+        assert!(validate_pds_url("https://[2001:10::1]").is_err()); // Deprecated ORCHID
+        assert!(validate_pds_url("https://[2001:01ff:ffff:ffff:ffff:ffff:ffff:ffff]").is_err()); // End of 2001::/23
+
+        // Seven named IANA globally-reachable exceptions inside 2001::/23
+        assert!(validate_pds_url("https://[2001:1::1]").is_ok()); // PCP Anycast
+        assert!(validate_pds_url("https://[2001:1::2]").is_ok()); // TURN Anycast
+        assert!(validate_pds_url("https://[2001:1::3]").is_ok()); // DNS-SD Anycast
+        assert!(validate_pds_url("https://[2001:3::]").is_ok()); // AMT (RFC 7450)
+        assert!(validate_pds_url("https://[2001:4:112::1]").is_ok()); // AS112-v6 (RFC 7535)
+        assert!(validate_pds_url("https://[2001:20::1]").is_ok()); // ORCHIDv2 (RFC 7343)
+        assert!(validate_pds_url("https://[2001:30::1]").is_ok()); // Drone Remote ID DETs (RFC 9374)
+        assert!(validate_pds_url("https://[2001:0200::1]").is_ok()); // First public address outside 2001::/23
 
         // IPv6 SRv6 SIDs: 5f00::/16 (RFC 9602)
         assert!(validate_pds_url("https://[5f00::1]").is_err());
@@ -582,14 +415,38 @@ mod tests {
     }
 
     #[test]
-    fn test_blocks_localhost_variants() {
-        // In release mode, all localhost should be blocked
-        // In debug mode, HTTP localhost is allowed
+    fn test_blocks_localhost_and_reserved_suffix_variants() {
+        // Non-localhost reserved suffixes are ALWAYS blocked (even in debug builds)
+        for url in [
+            "https://printer.local",
+            "https://service.internal",
+            "https://SERVICE.INTERNAL.",
+            "https://router.lan",
+            "https://nas.home.arpa",
+            "https://intranet.corp",
+            "https://hidden.onion",
+            "https://bad.invalid",
+            "https://staging.test",
+            "https://foo.example",
+        ] {
+            assert!(
+                validate_pds_url(url).is_err(),
+                "reserved suffix must always be blocked: {url}"
+            );
+        }
+
+        // Uppercase and trailing-dot localhost variants are recognized as true localhost
+        assert!(is_true_localhost_hostname("LOCALHOST."));
+        assert!(is_reserved_or_local_hostname("LOCALHOST."));
+
+        // In release mode, all localhost variants (including uppercase/trailing-dot) are blocked
         #[cfg(not(debug_assertions))]
         {
             assert!(validate_pds_url("https://localhost").is_err());
             assert!(validate_pds_url("http://localhost").is_err());
+            assert!(validate_pds_url("https://LOCALHOST.").is_err());
             assert!(validate_pds_url("https://test.localhost").is_err());
+            assert!(validate_pds_url("https://localhost.localdomain.").is_err());
         }
     }
 

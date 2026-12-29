@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y \
 COPY Petrel/rust ./Petrel/rust
 COPY PetrelCatbird/rust/petrel-catbird ./PetrelCatbird/rust/petrel-catbird
 COPY PetrelCatbird/lexicons ./PetrelCatbird/lexicons
+COPY nest/nest-security ./nest/nest-security
 COPY nest/circle-appview ./nest/circle-appview
 
 WORKDIR /app/nest/circle-appview

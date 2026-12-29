@@ -1,0 +1,17 @@
+[package]
+name = "nest-security"
+version = "0.1.0"
+edition = "2021"
+description = "Shared SSRF protection and DPoP nonce cache primitives for nest services"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+dashmap = ["dep:dashmap"]
+shuttle = ["dep:shuttle"]
+
+[dependencies]
+dashmap = { version = "6", optional = true }
+shuttle = { version = "0.8", optional = true }
+url = "2"

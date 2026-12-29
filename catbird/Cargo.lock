@@ -633,6 +633,7 @@ dependencies = [
  "k256 0.13.4",
  "lazy_static",
  "multibase",
+ "nest-security",
  "p256 0.13.2",
  "petrel",
  "petrel-catbird",
@@ -2955,6 +2956,14 @@ name = "ndk-context"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
+
+[[package]]
+name = "nest-security"
+version = "0.1.0"
+dependencies = [
+ "dashmap 6.2.1",
+ "url",
+]
 
 [[package]]
 name = "no-std-compat"

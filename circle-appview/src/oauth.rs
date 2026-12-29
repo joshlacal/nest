@@ -1969,67 +1969,19 @@ pub async fn get_with_dpop(
     .await
 }
 
-/// The most recent `DPoP-Nonce` per resource-server origin (RFC 9449 §8:
-/// a server-provided nonce stays valid until the server sends a new one).
-/// A stale nonce only costs the `use_dpop_nonce` retry the uncached path
-/// always paid, so the cache needs no expiry beyond its size bound.
-pub struct DpopNonceCache {
-    nonces: crate::sync_primitives::StdMutex<HashMap<String, String>>,
-    max_entries: usize,
-}
+/// The most recent `DPoP-Nonce` per resource-server origin (RFC 9449 §8).
+/// Re-exported from [`nest_security`] so `circle-appview` shares the same
+/// empty-nonce rejection, tuple-origin validation, and single-entry eviction
+/// policy as `catbird` while using `shuttle::sync::Mutex` under `--features shuttle`.
+pub use nest_security::DpopNonceCache;
 
 const MAX_CACHED_DPOP_NONCES: usize = 1024;
 
-impl Default for DpopNonceCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DpopNonceCache {
-    pub fn new() -> Self {
-        Self::with_capacity(MAX_CACHED_DPOP_NONCES)
-    }
-
-    pub fn with_capacity(max_entries: usize) -> Self {
-        Self {
-            nonces: crate::sync_primitives::StdMutex::new(HashMap::new()),
-            max_entries: max_entries.max(1),
-        }
-    }
-
-    pub fn get(&self, origin: &str) -> Option<String> {
-        self.nonces
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(origin)
-            .cloned()
-    }
-
-    pub fn set(&self, origin: &str, nonce: &str) {
-        let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
-        if nonces.len() >= self.max_entries && !nonces.contains_key(origin) {
-            nonces.clear();
-        }
-        nonces.insert(origin.to_string(), nonce.to_string());
-    }
-
-    pub fn len(&self) -> usize {
-        self.nonces.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 static DPOP_NONCES: std::sync::LazyLock<DpopNonceCache> =
-    std::sync::LazyLock::new(DpopNonceCache::default);
+    std::sync::LazyLock::new(|| DpopNonceCache::with_capacity(MAX_CACHED_DPOP_NONCES));
 
 fn dpop_nonce_origin(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
+    DpopNonceCache::origin_key(url)
 }
 
 fn remember_dpop_nonce_value(cache: &DpopNonceCache, origin: Option<&str>, nonce: Option<&str>) {
@@ -3879,5 +3831,32 @@ mod tests {
             Some(user_did),
             "PAR must include login_hint bound to the initiating user_did"
         );
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    fn dpop_nonce_cache_rejects_empty_nonces_opaque_origins_and_evicts_single_entry() {
+        assert_eq!(
+            dpop_nonce_origin("https://pds.example.com/xrpc/foo").as_deref(),
+            Some("https://pds.example.com")
+        );
+        assert_eq!(dpop_nonce_origin("data:text/plain,hello"), None);
+        assert_eq!(dpop_nonce_origin("file:///etc/passwd"), None);
+
+        let cache = DpopNonceCache::with_capacity(2);
+        cache.set("https://a.example.com", "");
+        assert!(cache.is_empty());
+
+        cache.set("https://a.example.com", "n-a");
+        cache.set("https://b.example.com", "n-b");
+        cache.set("https://c.example.com", "n-c");
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("https://c.example.com").as_deref(), Some("n-c"));
+        let surviving_old = ["https://a.example.com", "https://b.example.com"]
+            .iter()
+            .filter(|o| cache.get(o).is_some())
+            .count();
+        assert_eq!(surviving_old, 1);
     }
 }

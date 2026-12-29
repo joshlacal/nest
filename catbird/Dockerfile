@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libs
 WORKDIR /build
 COPY Petrel/rust Petrel/rust
 COPY PetrelCatbird/rust/petrel-catbird PetrelCatbird/rust/petrel-catbird
+COPY nest/nest-security nest/nest-security
 COPY nest/catbird nest/catbird
 WORKDIR /build/nest/catbird
 RUN cargo build --locked --release --bin catbird

@@ -41,6 +41,7 @@ petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
 # Encryption
 aes-gcm = "0.10"
 dashmap = "6"
+nest-security = { path = "../nest-security", features = ["dashmap"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
