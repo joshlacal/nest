@@ -1323,7 +1323,7 @@ async fn did_resolver_and_profile_hydrator_cache_capacity_and_ttl_eviction() {
     );
 
     // 4. ProfileHydrator standard insertion and TTL eviction test
-    let hydrator = ProfileHydrator::new("https://public.api.bsky.app".into(), http_client);
+    let hydrator = ProfileHydrator::new("https://public.api.bsky.app".into(), http_client.clone());
     for i in 0..50 {
         let did = format!("did:plc:hydrated{i}");
         let profile = ProfileViewBasic {
@@ -1347,6 +1347,48 @@ async fn did_resolver_and_profile_hydrator_cache_capacity_and_ttl_eviction() {
     }
 
     assert_eq!(hydrator.cached_count().await, 50);
+
+    // 5. ProfileHydrator zero-capacity test (must not insert or loop)
+    let zero_hydrator =
+        ProfileHydrator::with_capacity("https://public.api.bsky.app".into(), http_client, 0);
+    zero_hydrator
+        .set_cached_profile_with_time(
+            "did:plc:zero0",
+            ProfileHydrator::unavailable_profile("did:plc:zero0"),
+            now,
+        )
+        .await;
+    assert_eq!(
+        zero_hydrator.cached_count().await,
+        0,
+        "ProfileHydrator with capacity 0 must not insert cache entries"
+    );
+
+    // 6. Updating an existing key with a newer timestamp must not let the stale heap entry evict it
+    let expired = now - std::time::Duration::from_secs(305);
+    small_hydrator
+        .set_cached_profile_with_time(
+            "did:plc:refreshed",
+            ProfileHydrator::unavailable_profile("did:plc:refreshed"),
+            expired,
+        )
+        .await;
+    small_hydrator
+        .set_cached_profile_with_time(
+            "did:plc:refreshed",
+            ProfileHydrator::unavailable_profile("did:plc:refreshed"),
+            now,
+        )
+        .await;
+    // Trigger expired-entry heap popping on next insert
+    small_hydrator
+        .set_cached_profile_with_time(
+            "did:plc:trigger-prune",
+            ProfileHydrator::unavailable_profile("did:plc:trigger-prune"),
+            now,
+        )
+        .await;
+    assert_eq!(small_hydrator.cached_count().await, 5);
 }
 
 #[sqlx::test(migrations = "./migrations")]

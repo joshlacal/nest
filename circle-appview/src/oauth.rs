@@ -2010,7 +2010,9 @@ fn safe_oauth_error(err: &AppError) -> &'static str {
         AppError::InvalidRequest(_) => "invalid_request",
         AppError::Unauthorized(_) => "access_denied",
         AppError::Forbidden(_) => "access_denied",
-        AppError::TooManyRequests(_) => "temporarily_unavailable",
+        AppError::TooManyRequests(_)
+        | AppError::ServiceUnavailable { .. }
+        | AppError::UpstreamUnavailable(_) => "temporarily_unavailable",
         _ => "server_error",
     }
 }
@@ -3858,5 +3860,25 @@ mod tests {
             .filter(|o| cache.get(o).is_some())
             .count();
         assert_eq!(surviving_old, 1);
+    }
+
+    #[test]
+    fn test_safe_oauth_error_maps_retryable_errors_to_temporarily_unavailable() {
+        assert_eq!(
+            safe_oauth_error(&AppError::TooManyRequests("rate limited".into())),
+            "temporarily_unavailable"
+        );
+        assert_eq!(
+            safe_oauth_error(&AppError::service_unavailable("sync lag", 5)),
+            "temporarily_unavailable"
+        );
+        assert_eq!(
+            safe_oauth_error(&AppError::UpstreamUnavailable("space host down".into())),
+            "temporarily_unavailable"
+        );
+        assert_eq!(
+            safe_oauth_error(&AppError::Internal("unexpected".into())),
+            "server_error"
+        );
     }
 }

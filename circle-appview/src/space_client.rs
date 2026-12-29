@@ -640,16 +640,18 @@ impl DefaultSpaceHostTransport {
             self.dns_resolver.resolve_dns(host, port),
         )
         .await
-        .map_err(|_| AppError::Internal(format!("DNS resolution timed out for {host}:{port}")))?
+        .map_err(|_| {
+            AppError::UpstreamUnavailable(format!("DNS resolution timed out for {host}:{port}"))
+        })?
         .map_err(|e| match e {
             AuthReason::SsrfBlocked => AppError::Unauthorized(AuthReason::SsrfBlocked),
-            other => {
-                AppError::Internal(format!("DNS resolution failed for {host}:{port}: {other}"))
-            }
+            other => AppError::UpstreamUnavailable(format!(
+                "DNS resolution failed for {host}:{port}: {other}"
+            )),
         })?;
 
         if addrs.is_empty() {
-            return Err(AppError::Internal(format!(
+            return Err(AppError::UpstreamUnavailable(format!(
                 "DNS resolution returned no addresses for {host}"
             )));
         }
@@ -716,11 +718,14 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 crate::oauth::get_with_dpop(&client, &dpop_key, req_url.as_str(), &access_token)
                     .await
                     .map_err(|e| {
-                        AppError::Internal(format!("Failed to get delegation token: {e}"))
+                        AppError::UpstreamUnavailable(format!(
+                            "Failed to get delegation token: {e}"
+                        ))
                     })?;
 
             if !response.status().is_success() {
                 let status = response.status();
+                let retry_after = parse_retry_after_header(response.headers());
                 let body_bytes = crate::auth::read_bounded_authenticated_response_bytes(
                     response,
                     MAX_SPACE_CREDENTIAL_BYTES,
@@ -728,7 +733,11 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .await
                 .unwrap_or_default();
                 let body = String::from_utf8_lossy(&body_bytes);
-                return Err(parse_xrpc_error(status, &body));
+                return Err(parse_xrpc_error_with_retry_after(
+                    status,
+                    &body,
+                    retry_after,
+                ));
             }
 
             #[derive(Deserialize)]
@@ -769,20 +778,22 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .send()
                 .await
                 .map_err(|e| {
-                    AppError::Internal(format!("Failed to call authorizeSpaceSync: {e}"))
+                    AppError::UpstreamUnavailable(format!("Failed to call authorizeSpaceSync: {e}"))
                 })?;
 
             if !response.status().is_success() {
                 let status = response.status();
+                let retry_after = parse_retry_after_header(response.headers());
                 let body_bytes = crate::auth::read_bounded_authenticated_response_bytes(
                     response,
                     MAX_SPACE_CREDENTIAL_BYTES,
                 )
                 .await
                 .unwrap_or_default();
-                return Err(parse_xrpc_error(
+                return Err(parse_xrpc_error_with_retry_after(
                     status,
                     &String::from_utf8_lossy(&body_bytes),
+                    retry_after,
                 ));
             }
 
@@ -825,7 +836,9 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .apply(client.get(req_url.as_str()))
                 .send()
                 .await
-                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to connect to Space host: {e}"))
+                })?;
 
             if !response.status().is_success() {
                 return Err(credential_use_error(response, "listWriters").await);
@@ -882,7 +895,9 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .apply(client.get(req_url.as_str()))
                 .send()
                 .await
-                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to connect to Space host: {e}"))
+                })?;
 
             if !response.status().is_success() {
                 return Err(credential_use_error(response, "listRepoOps").await);
@@ -940,7 +955,9 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 )
                 .send()
                 .await
-                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to connect to Space host: {e}"))
+                })?;
 
             if !response.status().is_success() {
                 return Err(credential_use_error(response, "getRepo").await);
@@ -1014,7 +1031,9 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .apply(client.get(req_url.as_str()))
                 .send()
                 .await
-                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to connect to Space host: {e}"))
+                })?;
 
             if !response.status().is_success() {
                 return Err(credential_use_error(response, "getLatestCommit").await);
@@ -1072,7 +1091,9 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .apply(client.get(req_url.as_str()))
                 .send()
                 .await
-                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to connect to Space host: {e}"))
+                })?;
 
             if !response.status().is_success() {
                 return Err(credential_use_error(response, "getRecord").await);
@@ -1136,8 +1157,12 @@ impl SpaceHostTransport for DefaultSpaceHostTransport {
                 .timeout(GET_BLOB_TIMEOUT);
             let response = tokio::time::timeout(GET_BLOB_ANSWER_TIMEOUT, request.send())
                 .await
-                .map_err(|_| AppError::Internal("Space host did not answer getBlob".into()))?
-                .map_err(|e| AppError::Internal(format!("Failed to connect to Space host: {e}")))?;
+                .map_err(|_| {
+                    AppError::UpstreamUnavailable("Space host did not answer getBlob".into())
+                })?
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to connect to Space host: {e}"))
+                })?;
 
             let status = response.status();
             if !status.is_success() {
@@ -1928,18 +1953,22 @@ impl SpaceClient {
             let client = self.transport.build_pinned_client(&req_url).await?;
             let resp = crate::oauth::get_with_dpop(&client, &dpop_key, req_url.as_str(), &token)
                 .await
-                .map_err(|e| AppError::Internal(format!("Failed to fetch listMembers: {e}")))?;
+                .map_err(|e| {
+                    AppError::UpstreamUnavailable(format!("Failed to fetch listMembers: {e}"))
+                })?;
             if !resp.status().is_success() {
                 let status = resp.status();
+                let retry_after = parse_retry_after_header(resp.headers());
                 let body_bytes = crate::auth::read_bounded_authenticated_response_bytes(
                     resp,
                     crate::oauth::MAX_OAUTH_RESPONSE_BYTES,
                 )
                 .await
                 .unwrap_or_default();
-                return Err(parse_xrpc_error(
+                return Err(parse_xrpc_error_with_retry_after(
                     status,
                     &String::from_utf8_lossy(&body_bytes),
+                    retry_after,
                 ));
             }
 
@@ -2032,9 +2061,10 @@ impl SpaceClient {
         let client = self.transport.build_pinned_client(&req_url).await?;
         let resp = crate::oauth::get_with_dpop(&client, &dpop_key, req_url.as_str(), &token)
             .await
-            .map_err(|e| AppError::Internal(format!("Failed to fetch getSpace: {e}")))?;
+            .map_err(|e| AppError::UpstreamUnavailable(format!("Failed to fetch getSpace: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = parse_retry_after_header(resp.headers());
             let body_bytes = crate::auth::read_bounded_authenticated_response_bytes(
                 resp,
                 crate::oauth::MAX_OAUTH_RESPONSE_BYTES,
@@ -2042,7 +2072,11 @@ impl SpaceClient {
             .await
             .unwrap_or_default();
             let body = String::from_utf8_lossy(&body_bytes);
-            return Err(parse_xrpc_error(status, &body));
+            return Err(parse_xrpc_error_with_retry_after(
+                status,
+                &body,
+                retry_after,
+            ));
         }
 
         // Nov-12 renamed the returned identifier to `space`. Bind it so a
@@ -2764,22 +2798,48 @@ struct XrpcErrorPayload {
     message: Option<String>,
 }
 
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::error::parse_retry_after_header_value)
+}
+
 /// Map every declared XRPC error, while retaining the credential-specific
 /// reasons callers use to evict a rejected credential.
 async fn credential_use_error(response: reqwest::Response, _op: &str) -> AppError {
     let status = response.status();
+    let retry_after = parse_retry_after_header(response.headers());
     let body = crate::auth::read_bounded_authenticated_response_bytes(
         response,
         MAX_SPACE_CREDENTIAL_BYTES,
     )
     .await
     .unwrap_or_default();
-    parse_xrpc_error(status, &String::from_utf8_lossy(&body))
+    parse_xrpc_error_with_retry_after(status, &String::from_utf8_lossy(&body), retry_after)
 }
 
 pub fn parse_xrpc_error(status: reqwest::StatusCode, body: &str) -> AppError {
+    parse_xrpc_error_with_retry_after(status, body, None)
+}
+
+pub fn parse_xrpc_error_with_retry_after(
+    status: reqwest::StatusCode,
+    body: &str,
+    retry_after_secs: Option<u64>,
+) -> AppError {
     if status.is_server_error() {
-        return AppError::Internal(format!("Upstream server error ({status})"));
+        return AppError::UpstreamUnavailable(format!("Upstream server error ({status})"));
+    }
+
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = retry_after_secs
+            .map(crate::error::clamp_retry_after_secs)
+            .unwrap_or(crate::error::DEFAULT_RETRY_AFTER_SECS);
+        return AppError::too_many_requests_with_retry_after(
+            "Upstream rate limit exceeded",
+            retry_after,
+        );
     }
 
     let payload: XrpcErrorPayload = match serde_json::from_str(body) {
@@ -2904,20 +2964,20 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_xrpc_error_5xx_with_semantic_code_is_internal() {
+    fn test_parse_xrpc_error_5xx_with_semantic_code_is_upstream_unavailable() {
         let err = parse_xrpc_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"error":"SpaceNotFound","message":"database failed"}"#,
         );
         match err {
-            AppError::Internal(msg) => {
+            AppError::UpstreamUnavailable(msg) => {
                 assert!(
                     msg.contains("Upstream server error (500"),
-                    "500 with SpaceNotFound must be internal error, got: {msg}"
+                    "500 with SpaceNotFound must be upstream unavailable, got: {msg}"
                 );
             }
             other => panic!(
-                "Expected AppError::Internal for 500 error, got: {:?}",
+                "Expected AppError::UpstreamUnavailable for 500 error, got: {:?}",
                 other
             ),
         }
@@ -2927,14 +2987,14 @@ mod tests {
             r#"{"error":"AppNotAuthorized","message":"gateway bad"}"#,
         );
         match err2 {
-            AppError::Internal(msg) => {
+            AppError::UpstreamUnavailable(msg) => {
                 assert!(
                     msg.contains("Upstream server error (502"),
-                    "502 with AppNotAuthorized must be internal error, got: {msg}"
+                    "502 with AppNotAuthorized must be upstream unavailable, got: {msg}"
                 );
             }
             other => panic!(
-                "Expected AppError::Internal for 502 error, got: {:?}",
+                "Expected AppError::UpstreamUnavailable for 502 error, got: {:?}",
                 other
             ),
         }
@@ -2944,16 +3004,64 @@ mod tests {
             r#"{"error":"SpaceDeleted","message":"server overloaded"}"#,
         );
         match err3 {
-            AppError::Internal(msg) => {
+            AppError::UpstreamUnavailable(msg) => {
                 assert!(
                     msg.contains("Upstream server error (503"),
-                    "503 with SpaceDeleted must be internal error, got: {msg}"
+                    "503 with SpaceDeleted must be upstream unavailable, got: {msg}"
                 );
             }
             other => panic!(
-                "Expected AppError::Internal for 503 error, got: {:?}",
+                "Expected AppError::UpstreamUnavailable for 503 error, got: {:?}",
                 other
             ),
+        }
+    }
+
+    #[test]
+    fn test_parse_xrpc_error_429_maps_to_too_many_requests_with_clamped_retry_after() {
+        let err_default = parse_xrpc_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"RateLimitExceeded","message":"slow down"}"#,
+        );
+        match err_default {
+            AppError::TooManyRequests(rl) => {
+                assert_eq!(rl.retry_after_secs, crate::error::DEFAULT_RETRY_AFTER_SECS);
+            }
+            other => panic!("Expected TooManyRequests for 429, got: {:?}", other),
+        }
+
+        let err_header = parse_xrpc_error_with_retry_after(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<html>429 Too Many Requests</html>",
+            Some(45),
+        );
+        match err_header {
+            AppError::TooManyRequests(rl) => {
+                assert_eq!(rl.retry_after_secs, 45);
+                assert!(!rl.message.contains("<html>"));
+            }
+            other => panic!(
+                "Expected TooManyRequests for non-JSON 429, got: {:?}",
+                other
+            ),
+        }
+
+        let err_clamped_high =
+            parse_xrpc_error_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "", Some(99999));
+        match err_clamped_high {
+            AppError::TooManyRequests(rl) => {
+                assert_eq!(rl.retry_after_secs, crate::error::MAX_RETRY_AFTER_SECS);
+            }
+            other => panic!("Expected TooManyRequests for 429, got: {:?}", other),
+        }
+
+        let err_clamped_low =
+            parse_xrpc_error_with_retry_after(StatusCode::TOO_MANY_REQUESTS, "", Some(0));
+        match err_clamped_low {
+            AppError::TooManyRequests(rl) => {
+                assert_eq!(rl.retry_after_secs, crate::error::MIN_RETRY_AFTER_SECS);
+            }
+            other => panic!("Expected TooManyRequests for 429, got: {:?}", other),
         }
     }
 
@@ -3101,7 +3209,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dns_transport_failure_is_internal_not_unauthorized() {
+    async fn test_dns_transport_failure_is_upstream_unavailable_not_unauthorized() {
         let transport = DefaultSpaceHostTransport::with_dns_resolver(Arc::new(FailingDnsResolver));
         let url = url::Url::parse("https://space.example.com/xrpc/endpoint").unwrap();
         let err = transport
@@ -3110,17 +3218,106 @@ mod tests {
             .expect_err("DNS failure must fail");
 
         match err {
-            AppError::Internal(msg) => {
+            AppError::UpstreamUnavailable(msg) => {
                 assert!(
                     msg.contains("DNS resolution failed"),
-                    "DNS failure must be internal error, got: {msg}"
+                    "DNS failure must be upstream unavailable, got: {msg}"
                 );
             }
             other => panic!(
-                "Expected AppError::Internal for DNS failure, got: {:?}",
+                "Expected AppError::UpstreamUnavailable for DNS failure, got: {:?}",
                 other
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn default_transport_propagates_429_retry_after_5xx_and_preserves_get_blob_4xx_refusal() {
+        use axum::response::IntoResponse;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+        let auth = credential_headers(&key, "cred", REPO);
+
+        // 1. Upstream 429 with Retry-After header propagates clamped numeric Retry-After.
+        let server_429 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "42")
+                    .set_body_string("rate limited by upstream"),
+            )
+            .mount(&server_429)
+            .await;
+        let transport = DefaultSpaceHostTransport::with_loopback(true);
+        let target_429 = url::Url::parse(&format!(
+            "{}/xrpc/com.atproto.space.getBlob",
+            server_429.uri()
+        ))
+        .unwrap();
+        let err_429 = transport
+            .get_blob(&target_429, &auth, SPACE, REPO, CID, 1024)
+            .await
+            .expect_err("429 must fail");
+        let resp_429 = err_429.into_response();
+        assert_eq!(resp_429.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp_429
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .expect("429 must carry Retry-After"),
+            "42"
+        );
+
+        // 2. Upstream 503 returns HTTP 502 UpstreamUnavailable with redacted message.
+        let server_503 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .respond_with(
+                ResponseTemplate::new(503).set_body_string("secret-internal-host.local crashed"),
+            )
+            .mount(&server_503)
+            .await;
+        let target_503 = url::Url::parse(&format!(
+            "{}/xrpc/com.atproto.space.getBlob",
+            server_503.uri()
+        ))
+        .unwrap();
+        let err_503 = transport
+            .get_blob(&target_503, &auth, SPACE, REPO, CID, 1024)
+            .await
+            .expect_err("503 must fail");
+        assert!(matches!(err_503, AppError::UpstreamUnavailable(_)));
+        let resp_503 = err_503.into_response();
+        assert_eq!(resp_503.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(resp_503.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&bytes);
+        assert!(!body_str.contains("secret-internal-host.local"));
+
+        // 3. Unrecognized upstream 4xx on getBlob still maps to HTTP 404 NotFound.
+        let server_418 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .respond_with(ResponseTemplate::new(418).set_body_string("<html>refused</html>"))
+            .mount(&server_418)
+            .await;
+        let target_418 = url::Url::parse(&format!(
+            "{}/xrpc/com.atproto.space.getBlob",
+            server_418.uri()
+        ))
+        .unwrap();
+        let err_418 = transport
+            .get_blob(&target_418, &auth, SPACE, REPO, CID, 1024)
+            .await
+            .expect_err("418 must fail");
+        assert!(
+            matches!(err_418, AppError::NotFound(_)),
+            "unrecognized getBlob 4xx must still map to NotFound, got: {err_418:?}"
+        );
     }
 
     #[derive(Default)]
