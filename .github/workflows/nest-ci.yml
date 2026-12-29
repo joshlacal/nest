@@ -6,10 +6,6 @@ name: nest CI
 
 on:
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE*'
-      - 'TODO.md'
   push:
     branches: [main]
     paths-ignore:
@@ -53,10 +49,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check Rust toolchain parity
+      - name: Check Rust toolchain parity and matrix script
         run: |
           ./scripts/check-rust-toolchain.sh
           ./scripts/test/check-rust-toolchain-test.sh
+          ./scripts/test/compute-service-matrix-test.sh
 
       - name: Detect changed paths
         id: filter
@@ -73,6 +70,7 @@ jobs:
               - 'scripts/canonical-sibling-provenance.conf'
               - 'scripts/check-canonical-sibling-provenance.sh'
               - 'scripts/check-rust-toolchain.sh'
+              - 'scripts/compute-service-matrix.sh'
               - '.github/workflows/**'
             catbird_dockerfile:
               - 'catbird/Dockerfile'
@@ -88,44 +86,7 @@ jobs:
           CIRCLE_APPVIEW: ${{ steps.filter.outputs.circle_appview }}
           CATBIRD_DOCKERFILE: ${{ steps.filter.outputs.catbird_dockerfile }}
           CIRCLE_APPVIEW_DOCKERFILE: ${{ steps.filter.outputs.circle_appview_dockerfile }}
-        run: |
-          set -euo pipefail
-          services=()
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$SHARED" = "true" ]; then
-            services=(catbird circle-appview)
-          else
-            if [ "$CATBIRD" = "true" ]; then services+=(catbird); fi
-            if [ "$CIRCLE_APPVIEW" = "true" ]; then services+=(circle-appview); fi
-          fi
-
-          dockerfiles=()
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            dockerfiles=(catbird circle-appview)
-          else
-            if [ "$CATBIRD_DOCKERFILE" = "true" ]; then dockerfiles+=(catbird); fi
-            if [ "$CIRCLE_APPVIEW_DOCKERFILE" = "true" ]; then dockerfiles+=(circle-appview); fi
-          fi
-
-          if [ "${#services[@]}" -gt 0 ]; then
-            services_json=$(printf '%s\n' "${services[@]}" | jq -R . | jq -sc .)
-            has_services=true
-          else
-            services_json='[]'
-            has_services=false
-          fi
-
-          if [ "${#dockerfiles[@]}" -gt 0 ]; then
-            dockerfiles_json=$(printf '%s\n' "${dockerfiles[@]}" | jq -R . | jq -sc .)
-            has_dockerfiles=true
-          else
-            dockerfiles_json='[]'
-            has_dockerfiles=false
-          fi
-
-          echo "services=$services_json" >> "$GITHUB_OUTPUT"
-          echo "has_services=$has_services" >> "$GITHUB_OUTPUT"
-          echo "dockerfiles=$dockerfiles_json" >> "$GITHUB_OUTPUT"
-          echo "has_dockerfiles=$has_dockerfiles" >> "$GITHUB_OUTPUT"
+        run: ./scripts/compute-service-matrix.sh --with-dockerfiles
 
   test:
     name: ${{ matrix.service }}
