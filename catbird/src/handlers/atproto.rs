@@ -1814,72 +1814,16 @@ async fn proxy_circle_request(
 
     let limit = circle_response_limit(lexicon);
     let response = request.send().await?;
-    let status = response.status().as_u16();
-    let mut headers = response.headers().clone();
-    let had_content_encoding = headers.remove(reqwest::header::CONTENT_ENCODING).is_some();
-    let content_length = if had_content_encoding {
-        headers.remove(reqwest::header::CONTENT_LENGTH);
-        None
-    } else {
-        headers
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok())
-    };
-    if content_length.is_some_and(|length| length > limit) {
-        return Err(AppError::ResponseTooLarge(
-            "Circle AppView response is too large".into(),
-        ));
-    }
-
-    let mut held_permit = if content_length.is_none()
-        || had_content_encoding
-        || content_length.is_some_and(|length| length > crate::services::STREAM_THRESHOLD)
-    {
-        Some(
-            state
-                .active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-        )
-    } else {
-        None
-    };
-
     let session_id_str = session.id.to_string();
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > limit {
-            return Err(AppError::ResponseTooLarge(
-                "Circle AppView response is too large".into(),
-            ));
-        }
-        if held_permit.is_none() && bytes.len() + chunk.len() > crate::services::STREAM_THRESHOLD {
-            held_permit = Some(
-                state
-                    .active_stream_semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-            );
-        }
-        state
-            .rate_limit
-            .check_and_record_bytes(&session_id_str, chunk.len() as u64)
-            .await
-            .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-        bytes.extend_from_slice(&chunk);
-    }
-
-    headers.insert(
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::HeaderValue::from(bytes.len()),
-    );
-
-    Ok((status, headers, bytes::Bytes::from(bytes)))
+    crate::services::read_bounded_response(
+        response,
+        limit,
+        &state.active_stream_semaphore,
+        &state.rate_limit,
+        Some(&session_id_str),
+        "Circle AppView response is too large",
+    )
+    .await
 }
 
 const MAX_INTEL_REQUEST_BODY_SIZE: usize = 64 * 1024;
@@ -1971,75 +1915,20 @@ async fn proxy_intel_request(
     }
 
     let max_response_size = max_intel_response_size(lexicon);
-    let response_size_error = || {
-        AppError::ResponseTooLarge(format!(
+    let response = request.send().await?;
+    let session_id_str = session.id.to_string();
+    crate::services::read_bounded_response(
+        response,
+        max_response_size,
+        &state.active_stream_semaphore,
+        &state.rate_limit,
+        Some(&session_id_str),
+        format!(
             "Intel service response exceeds {} MiB",
             max_response_size / (1024 * 1024)
-        ))
-    };
-    let response = request.send().await?;
-    let status = response.status().as_u16();
-    let mut headers = response.headers().clone();
-    let had_content_encoding = headers.remove(reqwest::header::CONTENT_ENCODING).is_some();
-    let content_length = if had_content_encoding {
-        headers.remove(reqwest::header::CONTENT_LENGTH);
-        None
-    } else {
-        headers
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok())
-    };
-    if content_length.is_some_and(|length| length > max_response_size) {
-        return Err(response_size_error());
-    }
-
-    let mut held_permit = if content_length.is_none()
-        || had_content_encoding
-        || content_length.is_some_and(|length| length > crate::services::STREAM_THRESHOLD)
-    {
-        Some(
-            state
-                .active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-        )
-    } else {
-        None
-    };
-
-    let session_id_str = session.id.to_string();
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > max_response_size {
-            return Err(response_size_error());
-        }
-        if held_permit.is_none() && bytes.len() + chunk.len() > crate::services::STREAM_THRESHOLD {
-            held_permit = Some(
-                state
-                    .active_stream_semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-            );
-        }
-        state
-            .rate_limit
-            .check_and_record_bytes(&session_id_str, chunk.len() as u64)
-            .await
-            .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-        bytes.extend_from_slice(&chunk);
-    }
-
-    headers.insert(
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::HeaderValue::from(bytes.len()),
-    );
-
-    Ok((status, headers, bytes::Bytes::from(bytes)))
+        ),
+    )
+    .await
 }
 
 /// Sensitive PDS session, credential-management and account-deletion XRPC
@@ -2553,24 +2442,11 @@ pub async fn proxy_xrpc(
         .await?;
 
         metrics::record_proxy_request(&lexicon, status, start.elapsed().as_secs_f64());
-        let mut response = Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
-        for (name, value) in response_headers.iter() {
-            if matches!(
-                name.as_str(),
-                "content-type"
-                    | "content-length"
-                    | "content-disposition"
-                    | "cache-control"
-                    | "etag"
-                    | "last-modified"
-            ) {
-                if let Ok(value) = value.to_str() {
-                    response = response.header(name.as_str(), value);
-                }
-            }
-        }
-        return Ok(response.body(Body::from(response_body)).unwrap());
+        return Ok(crate::services::build_filtered_proxy_response(
+            status,
+            &response_headers,
+            response_body,
+        ));
     }
 
     if CIRCLE_ENDPOINTS.contains(&lexicon.as_str()) {
@@ -2599,24 +2475,11 @@ pub async fn proxy_xrpc(
         .await?;
 
         metrics::record_proxy_request(&lexicon, status, start.elapsed().as_secs_f64());
-        let mut response = Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
-        for (name, value) in response_headers.iter() {
-            if matches!(
-                name.as_str(),
-                "content-type"
-                    | "content-length"
-                    | "content-disposition"
-                    | "cache-control"
-                    | "etag"
-                    | "last-modified"
-            ) {
-                if let Ok(value) = value.to_str() {
-                    response = response.header(name.as_str(), value);
-                }
-            }
-        }
-        return Ok(response.body(Body::from(response_body)).unwrap());
+        return Ok(crate::services::build_filtered_proxy_response(
+            status,
+            &response_headers,
+            response_body,
+        ));
     }
 
     // Check if this is an MLS lexicon and direct routing is enabled
