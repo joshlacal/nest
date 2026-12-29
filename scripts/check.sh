@@ -26,7 +26,7 @@ step() {
 require_tool() {
   local cmd=$1 hint=$2
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    printf 'check FAILED: missing required tool `%s` (%s)\n' "$cmd" "$hint" >&2
+    printf 'check FAILED: missing required tool "%s" (%s)\n' "$cmd" "$hint" >&2
     exit 1
   fi
 }
