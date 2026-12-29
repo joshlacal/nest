@@ -1422,4 +1422,120 @@ mod tests {
             .unwrap()
             .ends_with('\u{2026}'));
     }
+
+    #[test]
+    fn emoji_and_chat_decision_notifications_fit_fcm_data_limit() {
+        let registration = RegistrationRow {
+            id: uuid::Uuid::nil(),
+            did: "did:plc:recipient".to_string(),
+            device_token: "fcm-device-token-123".to_string(),
+            platform: "android".to_string(),
+            app_id: "blue.catbird".to_string(),
+            service_did: None,
+            age_restricted: false,
+            is_active: true,
+            apns_environment: None,
+        };
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let display_name = family.repeat(25);
+
+        // 120 family emoji in post + 25 in display name (4,250 value bytes in body,
+        // title, and actorLabel alone; 4,269 key+value bytes before identifiers).
+        let mut emoji_row = queue_row("reply");
+        emoji_row.event_path = "app.bsky.feed.post/3emoji".to_string();
+        emoji_row.subject_uri = Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.thread_root_uri =
+            Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.event_record_json = json!({ "text": family.repeat(120) });
+
+        let mut emoji_notif = build_notification(
+            &emoji_row,
+            &PushPreferencesDocument::default(),
+            Some(&display_name),
+            AlertExtras {
+                actor_avatar_url: Some(
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/bafkreiavatar@jpeg",
+                ),
+                ..Default::default()
+            },
+        );
+        emoji_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+        );
+        let emoji_env =
+            super::super::fcm::build_social_or_chat_fcm_envelope(&registration, &emoji_notif)
+                .unwrap();
+        let emoji_data = &emoji_env["message"]["data"];
+        let emoji_serialized_len = serde_json::to_vec(emoji_data).unwrap().len();
+        assert!(
+            emoji_serialized_len <= super::super::fcm::FCM_MAX_DATA_PAYLOAD_BYTES,
+            "emoji reply FCM data was {emoji_serialized_len} bytes"
+        );
+        let emoji_body = emoji_data["body"].as_str().unwrap();
+        assert!(emoji_body.ends_with('\u{2026}'));
+        assert!(emoji_body
+            .strip_suffix('\u{2026}')
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+        assert_eq!(emoji_data["recipientDid"], "did:plc:recipient");
+        assert_eq!(emoji_data["reason"], "reply");
+        assert_eq!(
+            emoji_data["pushDeliveryId"],
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+
+        // Chat notification with 120 family emoji repeated in both `body` and `messageText`.
+        let mut chat_row = queue_row("chat_message");
+        chat_row.event_record_json = json!({
+            "convoId": "convo-emoji-1",
+            "messageId": "msg-emoji-1",
+            "sealedText": sealed(&family.repeat(120), "did:plc:recipient", "msg-emoji-1"),
+        });
+        let mut chat_notif = build_notification(
+            &chat_row,
+            &PushPreferencesDocument::default(),
+            Some(&display_name),
+            AlertExtras::default(),
+        );
+        chat_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "16b2d004-4027-41ba-8d7b-590d619a95ba".to_string(),
+        );
+        assert_eq!(
+            chat_notif
+                .custom_data
+                .get("messageText")
+                .map(String::as_str),
+            Some(chat_notif.body.as_str())
+        );
+
+        let chat_env =
+            super::super::fcm::build_social_or_chat_fcm_envelope(&registration, &chat_notif)
+                .unwrap();
+        let chat_data = &chat_env["message"]["data"];
+        let chat_serialized_len = serde_json::to_vec(chat_data).unwrap().len();
+        assert!(
+            chat_serialized_len <= super::super::fcm::FCM_MAX_DATA_PAYLOAD_BYTES,
+            "chat FCM data was {chat_serialized_len} bytes"
+        );
+        assert_eq!(chat_data["body"], chat_data["messageText"]);
+        let chat_body = chat_data["body"].as_str().unwrap();
+        assert!(chat_body.ends_with('\u{2026}'));
+        assert!(chat_body
+            .strip_suffix('\u{2026}')
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+        assert_eq!(chat_data["recipientDid"], "did:plc:recipient");
+        assert_eq!(chat_data["convoId"], "convo-emoji-1");
+        assert_eq!(chat_data["messageId"], "msg-emoji-1");
+        assert_eq!(chat_data["type"], "chat_message");
+        assert_eq!(
+            chat_data["pushDeliveryId"],
+            "16b2d004-4027-41ba-8d7b-590d619a95ba"
+        );
+    }
 }

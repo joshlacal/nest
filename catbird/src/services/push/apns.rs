@@ -20,10 +20,10 @@ use super::types::RegistrationRow;
 /// Maximum serialized UTF-8 byte length permitted by APNs for alert payloads.
 pub const APNS_MAX_PAYLOAD_BYTES: usize = 4096;
 
-const ELLIPSIS: &str = "\u{2026}";
-const ELLIPSIS_JSON_BYTES: usize = ELLIPSIS.len();
-const MIN_BODY_JSON_BYTES: usize = 128;
-const MIN_LABEL_JSON_BYTES: usize = 64;
+pub(super) const ELLIPSIS: &str = "\u{2026}";
+pub(super) const ELLIPSIS_JSON_BYTES: usize = ELLIPSIS.len();
+pub(super) const MIN_BODY_JSON_BYTES: usize = 128;
+pub(super) const MIN_LABEL_JSON_BYTES: usize = 64;
 
 /// Optional or redundant custom metadata keys that may be dropped in priority
 /// order when truncating alert copy alone is not enough to fit `APNS_MAX_PAYLOAD_BYTES`.
@@ -42,7 +42,7 @@ const OPTIONAL_DATA_KEYS: &[&str] = &[
 
 /// Core routing and delivery metadata preserved in the safe reduced fallback
 /// payload whenever it fits.
-const CORE_DATA_KEYS: &[&str] = &[
+pub(super) const CORE_DATA_KEYS: &[&str] = &[
     "reason",
     "type",
     "recipientDid",
@@ -134,7 +134,7 @@ impl PayloadLike for NotificationPayload<'_> {
 
 /// Exact UTF-8 byte length of `value` after JSON string escaping (excluding the
 /// surrounding quotes), matching `serde_json::to_string`.
-fn json_escaped_len(value: &str) -> usize {
+pub(super) fn json_escaped_len(value: &str) -> usize {
     value
         .bytes()
         .map(|b| match b {
@@ -147,7 +147,7 @@ fn json_escaped_len(value: &str) -> usize {
 
 /// Truncates `value` on Unicode extended grapheme cluster boundaries so that
 /// its JSON-escaped UTF-8 byte length is at most `max_json_bytes`.
-fn truncate_to_json_bytes(value: &str, max_json_bytes: usize) -> String {
+pub(super) fn truncate_to_json_bytes(value: &str, max_json_bytes: usize) -> String {
     if json_escaped_len(value) <= max_json_bytes {
         return value.to_string();
     }
@@ -186,7 +186,7 @@ fn truncate_to_json_bytes(value: &str, max_json_bytes: usize) -> String {
 
 /// Like `truncate_to_json_bytes`, preserving surrounding curly quotation marks
 /// (`“...”`) for liked/reposted post previews when space allows.
-fn truncate_body_preserving_quotes(value: &str, max_json_bytes: usize) -> String {
+pub(super) fn truncate_body_preserving_quotes(value: &str, max_json_bytes: usize) -> String {
     if json_escaped_len(value) <= max_json_bytes {
         return value.to_string();
     }
@@ -203,7 +203,7 @@ fn truncate_body_preserving_quotes(value: &str, max_json_bytes: usize) -> String
     truncate_to_json_bytes(value, max_json_bytes)
 }
 
-fn safe_fallback_body(notification: &ApnsNotification) -> &'static str {
+pub(super) fn safe_fallback_body(notification: &ApnsNotification) -> &'static str {
     if notification.custom_data.get("type").map(String::as_str) == Some("chat_message") {
         return "New message";
     }
@@ -1298,6 +1298,8 @@ mod tests {
         assert_eq!(json["aps"]["alert"]["title"], "Catbird");
         assert_eq!(json["aps"]["alert"]["body"], "Replied to you");
         assert!(json.get("oversizedExtra").is_none());
+        assert_eq!(json["recipientDid"], registration.did);
+        assert_eq!(json["reason"], "reply");
         assert_eq!(
             json["pushDeliveryId"],
             "ca896c16-a404-47b0-842c-90fb5aefc5ce"
