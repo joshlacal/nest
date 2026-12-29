@@ -2,7 +2,7 @@
 //!
 //! Verifies:
 //! 1. Authorized `mls-ds` wake delivers `nest`-owned APNs `aps = {"alert": {"body": "New message"}, "mutable-content": 1}`
-//!    + structured `catbird` payload with `apns-collapse-id = hex(SHA256(push_key || conversation_id))[..32]`,
+//!    plus structured `catbird` payload with `apns-collapse-id = hex(SHA256(push_key || conversation_id))[..32]`,
 //!    and binds `push_key` to the user's DID-resolved `#atproto_mls` service DID (including self-hosted DSes).
 //! 2. Cross-DS `push_key` spoofing & enumeration: wrong `caller_ds_did` or unknown `push_key` returns uniform
 //!    `202 Accepted`, sends `0` APNs/FCM calls, and increments `catbird_push_gateway_spoofed_caller_total`.
@@ -28,7 +28,7 @@ fn verifying_key(secret: &p256::SecretKey) -> SpaceVerifyingKey {
 use axum::{
     body::{to_bytes, Body},
     extract::State,
-    http::{HeaderMap, HeaderValue, Request, StatusCode},
+    http::{Request, StatusCode},
     Extension, Json,
 };
 use base64::{
@@ -352,7 +352,7 @@ async fn authorized_wake_delivers_nest_owned_aps_and_supports_self_hosted_ds() {
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: device_id.clone().into(),
+            device_id: device_id.clone(),
             native_token: native_token.into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -475,7 +475,7 @@ async fn authorized_wake_delivers_nest_owned_aps_and_supports_self_hosted_ds() {
         Extension(bob_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "fcm_token_bob_1234567890".into(),
             platform: RegisterKeyPlatform::Fcm,
         }),
@@ -536,7 +536,7 @@ async fn wrong_caller_ds_did_and_unknown_keys_return_uniform_202_with_zero_apns_
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "0123456789abcdef0123456789abcdef".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -650,7 +650,7 @@ async fn replayed_jti_and_tampered_body_fail_with_401() {
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "0123456789abcdef0123456789abcdef".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -754,7 +754,7 @@ async fn oversized_ciphertext_2201_bytes_and_injected_display_fields_return_400(
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "0123456789abcdef0123456789abcdef".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -850,7 +850,7 @@ async fn unregistered_token_returns_410_only_to_authorized_ds_and_202_to_unautho
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "dead_apns_token_0123456789abcdef".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -972,7 +972,7 @@ async fn rate_bucket_enforces_burst_10_and_blocks_cross_ds_bucket_exhaustion() {
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "0123456789abcdef0123456789abcdef".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -1119,8 +1119,8 @@ async fn register(
         Extension(session.clone()),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: device_id.to_string().into(),
-            native_token: token.to_string().into(),
+            device_id: device_id.to_string(),
+            native_token: token.to_string(),
             platform: RegisterKeyPlatform::Apns,
         }),
     )
@@ -1471,7 +1471,7 @@ async fn try_register(env: &TestGatewayEnv, account: &str) -> Result<String, (St
         Extension(make_session(account)),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "0123456789abcdef0123456789abcdef".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
@@ -1740,7 +1740,7 @@ async fn deliver_accepts_invite_link_wake_kinds_end_to_end() {
         Extension(alice_session),
         Json(RegisterKey {
             app_id: "blue.catbird".into(),
-            device_id: Uuid::new_v4().to_string().into(),
+            device_id: Uuid::new_v4().to_string(),
             native_token: "apns_token_invite_link_wakes_1234567890".into(),
             platform: RegisterKeyPlatform::Apns,
         }),
