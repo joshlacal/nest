@@ -88,12 +88,14 @@ assert_contains(on_block_ci, "\n  workflow_dispatch:", "nest-ci workflow_dispatc
 assert_contains(on_block_ci, "\n  workflow_call:", "nest-ci workflow_call trigger")
 assert_not_contains(on_block_ci, "\n  push:", "nest-ci push trigger")
 
-changes_block_ci = nest_ci.split("\n  changes:", 1)[1].split("\n  test:", 1)[0]
+changes_block_ci = nest_ci.split("\n  changes:", 1)[1].split("\n  static-checks:", 1)[0]
 assert_not_contains(changes_block_ci, "actions/checkout@", "checkout in nest-ci changes job")
 
+assert_contains(nest_ci, "\n  static-checks:\n    name: Static checks\n", "nest-ci static-checks job")
+assert_contains(nest_ci, 'rustfmt --edition 2021 --check "${rust_files[@]}"', "nest-ci rustfmt validation")
+assert_contains(nest_ci, 'shellcheck "${shell_scripts[@]}"', "nest-ci shellcheck validation")
 assert_contains(nest_ci, "\n  test:\n    name: ${{ matrix.service }}\n", "nest-ci required check job name")
-assert_contains(nest_ci, "run: cargo fmt -- --check", "nest-ci cargo fmt validation")
-assert_contains(nest_ci, "run: cargo clippy --locked", "nest-ci cargo clippy validation")
+assert_contains(nest_ci, "run: cargo clippy --locked --all-targets -- -D warnings", "nest-ci cargo clippy validation")
 assert_contains(nest_ci, "run: cargo test --locked --no-fail-fast", "nest-ci cargo test validation")
 assert_contains(
     nest_ci,
