@@ -1,0 +1,39 @@
+name: Run nest static checks
+description: Check Rust formatting, lint shell scripts with ShellCheck, and run workflow selection tests.
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Rustfmt
+      uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+      with:
+        toolchain: 1.97.1
+        components: rustfmt
+
+    - name: Check Rust formatting
+      shell: bash
+      run: |
+        mapfile -d '' rust_files < <(find catbird circle-appview -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z)
+        if (( ${#rust_files[@]} == 0 )); then
+          echo "No Rust files found under catbird/ or circle-appview/" >&2
+          exit 1
+        fi
+        rustfmt --edition 2021 --check "${rust_files[@]}"
+
+    - name: Lint shell scripts with ShellCheck
+      shell: bash
+      run: |
+        if ! command -v shellcheck >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+        fi
+        mapfile -d '' shell_scripts < <(find scripts ops -type f -name '*.sh' -print0 | sort -z)
+        if (( ${#shell_scripts[@]} == 0 )); then
+          echo "No shell scripts found under scripts/ or ops/" >&2
+          exit 1
+        fi
+        shellcheck "${shell_scripts[@]}"
+
+    - name: Test workflow service selection
+      shell: bash
+      run: scripts/test/workflow-service-selection-test.sh

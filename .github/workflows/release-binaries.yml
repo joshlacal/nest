@@ -102,7 +102,7 @@ jobs:
               while IFS= read -r path; do
                 case "$path" in
                   "") ;;
-                  scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|.github/workflows/*)
+                  scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|.github/workflows/*|.github/actions/*)
                     catbird=true
                     circle_appview=true
                     ;;
@@ -135,15 +135,62 @@ jobs:
           echo "services=$services" >> "$GITHUB_OUTPUT"
           echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
 
-  ci:
-    name: CI
+  static-checks:
+    name: Release static checks
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run static checks
+        uses: ./.github/actions/nest-static-checks
+
+  test:
+    name: ${{ matrix.service }}
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.has_changes == 'true'
-    uses: ./.github/workflows/nest-ci.yml
-    with:
-      services: ${{ needs.changes.outputs.services }}
-    secrets:
-      CATBIRD_INTEL_READ_TOKEN: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Debug info roughly triples the test target size and is not needed in CI.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5440:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      # A throwaway Redis on another port for the disposable-fixture tests.
+      redis-disposable:
+        image: redis:7
+        ports: ["6390:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Run service tests
+        uses: ./nest/.github/actions/nest-service-test
+        with:
+          service: ${{ matrix.service }}
+          catbird-intel-read-token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
 
   build:
     name: Build ${{ matrix.service }}
@@ -250,7 +297,7 @@ jobs:
 
   publish:
     name: Attest and publish ${{ matrix.service }}
-    needs: [changes, ci, build]
+    needs: [changes, static-checks, test, build]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.has_changes == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
