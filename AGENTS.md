@@ -15,21 +15,25 @@
 ## Build, Lint & Test
 
 ```bash
+# Static checks enforced by CI (no database, Redis, or sibling checkouts required)
+find catbird circle-appview -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z | xargs -0 rustfmt --edition 2021 --check
+find scripts ops -type f -name '*.sh' -print0 | sort -z | xargs -0 shellcheck
+
 # Verify pinned Petrel and PetrelCatbird sibling commits before building or releasing
 ./scripts/check-canonical-sibling-provenance.sh
 
 # 1. catbird/ BFF gateway
-(cd catbird && cargo fmt -- --check && cargo clippy --locked && cargo test --locked)
+(cd catbird && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 (cd catbird && cargo run --locked --bin catbird)
 
 # 2. circle-appview/ encrypted Circles AppView
-(cd circle-appview && cargo fmt -- --check && cargo clippy --locked && cargo test --locked)
+(cd circle-appview && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 (cd circle-appview && cargo test --locked --features shuttle --test shuttle_access_and_nonce)
 ```
 
 ### CI & `CATBIRD_INTEL_READ_TOKEN` Gating (`.github/workflows/nest-ci.yml`)
 
-`nest-ci.yml` tests `catbird` and `circle-appview` in parallel on Rust `1.97.1` with PostgreSQL 16 (`127.0.0.1:5440`) and disposable Redis (`127.0.0.1:6390`, plus host `127.0.0.1:6379` for isolated OAuth upgrade spawns):
+`nest-ci.yml` runs a container-free `static-checks` job (`rustfmt --edition 2021 --check` across `catbird/` and `circle-appview/`, plus `shellcheck` across `scripts/` and `ops/`) in parallel with the `test` matrix (`cargo clippy --locked --all-targets -- -D warnings` followed by `cargo test --locked`) for `catbird` and `circle-appview` on Rust `1.97.1` with PostgreSQL 16 (`127.0.0.1:5440`) and disposable Redis (`127.0.0.1:6390`, plus host `127.0.0.1:6379` for isolated OAuth upgrade spawns):
 
 - `catbird/tests/intel_xrpc_proxy_tests.rs` exercises the live `catbird-intel` proxy against a real Bun `catbird-intel` server when `../../catbird-intel` is checked out beside `nest`.
 - Because `joshlacal/catbird-intel` is a private repository, CI checks `secrets.CATBIRD_INTEL_READ_TOKEN` (`#73`): when present, CI clones `catbird-intel`, installs Bun `2.2.0`, and runs `bun install --frozen-lockfile`; when absent (e.g., public fork runs), the optional checkout steps are skipped cleanly without failing `cargo test`.
