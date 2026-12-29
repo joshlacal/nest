@@ -2410,9 +2410,9 @@ mod passthrough_tests {
     use flate2::Compression;
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     use std::io::Write;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use uuid::Uuid;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Starts a minimal in-process Redis RESP responder so tests that only need
