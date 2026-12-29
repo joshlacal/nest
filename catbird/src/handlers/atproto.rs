@@ -2280,6 +2280,8 @@ fn forwards_proxy_response_header(name: &str) -> bool {
     matches!(
         name,
         "content-type"
+            | "content-encoding"
+            | "content-length"
             | "cache-control"
             | "etag"
             | "last-modified"
@@ -2557,7 +2559,7 @@ pub async fn proxy_xrpc(
     let client = AtProtoClient::new(state.clone());
     let session_dpop = dpop_data.map(|ext| ext.0);
     let proxy_response = client
-        .proxy_request(
+        .proxy_request_passthrough(
             &session,
             method,
             &path,
@@ -2581,7 +2583,12 @@ pub async fn proxy_xrpc(
             body: response_body,
             ..
         } => {
-            let response_shape = json_shape(&response_body);
+            let response_shape = if resp_headers.contains_key(axum::http::header::CONTENT_ENCODING)
+            {
+                None
+            } else {
+                json_shape(&response_body)
+            };
             tracing::info!(
                 request_id = %request_id,
                 status = status,
@@ -2622,7 +2629,7 @@ pub async fn proxy_xrpc(
                 .header(axum::http::header::CONTENT_LENGTH, response_body.len());
             for (name, value) in resp_headers.iter() {
                 let name_str = name.as_str();
-                if forwards_proxy_response_header(name_str) {
+                if name_str != "content-length" && forwards_proxy_response_header(name_str) {
                     response = response.header(name, value);
                 }
             }
@@ -2645,12 +2652,30 @@ pub async fn proxy_xrpc(
                 max_bytes = max_bytes,
                 "[BFF-RESP] PDS response (streaming)"
             );
+            if status >= 400 {
+                tracing::warn!(
+                    request_id = %request_id,
+                    lexicon = %lexicon,
+                    status = status,
+                    "[BFF-RESP-ERR] PDS error response (streaming)"
+                );
+            }
             if (200..300).contains(&status) {
                 crate::services::chat_poll::activity::record_proxied_activity(
                     &state,
                     &session.did,
                     &lexicon,
                 );
+                if let Err(err) =
+                    apply_moderation_mutation(&state, &session, &lexicon, &body_bytes).await
+                {
+                    tracing::warn!(
+                        lexicon = %lexicon,
+                        user = %session.did,
+                        error = %err,
+                        "Failed to apply moderation mutation to push state"
+                    );
+                }
             }
             let mut response = Response::builder()
                 .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
@@ -3519,6 +3544,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: Some(key),
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -3717,6 +3743,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: Some(key),
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -3836,6 +3863,8 @@ mod space_response_header_tests {
     #[test]
     fn forwards_http_signature_mac_headers_only() {
         for name in [
+            "content-encoding",
+            "content-length",
             "atproto-space-commit",
             "atproto-space-record",
             "signature-input",
