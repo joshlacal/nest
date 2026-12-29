@@ -1,7 +1,6 @@
 //! Local-only failure injection for poller transaction and catch-up semantics.
 use super::super::types::{LogMessage, LogMessageEvent, LogSender};
 use super::*;
-use sqlx::Row;
 
 struct TestDb {
     admin: Pool<Postgres>,
@@ -349,7 +348,7 @@ async fn poller_live_getlog_priming_and_reopening_emit_no_push() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
     let db = TestDb::new().await;
-    let row = db.account().await;
+    let _ = db.account().await;
     sqlx::query("UPDATE chat_poll_state SET primed_at = NULL, chat_cursor = NULL, last_successful_poll_at = NULL")
         .execute(&db.pool).await.unwrap();
     let row = db.row().await;
@@ -395,6 +394,7 @@ async fn poller_live_getlog_priming_and_reopening_emit_no_push() {
         dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
         session_encryption_key: None,
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
         session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         session_index_readiness: Arc::new(tokio::sync::Notify::new()),

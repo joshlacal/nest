@@ -509,14 +509,12 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
- "blake3",
  "bytes",
  "chrono",
  "ciborium",
  "cid",
  "ed25519-dalek",
  "futures-util",
- "hkdf 0.12.4",
  "hmac 0.12.1",
  "k256 0.13.4",
  "multibase",
@@ -534,7 +532,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sfv",
  "sha2 0.10.9",
  "shuttle",
  "sqlx",
@@ -3066,26 +3063,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ref-cast"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
-dependencies = [
- "ref-cast-impl",
-]
-
-[[package]]
-name = "ref-cast-impl"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.4",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3548,17 +3525,6 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
-]
-
-[[package]]
-name = "sfv"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
-dependencies = [
- "base64 0.23.1",
- "indexmap",
- "ref-cast",
 ]
 
 [[package]]
