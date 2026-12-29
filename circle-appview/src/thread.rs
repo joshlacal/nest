@@ -118,11 +118,43 @@ LIMIT $5
 "#;
 
 /// Recursive CTE that traverses replies downwards up to `max_depth` and `budget`,
-/// preserving deterministic `(depth ASC, created_at ASC, uri ASC)` ordering and cycle safety.
+/// enforcing the remaining reply budget during expansion while preserving deterministic
+/// `(depth ASC, created_at ASC, uri ASC)` ordering, cycle safety, and active membership checks.
 #[doc(hidden)]
 pub const REPLIES_CTE_SQL: &str = r#"
-WITH RECURSIVE reply_tree AS (
-    (
+WITH RECURSIVE auth AS (
+    SELECT 1
+    FROM circles c
+    JOIN circle_member_cache m
+      ON m.space_uri = c.space_uri
+     AND m.member_did = $3
+     AND m.can_read = true
+    JOIN circle_member_cache_meta meta
+      ON meta.space_uri = c.space_uri
+     AND meta.app_access_granted = true
+     AND meta.access_epoch = c.access_epoch
+     AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
+    WHERE c.space_uri = $2
+      AND c.deleted_at IS NULL
+      AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
+      AND c.app_access_granted = true
+),
+reply_tree AS (
+    SELECT
+        base.uri,
+        base.cid,
+        base.space_uri,
+        base.author_did,
+        base.record_json,
+        base.indexed_at,
+        base.created_at,
+        base.parent_uri,
+        base.root_uri,
+        base.collection,
+        base.depth,
+        base.path,
+        ($6::BIGINT - COUNT(*) OVER ()) AS remaining_budget
+    FROM (
         SELECT
             r.uri,
             r.cid,
@@ -144,7 +176,8 @@ WITH RECURSIVE reply_tree AS (
                 END
             ] AS path
         FROM circle_records r
-        WHERE r.space_uri = $2
+        WHERE EXISTS (SELECT 1 FROM auth)
+          AND r.space_uri = $2
           AND r.parent_uri = ANY($1)
           AND r.collection = ANY($4)
           AND r.deleted_at IS NULL
@@ -153,47 +186,67 @@ WITH RECURSIVE reply_tree AS (
           AND NOT (r.uri = ANY($1::TEXT[]))
         ORDER BY r.created_at ASC, r.uri ASC
         LIMIT $6
-    )
+    ) base
 
     UNION ALL
 
     SELECT
-        r.uri,
-        r.cid,
-        r.space_uri,
-        r.author_did,
-        r.record_json,
-        r.indexed_at,
-        r.created_at,
-        r.parent_uri,
-        r.root_uri,
-        r.collection,
-        t.depth + 1 AS depth,
-        t.path || ARRAY[
+        sub.uri,
+        sub.cid,
+        sub.space_uri,
+        sub.author_did,
+        sub.record_json,
+        sub.indexed_at,
+        sub.created_at,
+        sub.parent_uri,
+        sub.root_uri,
+        sub.collection,
+        sub.depth,
+        sub.path,
+        (sub.prev_remaining - COUNT(*) OVER ()) AS remaining_budget
+    FROM (
+        SELECT
             r.uri,
-            CASE
-                WHEN LEFT(r.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.uri FROM LENGTH($2) + 2)
-                WHEN LEFT(r.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.uri FROM 6)
-                ELSE r.uri
-            END
-        ] AS path
-    FROM reply_tree t
-    JOIN circle_records r
-      ON r.space_uri = $2
-     AND r.parent_uri = ANY(ARRAY[
-         t.uri,
-         CASE
-             WHEN LEFT(t.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(t.uri FROM LENGTH($2) + 2)
-             WHEN LEFT(t.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(t.uri FROM 6)
-             ELSE t.uri
-         END
-     ])
-     AND r.collection = ANY($4)
-     AND r.deleted_at IS NULL
-     AND NOT r.stale_key
-     AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
-     AND NOT (r.uri = ANY(t.path))
-    WHERE t.depth < $5
+            r.cid,
+            r.space_uri,
+            r.author_did,
+            r.record_json,
+            r.indexed_at,
+            r.created_at,
+            r.parent_uri,
+            r.root_uri,
+            r.collection,
+            t.depth + 1 AS depth,
+            t.path || ARRAY[
+                r.uri,
+                CASE
+                    WHEN LEFT(r.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(r.uri FROM LENGTH($2) + 2)
+                    WHEN LEFT(r.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(r.uri FROM 6)
+                    ELSE r.uri
+                END
+            ] AS path,
+            t.remaining_budget AS prev_remaining,
+            ROW_NUMBER() OVER (ORDER BY r.created_at ASC, r.uri ASC) AS rn
+        FROM reply_tree t
+        JOIN circle_records r
+          ON r.space_uri = $2
+         AND r.parent_uri = ANY(ARRAY[
+             t.uri,
+             CASE
+                 WHEN LEFT(t.uri, LENGTH($2) + 1) = $2 || '/' THEN 'at://' || SUBSTRING(t.uri FROM LENGTH($2) + 2)
+                 WHEN LEFT(t.uri, 5) = 'at://' THEN $2 || '/' || SUBSTRING(t.uri FROM 6)
+                 ELSE t.uri
+             END
+         ])
+         AND r.collection = ANY($4)
+         AND r.deleted_at IS NULL
+         AND NOT r.stale_key
+         AND r.author_did NOT IN (SELECT did FROM circle_inactive_dids)
+         AND NOT (r.uri = ANY(t.path))
+        WHERE t.depth < $5
+          AND t.remaining_budget > 0
+    ) sub
+    WHERE sub.rn <= sub.prev_remaining
 )
 SELECT
     rt.uri,
@@ -208,20 +261,6 @@ SELECT
     rt.collection,
     rt.depth
 FROM reply_tree rt
-JOIN circles c
-  ON c.space_uri = rt.space_uri
- AND c.deleted_at IS NULL
- AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
- AND c.app_access_granted = true
-JOIN circle_member_cache m
-  ON m.space_uri = rt.space_uri
- AND m.member_did = $3
- AND m.can_read = true
-JOIN circle_member_cache_meta meta
-  ON meta.space_uri = rt.space_uri
- AND meta.app_access_granted = true
- AND meta.access_epoch = c.access_epoch
- AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
 ORDER BY rt.depth ASC, rt.created_at ASC, rt.uri ASC
 LIMIT $6
 "#;

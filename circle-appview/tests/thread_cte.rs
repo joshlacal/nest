@@ -1072,3 +1072,378 @@ async fn explain_confirms_btree_index_scans_without_regexp_replace(pool: PgPool)
     );
     assert!(!rc_plan.contains("REGEXP_REPLACE"));
 }
+
+fn find_plan_node<'a>(
+    plan: &'a serde_json::Value,
+    node_type: &str,
+) -> Option<&'a serde_json::Value> {
+    if plan.get("Node Type").and_then(|v| v.as_str()) == Some(node_type) {
+        return Some(plan);
+    }
+    if let Some(plans) = plan.get("Plans").and_then(|v| v.as_array()) {
+        for child in plans {
+            if let Some(found) = find_plan_node(child, node_type) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn wide_two_level_reply_tree_bounds_recursive_work_and_response_size(pool: PgPool) {
+    let state = setup_state(&pool).await;
+    let base_time = Utc::now() - Duration::hours(2);
+
+    let target_uri = format!("{SPACE_1}/{ALICE_DID}/app.bsky.feed.post/3l7wide2root");
+    let target_std = format!("at://{ALICE_DID}/app.bsky.feed.post/3l7wide2root");
+    insert_post(
+        &pool,
+        SPACE_1,
+        &target_uri,
+        ALICE_DID,
+        "3l7wide2root",
+        "Wide 2-level root",
+        base_time,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // Seed an inactive author whose replies must be excluded during expansion
+    let inactive_did = "did:plc:inactive-cte-author";
+    sqlx::query(
+        "INSERT INTO circle_account_status (did, active, status, pds_url, source_seq, relay_url)
+         VALUES ($1, false, 'deactivated', 'https://pds.fixture.example.com', 1, 'wss://relay.fixture.example.com/')
+         ON CONFLICT (did) DO UPDATE SET active = false, status = 'deactivated'",
+    )
+    .bind(inactive_did)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let inactive_reply_uri = format!("{SPACE_1}/{inactive_did}/app.bsky.feed.post/3l7inact0000");
+    insert_post(
+        &pool,
+        SPACE_1,
+        &inactive_reply_uri,
+        inactive_did,
+        "3l7inact0000",
+        "Inactive author reply",
+        base_time + Duration::milliseconds(1),
+        Some(&target_uri),
+        Some(&target_uri),
+        None,
+    )
+    .await;
+
+    // Seed 499 active direct replies (depth 1) and 20 children each (9,980 depth-2 replies = 10,479 total)
+    let dummy_json =
+        json!({"$type": "app.bsky.feed.post", "text": "wide", "createdAt": base_time.to_rfc3339()});
+    let dummy_cid = compute_record_cid(&dummy_json);
+    sqlx::query(
+        r#"
+        INSERT INTO circle_records (uri, cid, space_uri, author_did, collection, rkey, record_json, created_at, indexed_at, parent_uri, root_uri)
+        SELECT
+            $1 || '/' || $2 || '/app.bsky.feed.post/3l7w1_' || LPAD(g::TEXT, 4, '0'),
+            $6,
+            $1,
+            $2,
+            'app.bsky.feed.post',
+            '3l7w1_' || LPAD(g::TEXT, 4, '0'),
+            $3,
+            $4 + (g || ' milliseconds')::INTERVAL,
+            $4 + (g || ' milliseconds')::INTERVAL,
+            $5,
+            $5
+        FROM generate_series(1, 499) AS g
+        "#,
+    )
+    .bind(SPACE_1)
+    .bind(BOB_DID)
+    .bind(&dummy_json)
+    .bind(base_time + Duration::seconds(1))
+    .bind(&target_uri)
+    .bind(&dummy_cid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO circle_records (uri, cid, space_uri, author_did, collection, rkey, record_json, created_at, indexed_at, parent_uri, root_uri)
+        SELECT
+            $1 || '/' || $2 || '/app.bsky.feed.post/3l7w2_' || LPAD(p::TEXT, 4, '0') || '_' || LPAD(c::TEXT, 2, '0'),
+            $7,
+            $1,
+            $2,
+            'app.bsky.feed.post',
+            '3l7w2_' || LPAD(p::TEXT, 4, '0') || '_' || LPAD(c::TEXT, 2, '0'),
+            $3,
+            $4 + ((p * 20 + c) || ' milliseconds')::INTERVAL,
+            $4 + ((p * 20 + c) || ' milliseconds')::INTERVAL,
+            $1 || '/' || $5 || '/app.bsky.feed.post/3l7w1_' || LPAD(p::TEXT, 4, '0'),
+            $6
+        FROM generate_series(1, 499) AS p
+        CROSS JOIN generate_series(1, 20) AS c
+        "#,
+    )
+    .bind(SPACE_1)
+    .bind(ALICE_DID)
+    .bind(&dummy_json)
+    .bind(base_time + Duration::seconds(10))
+    .bind(BOB_DID)
+    .bind(&target_uri)
+    .bind(&dummy_cid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("ANALYZE circle_records")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 1. Measure recursive work with EXPLAIN (ANALYZE, FORMAT JSON) on REPLIES_CTE_SQL
+    let variants = vec![target_uri.clone(), target_std.clone()];
+    let collections = vec!["app.bsky.feed.post"];
+    let explain_json: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {REPLIES_CTE_SQL}"))
+            .bind(&variants)
+            .bind(SPACE_1)
+            .bind(BOB_DID)
+            .bind(&collections)
+            .bind(6_i32)
+            .bind(499_i64)
+            .fetch_one(&pool)
+            .await
+            .expect("EXPLAIN ANALYZE must succeed");
+
+    let root_plan = &explain_json[0]["Plan"];
+    let rec_union = find_plan_node(root_plan, "Recursive Union")
+        .expect("Expected Recursive Union node in REPLIES_CTE_SQL plan");
+    let materialized_rows = rec_union["Actual Rows"]
+        .as_u64()
+        .expect("Recursive Union must report Actual Rows");
+    assert_eq!(
+        materialized_rows, 499,
+        "Recursive Union must stop once anchor fills 499-reply budget (not materialize all 10,479 rows); plan:\n{}",
+        serde_json::to_string_pretty(&explain_json).unwrap()
+    );
+
+    // Verify the recursive branch itself materialized 0 rows
+    let rec_plans = rec_union["Plans"]
+        .as_array()
+        .expect("Recursive Union must have anchor and recursive plans");
+    assert_eq!(rec_plans.len(), 2);
+    let recursive_branch_rows = rec_plans[1]["Actual Rows"]
+        .as_u64()
+        .expect("Recursive branch must report Actual Rows");
+    assert_eq!(
+        recursive_branch_rows, 0,
+        "Recursive branch must emit 0 rows when anchor exhausts budget"
+    );
+
+    // 2. Verify end-to-end get_post_thread response size and deterministic sibling order
+    let out = get_post_thread(
+        &state,
+        BOB_DID,
+        &target_std,
+        SPACE_1,
+        Some(6),
+        Some(80),
+        false,
+    )
+    .await
+    .expect("get_post_thread must succeed");
+    let (reply_count, max_depth) = count_reply_nodes_and_depth(out.thread.replies.as_ref());
+    assert_eq!(reply_count, 499);
+    assert_eq!(max_depth, 1);
+
+    let d1_replies = out.thread.replies.as_ref().unwrap();
+    assert_eq!(d1_replies.len(), 499);
+    for (idx, item) in d1_replies.iter().enumerate() {
+        let ThreadViewPostReplies::ThreadViewPost(tvp) = item else {
+            panic!("expected ThreadViewPost");
+        };
+        let expected_uri = format!("at://{BOB_DID}/app.bsky.feed.post/3l7w1_{:04}", idx + 1);
+        assert_eq!(tvp.post.uri.as_str(), expected_uri);
+        assert!(tvp.replies.is_none());
+    }
+
+    // 3. Verify non-member / unauthorized user triggers zero recursive work
+    let non_member_explain: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {REPLIES_CTE_SQL}"))
+            .bind(&variants)
+            .bind(SPACE_1)
+            .bind("did:plc:unauthorized-viewer")
+            .bind(&collections)
+            .bind(6_i32)
+            .bind(499_i64)
+            .fetch_one(&pool)
+            .await
+            .expect("EXPLAIN ANALYZE for non-member must succeed");
+    let non_member_union = find_plan_node(&non_member_explain[0]["Plan"], "Recursive Union")
+        .expect("Expected Recursive Union node");
+    assert_eq!(
+        non_member_union["Actual Rows"].as_u64().unwrap(),
+        0,
+        "Unauthorized viewer must materialize 0 rows in Recursive Union"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn partial_anchor_exhausts_budget_at_depth_two_without_expanding_depth_three(pool: PgPool) {
+    let state = setup_state(&pool).await;
+    let base_time = Utc::now() - Duration::hours(2);
+
+    let target_uri = format!("{SPACE_1}/{ALICE_DID}/app.bsky.feed.post/3l7w3root000");
+    let target_std = format!("at://{ALICE_DID}/app.bsky.feed.post/3l7w3root000");
+    insert_post(
+        &pool,
+        SPACE_1,
+        &target_uri,
+        ALICE_DID,
+        "3l7w3root000",
+        "3-level partial anchor root",
+        base_time,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // 50 direct replies (depth 1), 20 children each (1,000 depth-2), 5 grandchildren each (5,000 depth-3)
+    let dummy_json = json!({"$type": "app.bsky.feed.post", "text": "wide3", "createdAt": base_time.to_rfc3339()});
+    let dummy_cid = compute_record_cid(&dummy_json);
+    sqlx::query(
+        r#"
+        INSERT INTO circle_records (uri, cid, space_uri, author_did, collection, rkey, record_json, created_at, indexed_at, parent_uri, root_uri)
+        SELECT
+            $1 || '/' || $2 || '/app.bsky.feed.post/3l7p1_' || LPAD(g::TEXT, 3, '0'),
+            $6,
+            $1,
+            $2,
+            'app.bsky.feed.post',
+            '3l7p1_' || LPAD(g::TEXT, 3, '0'),
+            $3,
+            $4 + (g || ' milliseconds')::INTERVAL,
+            $4 + (g || ' milliseconds')::INTERVAL,
+            $5,
+            $5
+        FROM generate_series(1, 50) AS g
+        "#,
+    )
+    .bind(SPACE_1)
+    .bind(BOB_DID)
+    .bind(&dummy_json)
+    .bind(base_time + Duration::seconds(1))
+    .bind(&target_uri)
+    .bind(&dummy_cid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO circle_records (uri, cid, space_uri, author_did, collection, rkey, record_json, created_at, indexed_at, parent_uri, root_uri)
+        SELECT
+            $1 || '/' || $2 || '/app.bsky.feed.post/3l7p2_' || LPAD(p::TEXT, 3, '0') || '_' || LPAD(c::TEXT, 2, '0'),
+            $7,
+            $1,
+            $2,
+            'app.bsky.feed.post',
+            '3l7p2_' || LPAD(p::TEXT, 3, '0') || '_' || LPAD(c::TEXT, 2, '0'),
+            $3,
+            $4 + ((p * 20 + c) || ' milliseconds')::INTERVAL,
+            $4 + ((p * 20 + c) || ' milliseconds')::INTERVAL,
+            $1 || '/' || $5 || '/app.bsky.feed.post/3l7p1_' || LPAD(p::TEXT, 3, '0'),
+            $6
+        FROM generate_series(1, 50) AS p
+        CROSS JOIN generate_series(1, 20) AS c
+        "#,
+    )
+    .bind(SPACE_1)
+    .bind(ALICE_DID)
+    .bind(&dummy_json)
+    .bind(base_time + Duration::seconds(10))
+    .bind(BOB_DID)
+    .bind(&target_uri)
+    .bind(&dummy_cid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO circle_records (uri, cid, space_uri, author_did, collection, rkey, record_json, created_at, indexed_at, parent_uri, root_uri)
+        SELECT
+            $1 || '/' || $2 || '/app.bsky.feed.post/3l7p3_' || LPAD(p::TEXT, 3, '0') || '_' || LPAD(c::TEXT, 2, '0') || '_' || LPAD(gc::TEXT, 2, '0'),
+            $7,
+            $1,
+            $2,
+            'app.bsky.feed.post',
+            '3l7p3_' || LPAD(p::TEXT, 3, '0') || '_' || LPAD(c::TEXT, 2, '0') || '_' || LPAD(gc::TEXT, 2, '0'),
+            $3,
+            $4 + ((p * 100 + c * 5 + gc) || ' milliseconds')::INTERVAL,
+            $4 + ((p * 100 + c * 5 + gc) || ' milliseconds')::INTERVAL,
+            $1 || '/' || $5 || '/app.bsky.feed.post/3l7p2_' || LPAD(p::TEXT, 3, '0') || '_' || LPAD(c::TEXT, 2, '0'),
+            $6
+        FROM generate_series(1, 50) AS p
+        CROSS JOIN generate_series(1, 20) AS c
+        CROSS JOIN generate_series(1, 5) AS gc
+        "#,
+    )
+    .bind(SPACE_1)
+    .bind(BOB_DID)
+    .bind(&dummy_json)
+    .bind(base_time + Duration::seconds(100))
+    .bind(ALICE_DID)
+    .bind(&target_uri)
+    .bind(&dummy_cid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("ANALYZE circle_records")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let variants = vec![target_uri.clone(), target_std.clone()];
+    let collections = vec!["app.bsky.feed.post"];
+    let explain_json: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {REPLIES_CTE_SQL}"))
+            .bind(&variants)
+            .bind(SPACE_1)
+            .bind(BOB_DID)
+            .bind(&collections)
+            .bind(6_i32)
+            .bind(499_i64)
+            .fetch_one(&pool)
+            .await
+            .expect("EXPLAIN ANALYZE must succeed");
+
+    let rec_union = find_plan_node(&explain_json[0]["Plan"], "Recursive Union")
+        .expect("Expected Recursive Union node");
+    let materialized_rows = rec_union["Actual Rows"].as_u64().unwrap();
+    assert_eq!(
+        materialized_rows, 499,
+        "Recursive Union must materialize exactly 499 rows (50 depth-1 + 449 depth-2) and never expand depth-3"
+    );
+
+    let out = get_post_thread(
+        &state,
+        BOB_DID,
+        &target_std,
+        SPACE_1,
+        Some(6),
+        Some(80),
+        false,
+    )
+    .await
+    .expect("get_post_thread must succeed");
+    let (reply_count, max_depth) = count_reply_nodes_and_depth(out.thread.replies.as_ref());
+    assert_eq!(reply_count, 499);
+    assert_eq!(max_depth, 2);
+}
