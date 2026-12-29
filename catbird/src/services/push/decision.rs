@@ -1329,4 +1329,97 @@ mod tests {
             Some(format!("quotes:{acct}:{quoted_hash}").as_str())
         );
     }
+
+    #[test]
+    fn emoji_and_json_escaped_decision_notifications_fit_apns_serialized_limit() {
+        use a2::request::payload::PayloadLike;
+
+        let registration = RegistrationRow {
+            id: uuid::Uuid::nil(),
+            did: "did:plc:recipient".to_string(),
+            device_token: "test-device-token".to_string(),
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            service_did: None,
+            age_restricted: false,
+            is_active: true,
+            apns_environment: Some("production".to_string()),
+        };
+
+        // 120 family emoji in post (3,000 bytes) + 25 in display name (625 bytes in
+        // title + 625 bytes in actorLabel = 4,250 bytes before JSON).
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let display_name = family.repeat(25);
+        let mut emoji_row = queue_row("reply");
+        emoji_row.event_path = "app.bsky.feed.post/3emoji".to_string();
+        emoji_row.subject_uri = Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.thread_root_uri =
+            Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.event_record_json = json!({ "text": family.repeat(120) });
+
+        let mut emoji_notif = build_notification(
+            &emoji_row,
+            &PushPreferencesDocument::default(),
+            Some(&display_name),
+            AlertExtras {
+                actor_avatar_url: Some(
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/bafkreiavatar@jpeg",
+                ),
+                ..Default::default()
+            },
+        );
+        emoji_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+        );
+        let emoji_payload =
+            super::super::apns::build_payload("blue.catbird", &registration, &emoji_notif).unwrap();
+        let emoji_json_str = emoji_payload.to_json_string().unwrap();
+        assert!(
+            emoji_json_str.len() <= super::super::apns::APNS_MAX_PAYLOAD_BYTES,
+            "emoji reply APNs payload was {} bytes",
+            emoji_json_str.len()
+        );
+        let emoji_json: serde_json::Value = serde_json::from_str(&emoji_json_str).unwrap();
+        let body = emoji_json["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(body.ends_with('\u{2026}'));
+        assert!(body
+            .strip_suffix('\u{2026}')
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+
+        // JSON escapes (`\"`, `\\`, `\u0001`) combined with multi-byte graphemes and
+        // repeated display name labels must also fit within 4,096 serialized bytes.
+        let escaped_name = format!("{}{}", family.repeat(20), "\"\\\x01".repeat(20));
+        let mut escaped_row = queue_row("mention");
+        escaped_row.event_path = "app.bsky.feed.post/3escaped".to_string();
+        escaped_row.event_record_json = json!({
+            "text": format!("{}{}", family.repeat(80), "\"\\\x01".repeat(25))
+        });
+        let mut escaped_notif = build_notification(
+            &escaped_row,
+            &PushPreferencesDocument::default(),
+            Some(&escaped_name),
+            AlertExtras::default(),
+        );
+        escaped_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "16b2d004-4027-41ba-8d7b-590d619a95ba".to_string(),
+        );
+        let escaped_payload =
+            super::super::apns::build_payload("blue.catbird", &registration, &escaped_notif)
+                .unwrap();
+        let escaped_json_str = escaped_payload.to_json_string().unwrap();
+        assert!(
+            escaped_json_str.len() <= super::super::apns::APNS_MAX_PAYLOAD_BYTES,
+            "escaped mention APNs payload was {} bytes",
+            escaped_json_str.len()
+        );
+        let escaped_json: serde_json::Value = serde_json::from_str(&escaped_json_str).unwrap();
+        assert!(escaped_json["aps"]["alert"]["body"]
+            .as_str()
+            .unwrap()
+            .ends_with('\u{2026}'));
+    }
 }
