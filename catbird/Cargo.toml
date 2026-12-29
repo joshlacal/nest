@@ -12,7 +12,6 @@ axum = { version = "0.7", features = ["macros"] }
 axum-extra = { version = "0.9", features = ["cookie", "typed-header"] }
 tower = { version = "0.4", features = ["util", "timeout"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "request-id"] }
-tower_governor = "0.4"
 
 # Async Runtime
 tokio = { version = "1", features = ["full"] }
@@ -47,7 +46,6 @@ serde_json = "1.0"
 
 # Crypto for DPoP and Client Assertions
 p256 = { version = "0.13", features = ["jwk", "ecdsa", "pkcs8"] }
-k256 = { version = "0.13", features = ["ecdsa"] }
 rsa = { version = "0.9", features = ["sha2"] }
 base64 = "0.22"
 sha2 = "0.10"
@@ -101,39 +99,4 @@ tokio-test = "0.4"
 wiremock = "0.6"
 testcontainers = "0.29"
 testcontainers-modules = { version = "0.16", features = ["redis"] }
-
-[lints.rust]
-dead_code = "allow"
-unused_variables = "allow"
-unused_imports = "allow"
-
-[lints.clippy]
-too_many_arguments = "allow"
-doc_markdown = "allow"
-needless_borrow = "allow"
-useless_conversion = "allow"
-needless_question_mark = "allow"
-useless_vec = "allow"
-derivable_impls = "allow"
-collapsible_if = "allow"
-match_like_matches_macro = "allow"
-unnecessary_sort_by = "allow"
-unnecessary_to_owned = "allow"
-io_other_error = "allow"
-needless_borrows_for_generic_args = "allow"
-useless_borrows_in_formatting = "allow"
-identity_op = "allow"
-unnecessary_cast = "allow"
-question_mark = "allow"
-doc_lazy_continuation = "allow"
-collapsible_match = "allow"
-enum_variant_names = "allow"
-large_enum_variant = "allow"
-field_reassign_with_default = "allow"
-manual_range_contains = "allow"
-default_constructed_unit_structs = "allow"
-double_ended_iterator_last = "allow"
-ptr_arg = "allow"
-assertions_on_constants = "allow"
-bool_assert_comparison = "allow"
 

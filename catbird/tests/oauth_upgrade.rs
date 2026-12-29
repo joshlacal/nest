@@ -73,9 +73,9 @@ fn create_test_session_data_with_pds(
 
     ClientSessionData {
         account_did: did.clone(),
-        session_id: session_id.to_string().into(),
+        session_id: session_id.to_string(),
         host_url: url::Url::parse(pds_url).expect("valid PDS URI").to_owned(),
-        authserver_url: pds_url.to_string().into(),
+        authserver_url: pds_url.to_string(),
         authserver_token_endpoint: format!("{pds_url}/oauth/token"),
         authserver_revocation_endpoint: None,
         scopes: scopes_obj,
@@ -85,9 +85,9 @@ fn create_test_session_data_with_pds(
             dpop_host_nonce: "".into(),
         },
         token_set: TokenSet {
-            iss: pds_url.to_string().into(),
+            iss: pds_url.to_string(),
             sub: did.clone(),
-            aud: pds_url.to_string().into(),
+            aud: pds_url.to_string(),
             scope: Some(scope),
             refresh_token: Some("refresh_token_xyz".into()),
             access_token: "access_token_abc".into(),
@@ -238,8 +238,17 @@ impl Drop for LocalRedis {
 }
 
 enum RedisGuard {
-    Local(LocalRedis),
-    Container(ContainerAsync<Redis>),
+    Local(
+        #[expect(
+            dead_code,
+            reason = "RAII guard keeps local redis-server process alive"
+        )]
+        LocalRedis,
+    ),
+    Container(
+        #[expect(dead_code, reason = "RAII guard keeps Redis testcontainer alive")]
+        Box<ContainerAsync<Redis>>,
+    ),
 }
 
 /// Formats received mock requests for diagnostic assertion output.
@@ -417,7 +426,7 @@ async fn setup_test_server_with_provider(
                 .await
                 .expect("test Redis container must expose port 6379")
         );
-        (redis_url, RedisGuard::Container(redis))
+        (redis_url, RedisGuard::Container(Box::new(redis)))
     };
 
     let mut config = AppConfig::load().expect("default test config must load");
@@ -853,8 +862,7 @@ async fn test_upgrade_start_and_callback_flow_success() {
     // 2. Assert upgrade PAR request parameters: redirect_uri and exact target scopes
     let par_req = requests
         .iter()
-        .filter(|r| r.url.path() == "/oauth/par")
-        .last()
+        .rfind(|r| r.url.path() == "/oauth/par")
         .expect("upgrade PAR request recorded");
     let par_params: std::collections::HashMap<String, String> =
         url::form_urlencoded::parse(&par_req.body)
@@ -1774,7 +1782,7 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
 
     let legacy_session_id = Uuid::new_v4().to_string();
     let legacy_data =
-        create_test_session_data_with_pds(&legacy_session_id, did, vec!["atproto"], &provider_url);
+        create_test_session_data_with_pds(&legacy_session_id, did, vec!["atproto"], provider_url);
     // Write raw ClientSessionData JSON WITHOUT oauth_profile field to verify #[serde(default)] backwards compatibility
     let legacy_session_key = base_store.session_key(did, &legacy_session_id);
     let legacy_json = serde_json::to_string(&legacy_data).unwrap();
@@ -1807,11 +1815,11 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
         &catmos_session_id,
         did,
         vec!["atproto", "transition:generic"],
-        &provider_url,
+        provider_url,
     );
-    catmos_session_data.authserver_token_endpoint = format!("{provider_url}/oauth/token").into();
+    catmos_session_data.authserver_token_endpoint = format!("{provider_url}/oauth/token");
     catmos_session_data.authserver_revocation_endpoint =
-        Some(format!("{provider_url}/oauth/revoke").into());
+        Some(format!("{provider_url}/oauth/revoke"));
     catmos_session_data.token_set.expires_at = Some(
         petrel_core::Datetime::parse((Utc::now() - chrono::Duration::minutes(5)).to_rfc3339())
             .unwrap(),
@@ -1934,11 +1942,10 @@ async fn test_b2_catmos_oauth_profile_selects_catmos_client_across_refresh_upgra
         &catmos_logout_id,
         logout_did,
         vec!["atproto", "transition:generic"],
-        &provider_url,
+        provider_url,
     );
-    logout_data.authserver_token_endpoint = format!("{provider_url}/oauth/token").into();
-    logout_data.authserver_revocation_endpoint =
-        Some(format!("{provider_url}/oauth/revoke").into());
+    logout_data.authserver_token_endpoint = format!("{provider_url}/oauth/token");
+    logout_data.authserver_revocation_endpoint = Some(format!("{provider_url}/oauth/revoke"));
     catmos_store
         .upsert_session(logout_data)
         .await
@@ -3053,8 +3060,7 @@ async fn start_upgrade_and_callback_path(
 fn par_state(requests: &[WiremockRequest]) -> String {
     let par = requests
         .iter()
-        .filter(|r| r.url.path() == "/oauth/par")
-        .last()
+        .rfind(|r| r.url.path() == "/oauth/par")
         .expect("PAR request recorded");
     url::form_urlencoded::parse(&par.body)
         .find(|(k, _)| k == "state")

@@ -995,7 +995,7 @@ pub fn decode_exact_32_byte_key(raw: &str) -> Result<[u8; 32]> {
 
     let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = Vec::with_capacity(32);
-        for chunk in trimmed.as_bytes().chunks_exact(2) {
+        for chunk in trimmed.as_bytes().as_chunks::<2>().0 {
             let s = std::str::from_utf8(chunk).map_err(|_| anyhow!("invalid hex key"))?;
             let byte = u8::from_str_radix(s, 16).map_err(|_| anyhow!("invalid hex key"))?;
             out.push(byte);

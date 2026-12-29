@@ -513,10 +513,10 @@ pub async fn login(
     if let Some(cookie_str) = direct_cookie_header {
         resp = resp.header("Set-Cookie", cookie_str);
     }
-    Ok(resp.body(Body::empty()).map_err(|e| {
+    resp.body(Body::empty()).map_err(|e| {
         tracing::error!(error = %e, "Failed to build redirect response");
         AppError::Internal("Failed to build redirect response".into())
-    })?)
+    })
 }
 
 /// Handle OAuth callback
@@ -658,8 +658,8 @@ async fn process_oauth_callback(
     })?;
 
     let state_fp = crate::services::redis_auth_store::fingerprint_id(enc_key, &callback.state);
-    let flow_key = format!("{}oauth_flow:{}", &state.config.redis.key_prefix, state_fp);
-    let claim_key = format!("{}oauth_claim:{}", &state.config.redis.key_prefix, state_fp);
+    let flow_key = format!("{}oauth_flow:{}", state.config.redis.key_prefix, state_fp);
+    let claim_key = format!("{}oauth_claim:{}", state.config.redis.key_prefix, state_fp);
 
     let mut conn = state.redis.clone();
 
@@ -1717,9 +1717,9 @@ pub fn compute_exchange_redis_key(
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(code.as_bytes());
-    hasher.update(&[0x00]);
+    hasher.update([0x00]);
     hasher.update(browser_nonce.as_bytes());
-    hasher.update(&[0x00]);
+    hasher.update([0x00]);
     hasher.update(canonical_origin.as_bytes());
     let digest = hasher.finalize();
     format!("exchange:{:x}", digest)
@@ -2280,6 +2280,8 @@ fn forwards_proxy_response_header(name: &str) -> bool {
     matches!(
         name,
         "content-type"
+            | "content-encoding"
+            | "content-length"
             | "cache-control"
             | "etag"
             | "last-modified"
@@ -2292,6 +2294,10 @@ fn forwards_proxy_response_header(name: &str) -> bool {
 }
 
 /// Proxy XRPC requests to the user's PDS (or directly to MLS service for MLS lexicons)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Axum handler extractors are passed as separate parameters"
+)]
 pub async fn proxy_xrpc(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<CatbirdSession>,
@@ -2504,34 +2510,20 @@ pub async fn proxy_xrpc(
             .get("catbird-chat-read-signature")
             .and_then(|v| v.to_str().ok());
 
-        let (status, response_headers, response_body) =
-            if MlsAuthService::is_clean_chat_lexicon(&lexicon) {
-                mls_service
-                    .proxy_clean_chat_request_with_signed_headers(
-                        &session,
-                        method.try_into().unwrap_or(reqwest::Method::GET),
-                        &lexicon,
-                        query_string.as_deref(),
-                        body_option,
-                        content_type,
-                        device_id_header,
-                        dpop_data.as_ref().map(|ext| &ext.0),
-                        Some((chat_read_claim, chat_read_sig)),
-                        crate::services::account_deletion_headers(&lexicon, &headers),
-                    )
-                    .await?
-            } else {
-                mls_service
-                    .proxy_request(
-                        &session,
-                        method.try_into().unwrap_or(reqwest::Method::GET),
-                        &lexicon,
-                        query_string.as_deref(),
-                        body_option,
-                        content_type,
-                    )
-                    .await?
-            };
+        let (status, response_headers, response_body) = mls_service
+            .proxy_clean_chat_request_with_signed_headers(
+                &session,
+                method,
+                &lexicon,
+                query_string.as_deref(),
+                body_option,
+                content_type,
+                device_id_header,
+                dpop_data.as_ref().map(|ext| &ext.0),
+                Some((chat_read_claim, chat_read_sig)),
+                crate::services::account_deletion_headers(&lexicon, &headers),
+            )
+            .await?;
 
         let response_shape = json_shape(&response_body);
         tracing::info!(
@@ -2567,7 +2559,7 @@ pub async fn proxy_xrpc(
     let client = AtProtoClient::new(state.clone());
     let session_dpop = dpop_data.map(|ext| ext.0);
     let proxy_response = client
-        .proxy_request(
+        .proxy_request_passthrough(
             &session,
             method,
             &path,
@@ -2591,7 +2583,12 @@ pub async fn proxy_xrpc(
             body: response_body,
             ..
         } => {
-            let response_shape = json_shape(&response_body);
+            let response_shape = if resp_headers.contains_key(axum::http::header::CONTENT_ENCODING)
+            {
+                None
+            } else {
+                json_shape(&response_body)
+            };
             tracing::info!(
                 request_id = %request_id,
                 status = status,
@@ -2632,7 +2629,7 @@ pub async fn proxy_xrpc(
                 .header(axum::http::header::CONTENT_LENGTH, response_body.len());
             for (name, value) in resp_headers.iter() {
                 let name_str = name.as_str();
-                if forwards_proxy_response_header(name_str) {
+                if name_str != "content-length" && forwards_proxy_response_header(name_str) {
                     response = response.header(name, value);
                 }
             }
@@ -2655,12 +2652,30 @@ pub async fn proxy_xrpc(
                 max_bytes = max_bytes,
                 "[BFF-RESP] PDS response (streaming)"
             );
+            if status >= 400 {
+                tracing::warn!(
+                    request_id = %request_id,
+                    lexicon = %lexicon,
+                    status = status,
+                    "[BFF-RESP-ERR] PDS error response (streaming)"
+                );
+            }
             if (200..300).contains(&status) {
                 crate::services::chat_poll::activity::record_proxied_activity(
                     &state,
                     &session.did,
                     &lexicon,
                 );
+                if let Err(err) =
+                    apply_moderation_mutation(&state, &session, &lexicon, &body_bytes).await
+                {
+                    tracing::warn!(
+                        lexicon = %lexicon,
+                        user = %session.did,
+                        error = %err,
+                        "Failed to apply moderation mutation to push state"
+                    );
+                }
             }
             let mut response = Response::builder()
                 .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
@@ -3529,6 +3544,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: Some(key),
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -3709,7 +3725,6 @@ mod tests {
         );
         let signing_key = p256::SecretKey::random(&mut rand::thread_rng());
         let key_store = crate::services::KeyStore::from_key("catbird-b4-key", signing_key);
-        let scopes = vec![crate::services::gateway_scope::Scope::parse("atproto").unwrap()];
 
         let state_proto = crate::config::AppState {
             config: Arc::new(config),
@@ -3728,6 +3743,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: Some(key),
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -3847,6 +3863,8 @@ mod space_response_header_tests {
     #[test]
     fn forwards_http_signature_mac_headers_only() {
         for name in [
+            "content-encoding",
+            "content-length",
             "atproto-space-commit",
             "atproto-space-record",
             "signature-input",

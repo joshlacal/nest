@@ -161,10 +161,12 @@ impl Fixture {
     }
 
     async fn process(&self) {
-        let mut push_config = PushConfig::default();
-        push_config.service_did = Some("did:web:push.fixture.test".to_string());
+        let mut push_config = PushConfig {
+            service_did: Some("did:web:push.fixture.test".to_string()),
+            send_timeout_seconds: 1,
+            ..Default::default()
+        };
         push_config.apns.enabled = false;
-        push_config.send_timeout_seconds = 1;
         let services = Arc::new(
             PushServices::new(self.pool.clone(), push_config)
                 .unwrap()
@@ -196,6 +198,7 @@ impl Fixture {
             dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
             session_encryption_key: Some(cleanup_auth::KEY),
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(AtomicBool::new(true)),
             session_index_readiness: Arc::new(Notify::new()),

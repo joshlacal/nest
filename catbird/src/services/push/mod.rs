@@ -239,6 +239,10 @@ impl PushServices {
         self.gateway = gateway;
         self
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pre-send fence checks recipient, actor, device, type, thread, queue fence, and auth generation"
+    )]
     pub async fn verify_pre_send_fence(
         &self,
         recipient_did: &str,
@@ -267,6 +271,10 @@ impl PushServices {
         Ok(outcome)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Transactional pre-send fence mirrors verify_pre_send_fence parameters"
+    )]
     pub async fn verify_pre_send_fence_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -292,6 +300,10 @@ impl PushServices {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Transactional pre-send fence with optional thread evidence"
+    )]
     async fn verify_pre_send_fence_with_evidence_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -1367,22 +1379,20 @@ fn is_definite_retryable_rejection(err: &anyhow::Error) -> bool {
 }
 
 fn is_invalid_token(err: &anyhow::Error) -> bool {
-    if let Some(apns_err) = err.downcast_ref::<apns::ApnsError>() {
-        if let apns::ApnsError::ResponseError(response) = apns_err {
-            if response.code == 410 {
+    if let Some(apns::ApnsError::ResponseError(response)) = err.downcast_ref::<apns::ApnsError>() {
+        if response.code == 410 {
+            return true;
+        }
+        // ApnsDelivery::send already retries BadDeviceToken once against
+        // the other environment, so a BadDeviceToken reaching here means
+        // both endpoints rejected the token — it's genuinely invalid,
+        // not just aimed at the wrong environment.
+        if let Some(body) = response.error.as_ref() {
+            if matches!(
+                body.reason,
+                apns::ApnsErrorReason::BadDeviceToken | apns::ApnsErrorReason::Unregistered
+            ) {
                 return true;
-            }
-            // ApnsDelivery::send already retries BadDeviceToken once against
-            // the other environment, so a BadDeviceToken reaching here means
-            // both endpoints rejected the token — it's genuinely invalid,
-            // not just aimed at the wrong environment.
-            if let Some(body) = response.error.as_ref() {
-                if matches!(
-                    body.reason,
-                    apns::ApnsErrorReason::BadDeviceToken | apns::ApnsErrorReason::Unregistered
-                ) {
-                    return true;
-                }
             }
         }
     }
