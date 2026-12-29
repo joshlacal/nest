@@ -3278,11 +3278,21 @@ async fn private_routes_and_capabilities_require_configured_caught_up_lifecycle(
             None,
         );
         let response = request_feed(&app, &token).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry_after = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("503 response must include Retry-After header")
+            .to_str()
+            .expect("Retry-After header must be ASCII");
+        assert!(
+            retry_after.parse::<u64>().is_ok_and(|secs| secs >= 1),
+            "Retry-After header must be a positive integer, got: {retry_after}"
+        );
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
-        assert_eq!(body["error"], "UnsupportedPDS");
+        assert_eq!(body["error"], "TemporarilyUnavailable");
     }
 }
 

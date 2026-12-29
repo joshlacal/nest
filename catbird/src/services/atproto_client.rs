@@ -698,24 +698,39 @@ impl AtProtoClient {
         session_id: Option<&str>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> AppResult<bytes::Bytes> {
-        let initial_cap = response
+        let content_length = response
             .content_length()
-            .and_then(|len| usize::try_from(len).ok())
-            .unwrap_or(0)
-            .min(max_size)
-            .min(64 * 1024);
-        crate::services::stream_permit::read_bounded_response_body(
+            .and_then(|len| usize::try_from(len).ok());
+        let too_large_message =
+            format!("Response exceeded maximum size of {max_size} bytes while reading");
+
+        super::proxy_response::read_bounded_body(
             response,
             max_size,
-            initial_cap,
+            content_length,
             &self.state.active_stream_semaphore,
             &self.state.rate_limit,
             session_id,
             permit,
-            "pds_buffered_threshold_crossing",
-            |limit| format!("Response exceeded maximum size of {limit} bytes while reading"),
+            &too_large_message,
         )
         .await
+        .inspect_err(|err| match err {
+            AppError::ResponseTooLarge(_) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    max_size = max_size,
+                    "[BFF-UPSTREAM-ERR] Response exceeded size limit while reading"
+                );
+            }
+            AppError::ServiceUnavailableWithRetry { .. } => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while reading response > 1 MiB (64 max)"
+                );
+            }
+            _ => {}
+        })
     }
 
     /// Update the shared per-origin DPoP nonce cache from a response's

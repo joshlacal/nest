@@ -1851,16 +1851,13 @@ async fn proxy_circle_request(
     let limit = circle_response_limit(lexicon);
     let response = request.send().await?;
     let session_id_str = session.id.to_string();
-    crate::services::stream_permit::read_bounded_proxy_response(
+    crate::services::read_bounded_response(
         response,
         limit,
         &state.active_stream_semaphore,
         &state.rate_limit,
-        &session_id_str,
-        "circle_proxy",
-        true,
-        |_, _| "Circle AppView response is too large".into(),
-        |_| "Circle AppView response is too large".into(),
+        Some(&session_id_str),
+        "Circle AppView response is too large",
     )
     .await
 }
@@ -1954,24 +1951,18 @@ async fn proxy_intel_request(
     }
 
     let max_response_size = max_intel_response_size(lexicon);
-    let response_size_msg = move || {
-        format!(
-            "Intel service response exceeds {} MiB",
-            max_response_size / (1024 * 1024)
-        )
-    };
     let response = request.send().await?;
     let session_id_str = session.id.to_string();
-    crate::services::stream_permit::read_bounded_proxy_response(
+    crate::services::read_bounded_response(
         response,
         max_response_size,
         &state.active_stream_semaphore,
         &state.rate_limit,
-        &session_id_str,
-        "intel_proxy",
-        true,
-        |_, _| response_size_msg(),
-        |_| response_size_msg(),
+        Some(&session_id_str),
+        format!(
+            "Intel service response exceeds {} MiB",
+            max_response_size / (1024 * 1024)
+        ),
     )
     .await
 }
@@ -2487,24 +2478,11 @@ pub async fn proxy_xrpc(
         .await?;
 
         metrics::record_proxy_request(&lexicon, status, start.elapsed().as_secs_f64());
-        let mut response = Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
-        for (name, value) in response_headers.iter() {
-            if matches!(
-                name.as_str(),
-                "content-type"
-                    | "content-length"
-                    | "content-disposition"
-                    | "cache-control"
-                    | "etag"
-                    | "last-modified"
-            ) {
-                if let Ok(value) = value.to_str() {
-                    response = response.header(name.as_str(), value);
-                }
-            }
-        }
-        return Ok(response.body(Body::from(response_body)).unwrap());
+        return Ok(crate::services::build_filtered_proxy_response(
+            status,
+            &response_headers,
+            response_body,
+        ));
     }
 
     if CIRCLE_ENDPOINTS.contains(&lexicon.as_str()) {
@@ -2533,24 +2511,11 @@ pub async fn proxy_xrpc(
         .await?;
 
         metrics::record_proxy_request(&lexicon, status, start.elapsed().as_secs_f64());
-        let mut response = Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
-        for (name, value) in response_headers.iter() {
-            if matches!(
-                name.as_str(),
-                "content-type"
-                    | "content-length"
-                    | "content-disposition"
-                    | "cache-control"
-                    | "etag"
-                    | "last-modified"
-            ) {
-                if let Ok(value) = value.to_str() {
-                    response = response.header(name.as_str(), value);
-                }
-            }
-        }
-        return Ok(response.body(Body::from(response_body)).unwrap());
+        return Ok(crate::services::build_filtered_proxy_response(
+            status,
+            &response_headers,
+            response_body,
+        ));
     }
 
     // Check if this is an MLS lexicon and direct routing is enabled

@@ -506,21 +506,14 @@ impl MlsAuthService {
         response: reqwest::Response,
         label: &str,
     ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
-        let session_id_str = session.id.to_string();
-        crate::services::stream_permit::read_bounded_proxy_response(
+        let session_id = session.id.to_string();
+        super::proxy_response::read_bounded_response(
             response,
             MAX_RESPONSE_SIZE,
             &self.state.active_stream_semaphore,
             &self.state.rate_limit,
-            &session_id_str,
-            label,
-            false,
-            |len, limit| {
-                format!("{label} response size {len} bytes exceeds maximum allowed {limit} bytes")
-            },
-            |limit| {
-                format!("{label} response exceeded maximum size of {limit} bytes while reading")
-            },
+            Some(&session_id),
+            format!("{label} response exceeded maximum size of {MAX_RESPONSE_SIZE} bytes"),
         )
         .await
     }
