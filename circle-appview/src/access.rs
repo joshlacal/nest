@@ -555,8 +555,9 @@ pub enum MemberAccessOutcome {
 pub async fn ensure_active_account(state: &AppState, did: &str) -> Result<(), AppError> {
     if let Some(relay) = &state.config.identity_relay_url {
         if !crate::identity_events::is_healthy(&state.db, relay.as_str()).await? {
-            return Err(AppError::UnsupportedPds(
-                "Account lifecycle synchronization is not ready".into(),
+            return Err(AppError::service_unavailable(
+                "Account lifecycle synchronization is not ready",
+                crate::error::DEFAULT_RETRY_AFTER_SECS,
             ));
         }
         let known: bool =
