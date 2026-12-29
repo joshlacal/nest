@@ -58,14 +58,38 @@ mod tests {
         assert!((43..=128).contains(&expected_length));
     }
 
-    /// Test clean-chat endpoints registry
+    /// Test clean-chat DPoP proof generation & verification and endpoints
     #[tokio::test]
-    async fn test_clean_chat_endpoints_registry() {
-        use catbird::services::CHAT_ENDPOINTS;
+    async fn test_clean_chat_token_and_dpop_proof_flow() {
+        use catbird::services::{
+            calculate_ath, generate_dpop_proof, p256_jwk_thumbprint, verify_dpop_proof,
+            CHAT_ENDPOINTS,
+        };
+        use p256::ecdsa::SigningKey;
 
-        // Verify the complete 45-procedure `blue.catbird.chat.authFull` registry,
-        // including Wave-1b device approval, push gateway registration, Space relays,
-        // encrypted direct-request procedures, and invite-link/join-request procedures.
+        let dpop_signing_key = SigningKey::random(&mut rand::thread_rng());
+        let dpop_jkt = p256_jwk_thumbprint(&dpop_signing_key);
+
+        let now = 1700000000;
+        let endpoint = "blue.catbird.chat.sendMessage";
+        let token = "mock.service.auth.token";
+
+        // 1. Generate DPoP proof
+        let htu = format!("https://mlschat.catbird.blue/xrpc/{}", endpoint);
+        let proof = generate_dpop_proof(&dpop_signing_key, "POST", &htu, token, now).unwrap();
+
+        // 2. Verify DPoP proof
+        let proof_claims =
+            verify_dpop_proof(&proof, "POST", &htu, token, Some(&dpop_jkt), now).unwrap();
+
+        assert_eq!(proof_claims.htm, "POST");
+        assert_eq!(proof_claims.htu, htu);
+        assert_eq!(proof_claims.ath, calculate_ath(token));
+        assert_eq!(proof_claims.iat, now);
+
+        // 3. Verify the complete 45-procedure `blue.catbird.chat.authFull` registry,
+        //    including Wave-1b device approval, push gateway registration, Space relays,
+        //    encrypted direct-request procedures, and invite-link/join-request procedures.
         assert_eq!(CHAT_ENDPOINTS.len(), 45);
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.acknowledgeEntries"));
         assert!(CHAT_ENDPOINTS.contains(&"blue.catbird.chat.approveDevice"));
