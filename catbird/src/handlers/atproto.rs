@@ -513,10 +513,10 @@ pub async fn login(
     if let Some(cookie_str) = direct_cookie_header {
         resp = resp.header("Set-Cookie", cookie_str);
     }
-    Ok(resp.body(Body::empty()).map_err(|e| {
+    resp.body(Body::empty()).map_err(|e| {
         tracing::error!(error = %e, "Failed to build redirect response");
         AppError::Internal("Failed to build redirect response".into())
-    })?)
+    })
 }
 
 /// Handle OAuth callback
@@ -658,8 +658,8 @@ async fn process_oauth_callback(
     })?;
 
     let state_fp = crate::services::redis_auth_store::fingerprint_id(enc_key, &callback.state);
-    let flow_key = format!("{}oauth_flow:{}", &state.config.redis.key_prefix, state_fp);
-    let claim_key = format!("{}oauth_claim:{}", &state.config.redis.key_prefix, state_fp);
+    let flow_key = format!("{}oauth_flow:{}", state.config.redis.key_prefix, state_fp);
+    let claim_key = format!("{}oauth_claim:{}", state.config.redis.key_prefix, state_fp);
 
     let mut conn = state.redis.clone();
 
@@ -1717,9 +1717,9 @@ pub fn compute_exchange_redis_key(
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(code.as_bytes());
-    hasher.update(&[0x00]);
+    hasher.update([0x00]);
     hasher.update(browser_nonce.as_bytes());
-    hasher.update(&[0x00]);
+    hasher.update([0x00]);
     hasher.update(canonical_origin.as_bytes());
     let digest = hasher.finalize();
     format!("exchange:{:x}", digest)
@@ -2294,6 +2294,10 @@ fn forwards_proxy_response_header(name: &str) -> bool {
 }
 
 /// Proxy XRPC requests to the user's PDS (or directly to MLS service for MLS lexicons)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Axum handler extractors are passed as separate parameters"
+)]
 pub async fn proxy_xrpc(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<CatbirdSession>,
@@ -2506,34 +2510,20 @@ pub async fn proxy_xrpc(
             .get("catbird-chat-read-signature")
             .and_then(|v| v.to_str().ok());
 
-        let (status, response_headers, response_body) =
-            if MlsAuthService::is_clean_chat_lexicon(&lexicon) {
-                mls_service
-                    .proxy_clean_chat_request_with_signed_headers(
-                        &session,
-                        method.try_into().unwrap_or(reqwest::Method::GET),
-                        &lexicon,
-                        query_string.as_deref(),
-                        body_option,
-                        content_type,
-                        device_id_header,
-                        dpop_data.as_ref().map(|ext| &ext.0),
-                        Some((chat_read_claim, chat_read_sig)),
-                        crate::services::account_deletion_headers(&lexicon, &headers),
-                    )
-                    .await?
-            } else {
-                mls_service
-                    .proxy_request(
-                        &session,
-                        method.try_into().unwrap_or(reqwest::Method::GET),
-                        &lexicon,
-                        query_string.as_deref(),
-                        body_option,
-                        content_type,
-                    )
-                    .await?
-            };
+        let (status, response_headers, response_body) = mls_service
+            .proxy_clean_chat_request_with_signed_headers(
+                &session,
+                method,
+                &lexicon,
+                query_string.as_deref(),
+                body_option,
+                content_type,
+                device_id_header,
+                dpop_data.as_ref().map(|ext| &ext.0),
+                Some((chat_read_claim, chat_read_sig)),
+                crate::services::account_deletion_headers(&lexicon, &headers),
+            )
+            .await?;
 
         let response_shape = json_shape(&response_body);
         tracing::info!(
@@ -3735,7 +3725,6 @@ mod tests {
         );
         let signing_key = p256::SecretKey::random(&mut rand::thread_rng());
         let key_store = crate::services::KeyStore::from_key("catbird-b4-key", signing_key);
-        let scopes = vec![crate::services::gateway_scope::Scope::parse("atproto").unwrap()];
 
         let state_proto = crate::config::AppState {
             config: Arc::new(config),

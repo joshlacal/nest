@@ -371,7 +371,9 @@ fn internal_bff_key(secret: &str) -> Option<Cow<'_, [u8]>> {
 
     let decoded: Vec<u8> = secret
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]))
         .collect();
     (decoded.len() >= 32).then_some(Cow::Owned(decoded))

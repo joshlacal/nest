@@ -375,9 +375,7 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[ipnet::IpNet]) 
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
 
-    let Some(peer) = peer_ip else {
-        return None;
-    };
+    let peer = peer_ip?;
 
     // If trusted_proxies is empty or peer is not in trusted_proxies, ignore forwarding headers
     let is_trusted_proxy = trusted_proxies.iter().any(|net| net.contains(&peer));

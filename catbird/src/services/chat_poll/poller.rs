@@ -136,6 +136,10 @@ pub async fn poll_account(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Poll step threads scheduler, rate budget, session, DPoP, and fencing state"
+)]
 pub(crate) async fn poll_account_with_session(
     state: &Arc<AppState>,
     db_pool: &Pool<Postgres>,
@@ -144,7 +148,7 @@ pub(crate) async fn poll_account_with_session(
     row: &ChatPollRow,
     session: &crate::models::CatbirdSession,
     dpop: &crate::middleware::SessionDpopData,
-    session_id: &str,
+    _session_id: &str,
     auth_generation: i64,
     prime_start: std::time::Instant,
 ) -> Result<()> {
@@ -186,8 +190,8 @@ pub(crate) async fn poll_account_with_session(
             let page_fut = async {
                 let outcome = fetch_log_page(
                     state,
-                    &session,
-                    &dpop,
+                    session,
+                    dpop,
                     cursor.as_deref(),
                     dpop_nonce.as_deref(),
                     rate_budget,
@@ -945,6 +949,10 @@ fn validate_log_page(page: &GetLogResponse) -> Result<()> {
 /// Priming also commits cursor and watermarks together. On overlap only the
 /// transaction extending the expected cursor may commit, and reaching the end
 /// marks successful priming in that same transaction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Atomic prime-page commit takes cursor, watermarks, mute events, and auth fence"
+)]
 async fn persist_prime_page(
     db_pool: &Pool<Postgres>,
     row: &ChatPollRow,
@@ -1063,6 +1071,7 @@ async fn verify_page_authorization(
 /// fences an overlapping/expired claim; the fetched page must still extend
 /// the stored cursor. Queue identities, watermarks and cursor all commit or
 /// all roll back. Redis is no longer an independent delivery path.
+#[cfg(test)]
 async fn persist_log_page(
     db_pool: &Pool<Postgres>,
     row: &ChatPollRow,

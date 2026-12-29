@@ -288,8 +288,10 @@ async fn real_coordinator_preserves_second_device_then_erases_last_session_exper
     let second = session();
     cleanup_auth::seed(&f.store, &first).await;
     cleanup_auth::seed(&f.store, &second).await;
-    let mut config = catbird::config::PushConfig::default();
-    config.service_did = Some("did:web:push.fixture.test".into());
+    let mut config = catbird::config::PushConfig {
+        service_did: Some("did:web:push.fixture.test".into()),
+        ..Default::default()
+    };
     config.apns.enabled = false;
     let push = Arc::new(
         PushServices::new(f.pool.clone(), config)
@@ -407,8 +409,10 @@ async fn expiry_auth_failure_and_account_switch_never_erase_account_experience()
     let f = Fixture::new().await;
     let expired = session();
     cleanup_auth::seed(&f.store, &expired).await;
-    let mut config = catbird::config::PushConfig::default();
-    config.service_did = Some("did:web:push.fixture.test".into());
+    let mut config = catbird::config::PushConfig {
+        service_did: Some("did:web:push.fixture.test".into()),
+        ..Default::default()
+    };
     config.apns.enabled = false;
     let push = Arc::new(
         PushServices::new(f.pool.clone(), config)

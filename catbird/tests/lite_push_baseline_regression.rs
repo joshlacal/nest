@@ -159,10 +159,12 @@ impl Fixture {
     }
 
     async fn process(&self) {
-        let mut push_config = PushConfig::default();
-        push_config.service_did = Some("did:web:push.fixture.test".to_string());
+        let mut push_config = PushConfig {
+            service_did: Some("did:web:push.fixture.test".to_string()),
+            send_timeout_seconds: 1,
+            ..Default::default()
+        };
         push_config.apns.enabled = false;
-        push_config.send_timeout_seconds = 1;
         let services = Arc::new(
             PushServices::new(self.pool.clone(), push_config)
                 .unwrap()

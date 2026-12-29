@@ -444,7 +444,7 @@ mod tests {
             _dest: &mut [u8],
         ) -> Result<(), aes_gcm::aead::rand_core::Error> {
             Err(aes_gcm::aead::rand_core::Error::new(Box::new(
-                std::io::Error::new(std::io::ErrorKind::Other, "forced rng failure"),
+                std::io::Error::other("forced rng failure"),
             )))
         }
     }
@@ -490,7 +490,7 @@ mod tests {
         );
 
         // Fails when sealed data is too short
-        let too_short_b64 = base64::engine::general_purpose::STANDARD.encode(&[0u8; 10]);
+        let too_short_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 10]);
         assert_eq!(
             open_strict(&key, &format!("{V2_PREFIX}{too_short_b64}")).unwrap_err(),
             SealError::TooShort

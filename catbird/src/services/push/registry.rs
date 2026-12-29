@@ -1187,7 +1187,7 @@ impl PushRegistry {
         })
     }
 
-    pub async fn clear_auth_revoked(&self, did: &str) -> Result<()> {
+    pub async fn clear_auth_revoked(&self, _did: &str) -> Result<()> {
         anyhow::bail!("clearing revoked auth requires a live session proof")
     }
 
@@ -1473,6 +1473,10 @@ mod tests {
         /// INSERT INTO push_accounts ... ON CONFLICT DO UPDATE WHERE push_accounts.session_fingerprint = EXCLUDED.session_fingerprint OR push_accounts.session_id = $2;
         /// INSERT INTO user_devices ... ON CONFLICT DO UPDATE;
         /// COMMIT;
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "In-memory test simulator mirrors SQL upsert registration columns"
+        )]
         fn sql_upsert_registration_tx(
             &mut self,
             did: &str,
@@ -1537,7 +1541,7 @@ mod tests {
                 .filter(|d| d.did == did && d.is_active)
                 .cloned()
                 .collect();
-            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            list.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
             list.truncate(10);
             list
         }
@@ -2037,9 +2041,11 @@ mod tests {
     #[tokio::test]
     async fn test_push_registry_with_config_honours_config_as_single_source_of_truth() {
         let pool = Pool::<Postgres>::connect_lazy("postgres://localhost/test").unwrap();
-        let mut push_config = crate::config::PushConfig::default();
-        push_config.phase2_writers = true;
-        push_config.service_did = Some("did:web:push.config.test".to_string());
+        let push_config = crate::config::PushConfig {
+            phase2_writers: true,
+            service_did: Some("did:web:push.config.test".to_string()),
+            ..Default::default()
+        };
 
         let registry = PushRegistry::with_config(pool, &push_config);
         assert!(registry.phase2_writers_enabled());

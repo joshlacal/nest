@@ -269,7 +269,7 @@ async fn sync_mutes_for_session_fenced(
         let response = match tokio::time::timeout(
             remaining_time,
             client.proxy_request_with_limit(
-                &session,
+                session,
                 reqwest::Method::GET,
                 "/xrpc/chat.bsky.convo.listConvos",
                 Some(&query),
@@ -277,7 +277,7 @@ async fn sync_mutes_for_session_fenced(
                 None,
                 Some(&client_headers),
                 "mute-sync",
-                Some(&dpop),
+                Some(dpop),
                 remaining_bytes,
             ),
         )
