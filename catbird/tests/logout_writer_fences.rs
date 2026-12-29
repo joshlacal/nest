@@ -266,6 +266,7 @@ fn fixture_state(
         dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
         session_encryption_key: Some(cleanup_auth::KEY),
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
         session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         session_index_readiness: Arc::new(tokio::sync::Notify::new()),

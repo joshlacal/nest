@@ -112,6 +112,489 @@ impl AtProtoClient {
         Self { state }
     }
 
+    /// Proxy a raw request to the PDS in pass-through streaming mode.
+    ///
+    /// Uses `state.raw_http_client` (automatic decompression disabled, SSRF-hardened),
+    /// forwards validated client `Accept-Encoding` headers upstream, preserves
+    /// `Content-Encoding` and `Content-Length`, streams all non-401 responses directly
+    /// without buffering in RAM, and acquires permits from the dedicated
+    /// `xrpc_stream_semaphore` pool.
+    ///
+    /// HTTP 401 responses are read up to `challenge_limit`, decompressed if encoded
+    /// (`gzip`, `deflate`, `br`/`brotli`, `identity`), checked for `use_dpop_nonce`,
+    /// and retried once with the returned `DPoP-Nonce`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_request_passthrough(
+        &self,
+        session: &CatbirdSession,
+        method: reqwest::Method,
+        path: &str,
+        query_string: Option<&str>,
+        body: Option<bytes::Bytes>,
+        content_type: Option<&str>,
+        client_headers: Option<&HeaderMap>,
+        request_id: &str,
+        session_dpop: Option<&crate::middleware::SessionDpopData>,
+    ) -> AppResult<ProxyResponse> {
+        self.proxy_request_passthrough_with_limit(
+            session,
+            method,
+            path,
+            query_string,
+            body,
+            content_type,
+            client_headers,
+            request_id,
+            session_dpop,
+            MAX_RESPONSE_SIZE,
+        )
+        .await
+    }
+
+    /// Pass-through streaming PDS proxy with an explicit maximum wire-byte limit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_request_passthrough_with_limit(
+        &self,
+        session: &CatbirdSession,
+        method: reqwest::Method,
+        path: &str,
+        query_string: Option<&str>,
+        body: Option<bytes::Bytes>,
+        content_type: Option<&str>,
+        client_headers: Option<&HeaderMap>,
+        request_id: &str,
+        session_dpop: Option<&crate::middleware::SessionDpopData>,
+        max_bytes: usize,
+    ) -> AppResult<ProxyResponse> {
+        if let Some(ch) = client_headers {
+            let mut extra_service_ids = Vec::new();
+            if let Some((_, frag)) = self.state.config.mls.service_did.split_once('#') {
+                extra_service_ids.push(frag);
+            }
+            if let Some((_, frag)) = self.state.config.circle.service_did.split_once('#') {
+                extra_service_ids.push(frag);
+            }
+            validate_atproto_proxy_headers(ch, &extra_service_ids)?;
+        }
+
+        // SSRF protection & endpoint origin binding: validate PDS URL and target URL
+        validate_pds_url(&session.pds_url)?;
+        let pds_parsed = url::Url::parse(&session.pds_url)
+            .map_err(|e| AppError::BadRequest(format!("Invalid PDS URL: {e}")))?;
+
+        let base = session.pds_url.trim_end_matches('/');
+        let url = if let Some(qs) = query_string {
+            format!("{}{}?{}", base, path, qs)
+        } else {
+            format!("{}{}", base, path)
+        };
+
+        validate_pds_url(&url)?;
+        let target_parsed = url::Url::parse(&url)
+            .map_err(|e| AppError::BadRequest(format!("Invalid target URL: {e}")))?;
+        if pds_parsed.origin() != target_parsed.origin() {
+            return Err(AppError::BadRequest(
+                "Request destination origin does not match session PDS origin".into(),
+            ));
+        }
+
+        let origin = crate::services::DpopNonceCache::origin_key(&url);
+        let cached_nonce = origin
+            .as_deref()
+            .and_then(|o| self.state.dpop_nonce_cache.get(o));
+
+        let body_size = body.as_ref().map(|b| b.len()).unwrap_or(0);
+        let safe_url = sanitize_url_for_logging(&url);
+        tracing::debug!(
+            request_id = %request_id,
+            url = %safe_url,
+            method = %method,
+            body_size = body_size,
+            has_cached_nonce = cached_nonce.is_some(),
+            passthrough = true,
+            "[BFF-UPSTREAM] First attempt"
+        );
+
+        let mut headers = self
+            .build_auth_headers_for_request(
+                session,
+                method.as_str(),
+                &url,
+                cached_nonce,
+                session_dpop,
+            )
+            .await?;
+
+        if let Some(ct) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+        }
+
+        if let Some(ch) = client_headers {
+            filter_client_headers(ch, &mut headers);
+        }
+
+        let mut request = self
+            .state
+            .raw_http_client
+            .request(method.clone(), &url)
+            .headers(headers);
+        if let Some(b) = body.clone() {
+            request = request.body(b);
+        }
+
+        let start = std::time::Instant::now();
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let clean_err = e.without_url();
+                let safe_url = sanitize_url_for_logging(&url);
+                tracing::error!(
+                    request_id = %request_id,
+                    attempt = 1,
+                    url = %safe_url,
+                    error = %clean_err,
+                    is_builder = clean_err.is_builder(),
+                    is_request = clean_err.is_request(),
+                    is_connect = clean_err.is_connect(),
+                    is_body = clean_err.is_body(),
+                    passthrough = true,
+                    "[BFF-UPSTREAM-ERR] Request failed"
+                );
+                return Err(clean_err.into());
+            }
+        };
+
+        let status = response.status().as_u16();
+        let mut response_headers = response.headers().clone();
+
+        self.record_nonce_from_headers(origin.as_deref(), &response_headers);
+
+        let content_length = response_headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+
+        // Check if we got a DPoP nonce error (401 with use_dpop_nonce)
+        if status == 401 {
+            let challenge_limit = max_bytes.min(STREAM_THRESHOLD);
+            if challenge_limit == 0 {
+                return Err(AppError::ResponseTooLarge(format!(
+                    "Cumulative response size exceeded maximum allowed limit of {max_bytes} bytes"
+                )));
+            }
+            if let Some(len) = content_length {
+                if len > challenge_limit {
+                    return Err(AppError::ResponseTooLarge(format!(
+                        "401 response size {len} bytes exceeds maximum allowed {challenge_limit} bytes"
+                    )));
+                }
+            }
+            let permit = self
+                .state
+                .xrpc_stream_semaphore
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        max_xrpc_streams = self.state.config.server.max_xrpc_streams,
+                        "[BFF-UPSTREAM-ERR] XRPC stream concurrency limit reached while reading 401"
+                    );
+                    AppError::RateLimitExceeded { retry_after: 5 }
+                })?;
+
+            let raw_error_body = self
+                .read_response_with_limit(
+                    response,
+                    challenge_limit,
+                    request_id,
+                    Some(&session.id.to_string()),
+                    Some(permit),
+                )
+                .await?;
+
+            let content_encoding = response_headers
+                .get(reqwest::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+
+            let decoded_for_check = match crate::services::chat_poll::poller::decompress_bounded(
+                &raw_error_body,
+                content_encoding,
+                challenge_limit,
+            ) {
+                Ok(decoded) => Some(decoded),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("exceeded limit") || msg.contains("exceeds limit") {
+                        return Err(AppError::ResponseTooLarge(format!(
+                            "Decompressed 401 response exceeded maximum allowed {challenge_limit} bytes"
+                        )));
+                    }
+                    tracing::debug!(
+                        request_id = %request_id,
+                        content_encoding = ?content_encoding,
+                        error = %err,
+                        "[BFF-DPOP-RETRY] Could not decode 401 response body for DPoP check"
+                    );
+                    None
+                }
+            };
+
+            if let Some(decoded) = decoded_for_check {
+                if let Ok(error_json) = serde_json::from_slice::<Value>(&decoded) {
+                    if error_json.get("error").and_then(|e| e.as_str()) == Some("use_dpop_nonce") {
+                        if let Some(nonce_value) = response_headers.get("dpop-nonce") {
+                            if let Ok(nonce) = nonce_value.to_str() {
+                                let initial_bytes = raw_error_body.len();
+                                let remaining_budget = max_bytes.saturating_sub(initial_bytes);
+                                if remaining_budget == 0 {
+                                    return Err(AppError::ResponseTooLarge(format!(
+                                        "Cumulative response size exceeded maximum allowed limit of {max_bytes} bytes across attempts"
+                                    )));
+                                }
+                                let retry_body_size = body.as_ref().map(|b| b.len()).unwrap_or(0);
+                                tracing::info!(
+                                    request_id = %request_id,
+                                    retry_body_size = retry_body_size,
+                                    original_body_size = body_size,
+                                    initial_consumed_bytes = initial_bytes,
+                                    remaining_budget = remaining_budget,
+                                    body_preserved = (retry_body_size == body_size),
+                                    passthrough = true,
+                                    "[BFF-DPOP-RETRY] Received nonce challenge, retrying"
+                                );
+
+                                let mut retry_response = self
+                                    .do_proxy_request_passthrough(
+                                        session,
+                                        method,
+                                        &url,
+                                        body,
+                                        content_type,
+                                        Some(nonce.to_string()),
+                                        client_headers,
+                                        request_id,
+                                        2,
+                                        session_dpop,
+                                        origin.as_deref(),
+                                        remaining_budget,
+                                    )
+                                    .await?;
+
+                                match &mut retry_response {
+                                    ProxyResponse::Buffered {
+                                        bytes_transferred, ..
+                                    } => {
+                                        *bytes_transferred =
+                                            bytes_transferred.saturating_add(initial_bytes);
+                                    }
+                                    ProxyResponse::Streaming {
+                                        bytes_transferred, ..
+                                    } => {
+                                        *bytes_transferred =
+                                            bytes_transferred.saturating_add(initial_bytes);
+                                    }
+                                }
+
+                                return Ok(retry_response);
+                            }
+                        }
+                        tracing::warn!(
+                            request_id = %request_id,
+                            "[BFF-DPOP-RETRY] Got use_dpop_nonce error but no DPoP-Nonce header in response"
+                        );
+                    }
+                }
+            }
+
+            let initial_bytes = raw_error_body.len();
+            response_headers.insert(
+                reqwest::header::CONTENT_LENGTH,
+                HeaderValue::from(initial_bytes),
+            );
+            return Ok(ProxyResponse::Buffered {
+                status,
+                headers: response_headers,
+                body: raw_error_body,
+                bytes_transferred: initial_bytes,
+            });
+        }
+
+        self.finalize_passthrough_stream(
+            session,
+            response,
+            status,
+            response_headers,
+            content_length,
+            max_bytes,
+            request_id,
+            1,
+            start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn do_proxy_request_passthrough(
+        &self,
+        session: &CatbirdSession,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<bytes::Bytes>,
+        content_type: Option<&str>,
+        nonce: Option<String>,
+        client_headers: Option<&HeaderMap>,
+        request_id: &str,
+        attempt: u8,
+        session_dpop: Option<&crate::middleware::SessionDpopData>,
+        origin: Option<&str>,
+        max_bytes: usize,
+    ) -> AppResult<ProxyResponse> {
+        let has_nonce = nonce.is_some();
+        let mut headers = self
+            .build_auth_headers_for_request(session, method.as_str(), url, nonce, session_dpop)
+            .await?;
+
+        if let Some(ct) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+        }
+
+        if let Some(ch) = client_headers {
+            filter_client_headers(ch, &mut headers);
+        }
+
+        let body_size = body.as_ref().map(|b| b.len()).unwrap_or(0);
+        let safe_url = sanitize_url_for_logging(url);
+        tracing::debug!(
+            request_id = %request_id,
+            attempt = attempt,
+            url = %safe_url,
+            method = %method,
+            body_size = body_size,
+            has_nonce = has_nonce,
+            passthrough = true,
+            "[BFF-UPSTREAM-SEND] Sending to PDS"
+        );
+
+        let mut request = self
+            .state
+            .raw_http_client
+            .request(method, url)
+            .headers(headers);
+        if let Some(b) = body {
+            request = request.body(b);
+        }
+
+        let start = std::time::Instant::now();
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let clean_err = e.without_url();
+                let safe_url = sanitize_url_for_logging(url);
+                tracing::error!(
+                    request_id = %request_id,
+                    attempt = attempt,
+                    url = %safe_url,
+                    error = %clean_err,
+                    is_builder = clean_err.is_builder(),
+                    is_request = clean_err.is_request(),
+                    is_connect = clean_err.is_connect(),
+                    is_body = clean_err.is_body(),
+                    passthrough = true,
+                    "[BFF-UPSTREAM-ERR] Request failed"
+                );
+                return Err(clean_err.into());
+            }
+        };
+
+        let status = response.status().as_u16();
+        let response_headers = response.headers().clone();
+
+        self.record_nonce_from_headers(origin, &response_headers);
+
+        let content_length = response_headers
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+
+        self.finalize_passthrough_stream(
+            session,
+            response,
+            status,
+            response_headers,
+            content_length,
+            max_bytes,
+            request_id,
+            attempt,
+            start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_passthrough_stream(
+        &self,
+        session: &CatbirdSession,
+        response: reqwest::Response,
+        status: u16,
+        response_headers: HeaderMap,
+        content_length: Option<usize>,
+        max_bytes: usize,
+        request_id: &str,
+        attempt: u8,
+        start: std::time::Instant,
+    ) -> AppResult<ProxyResponse> {
+        if let Some(len) = content_length {
+            if len > max_bytes {
+                tracing::warn!(
+                    request_id = %request_id,
+                    content_length = len,
+                    max_size = max_bytes,
+                    passthrough = true,
+                    "[BFF-UPSTREAM-ERR] Response too large"
+                );
+                return Err(AppError::ResponseTooLarge(format!(
+                    "Response size {} bytes exceeds maximum allowed {} bytes",
+                    len, max_bytes
+                )));
+            }
+        }
+
+        let permit = match self.state.xrpc_stream_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    max_xrpc_streams = self.state.config.server.max_xrpc_streams,
+                    "[BFF-UPSTREAM-ERR] XRPC stream concurrency limit reached"
+                );
+                return Err(AppError::RateLimitExceeded { retry_after: 5 });
+            }
+        };
+
+        let elapsed_ms = start.elapsed().as_millis();
+        tracing::debug!(
+            request_id = %request_id,
+            attempt = attempt,
+            status = status,
+            elapsed_ms = elapsed_ms,
+            content_length = ?content_length,
+            max_bytes = max_bytes,
+            streaming = true,
+            passthrough = true,
+            "[BFF-UPSTREAM-RECV] Response from PDS (pass-through streaming)"
+        );
+
+        Ok(ProxyResponse::Streaming {
+            status,
+            headers: response_headers,
+            body: response,
+            max_bytes,
+            permit: Some(permit),
+            rate_limit: Some(self.state.rate_limit.clone()),
+            session_id: Some(session.id.to_string()),
+            bytes_transferred: 0,
+        })
+    }
+
     /// Proxy a raw request to the PDS, preserving method and body
     /// Handles DPoP nonce retry automatically
     ///
@@ -1053,13 +1536,99 @@ pub fn validate_atproto_proxy_headers(
 /// Longest `x-atproto-bsky-topics` value forwarded upstream; longer values are dropped.
 pub const MAX_TOPICS_HEADER_LEN: usize = 2048;
 
+/// Longest `accept-encoding` header value accepted from clients.
+pub const MAX_ACCEPT_ENCODING_LEN: usize = 128;
+
+fn is_valid_qvalue(raw: &str) -> bool {
+    let Some(val) = raw
+        .trim()
+        .strip_prefix("q=")
+        .or_else(|| raw.trim().strip_prefix("Q="))
+    else {
+        return false;
+    };
+    if val == "1" || val == "0" {
+        return true;
+    }
+    if let Some(frac) = val.strip_prefix("0.") {
+        !frac.is_empty() && frac.len() <= 3 && frac.bytes().all(|b| b.is_ascii_digit())
+    } else if let Some(frac) = val.strip_prefix("1.") {
+        !frac.is_empty() && frac.len() <= 3 && frac.bytes().all(|b| b == b'0')
+    } else {
+        false
+    }
+}
+
+/// Validates and normalizes a client-supplied `Accept-Encoding` header value.
+///
+/// Retains only encodings supported by both clients and the gateway's bounded
+/// 401 DPoP challenge decoder (`gzip`, `deflate`, `br`, `identity`) with optional
+/// RFC 9110 `q` weights, dropping unsupported codings, wildcards, and malformed
+/// or oversized values.
+pub fn sanitize_accept_encoding(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > MAX_ACCEPT_ENCODING_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+    {
+        return None;
+    }
+
+    let mut accepted = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        if !matches!(coding.as_str(), "gzip" | "deflate" | "br" | "identity") {
+            continue;
+        }
+        let mut q_param: Option<String> = None;
+        let mut valid_params = true;
+        for param in parts {
+            let param = param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            if q_param.is_none() && is_valid_qvalue(param) {
+                q_param = Some(param.to_ascii_lowercase());
+            } else {
+                valid_params = false;
+                break;
+            }
+        }
+        if !valid_params {
+            continue;
+        }
+        match q_param {
+            Some(q) => accepted.push(format!("{coding};{q}")),
+            None => accepted.push(coding),
+        }
+    }
+
+    if accepted.is_empty() {
+        None
+    } else {
+        Some(accepted.join(", "))
+    }
+}
+
 pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut HeaderMap) {
+    let mut raw_accept_encodings = Vec::new();
     for (name, value) in client_headers.iter() {
         let name_str = name.as_str();
+        if name_str == "accept-encoding" {
+            if let Ok(val_str) = value.to_str() {
+                raw_accept_encodings.push(val_str);
+            }
+            continue;
+        }
         if matches!(
             name_str,
             "accept"
-                | "accept-encoding"
                 | "accept-language"
                 | "content-type"
                 | "atproto-accept-labelers"
@@ -1077,6 +1646,14 @@ pub fn filter_client_headers(client_headers: &HeaderMap, out_headers: &mut Heade
                 continue;
             }
             out_headers.insert(name.clone(), value.clone());
+        }
+    }
+    if !raw_accept_encodings.is_empty() {
+        let joined = raw_accept_encodings.join(", ");
+        if let Some(sanitized) = sanitize_accept_encoding(&joined) {
+            if let Ok(val) = HeaderValue::from_str(&sanitized) {
+                out_headers.insert(reqwest::header::ACCEPT_ENCODING, val);
+            }
         }
     }
     if let Ok(Some(target)) = validated_atproto_proxy(client_headers) {
@@ -1637,6 +2214,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1742,6 +2320,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1818,5 +2397,519 @@ mod url_logging_tests {
             sanitize_url_for_logging("https://x.example/p"),
             "https://x.example/p"
         );
+    }
+}
+
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+    use chrono::Utc;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use uuid::Uuid;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Starts a minimal in-process Redis RESP responder so tests that only need
+    /// an `AppState` (without touching Redis) can run without an external daemon.
+    async fn fake_redis_connection_manager() -> redis::aio::ConnectionManager {
+        use tokio::io::AsyncBufReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = socket.into_split();
+                    let mut buf_reader = tokio::io::BufReader::new(reader);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match buf_reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if let Some(rest) = trimmed.strip_prefix('*') {
+                                    let count: usize = rest.parse().unwrap_or(0);
+                                    let mut cmd_name = String::new();
+                                    for i in 0..count {
+                                        let mut len_line = String::new();
+                                        if buf_reader.read_line(&mut len_line).await.unwrap_or(0)
+                                            == 0
+                                        {
+                                            return;
+                                        }
+                                        let mut arg_line = String::new();
+                                        if buf_reader.read_line(&mut arg_line).await.unwrap_or(0)
+                                            == 0
+                                        {
+                                            return;
+                                        }
+                                        if i == 0 {
+                                            cmd_name = arg_line.trim().to_ascii_uppercase();
+                                        }
+                                    }
+                                    let reply: &[u8] = if cmd_name == "PING" {
+                                        b"+PONG\r\n"
+                                    } else {
+                                        b"+OK\r\n"
+                                    };
+                                    if writer.write_all(reply).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let client = redis::Client::open(format!("redis://{addr}")).unwrap();
+        redis::aio::ConnectionManager::new(client).await.unwrap()
+    }
+
+    async fn build_test_state(
+        active_permits: usize,
+        xrpc_permits: usize,
+    ) -> Arc<crate::config::AppState> {
+        let mut config = crate::config::AppConfig::test_default();
+        config.server.max_active_streams = active_permits;
+        config.server.max_xrpc_streams = xrpc_permits;
+        let redis = fake_redis_connection_manager().await;
+        Arc::new(crate::config::AppState {
+            config: Arc::new(config),
+            http_client: crate::services::build_hardened_http_client().unwrap(),
+            raw_http_client: crate::services::build_hardened_raw_http_client().unwrap(),
+            redis,
+            push_db: None,
+            key_store: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
+            catmos_oauth_scopes: vec![],
+            catmos_oauth_upgrade_scopes: vec![],
+            trusted_proxies: vec![],
+            auth_store: None,
+            push: None,
+            dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
+            session_encryption_key: None,
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(active_permits)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(xrpc_permits)),
+            rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
+            session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    fn test_session_and_dpop(
+        pds_url: String,
+    ) -> (CatbirdSession, crate::middleware::SessionDpopData) {
+        let session = CatbirdSession {
+            id: Uuid::new_v4(),
+            did: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+            handle: "alice.test".to_string(),
+            pds_url,
+            access_token: "mock-access-token".to_string(),
+            refresh_token: "mock-refresh-token".to_string(),
+            scopes: vec!["atproto".to_string()],
+            access_token_expires_at: Utc::now() + chrono::Duration::hours(1),
+            created_at: Utc::now(),
+            last_used_at: Utc::now(),
+            granted_scopes: vec!["atproto".to_string()],
+        };
+        let secret_key = p256::SecretKey::random(&mut rand::thread_rng());
+        let crypto_key = jose_jwk::crypto::Key::from(secret_key);
+        let dpop_key = jose_jwk::Key::from(&crypto_key);
+        let dpop_data = crate::middleware::SessionDpopData {
+            dpop_key,
+            dpop_host_nonce: String::new(),
+        };
+        (session, dpop_data)
+    }
+
+    fn gzip_bytes(input: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn brotli_bytes(input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut reader = std::io::Cursor::new(input);
+        brotli::BrotliCompress(
+            &mut reader,
+            &mut out,
+            &brotli::enc::BrotliEncoderParams::default(),
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn test_sanitize_accept_encoding_validates_and_filters() {
+        assert_eq!(
+            sanitize_accept_encoding("gzip, deflate, br"),
+            Some("gzip, deflate, br".to_string())
+        );
+        assert_eq!(
+            sanitize_accept_encoding("BR;q=1.0, gzip;q=0.8, zstd, *;q=0.1"),
+            Some("br;q=1.0, gzip;q=0.8".to_string())
+        );
+        assert_eq!(sanitize_accept_encoding("zstd, compress"), None);
+        assert_eq!(sanitize_accept_encoding("gzip;q=1.5"), None);
+        assert_eq!(sanitize_accept_encoding(""), None);
+        assert_eq!(
+            sanitize_accept_encoding(&"gzip, ".repeat(40)),
+            None,
+            "oversized Accept-Encoding must be dropped"
+        );
+
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(
+            HeaderName::from_static("accept-encoding"),
+            HeaderValue::from_static("zstd, br;q=1.0, gzip;q=0.5"),
+        );
+        let mut out_headers = HeaderMap::new();
+        filter_client_headers(&client_headers, &mut out_headers);
+        assert_eq!(
+            out_headers.get("accept-encoding").unwrap(),
+            "br;q=1.0, gzip;q=0.5"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_passthrough_streams_gzip_and_brotli_json_with_content_encoding_intact() {
+        let pds = MockServer::start().await;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "feed": [{"post": {"uri": "at://did:plc:abc/app.bsky.feed.post/1"}}],
+            "cursor": "next-page"
+        }))
+        .unwrap();
+        let gz_payload = gzip_bytes(&payload);
+        let br_payload = brotli_bytes(&payload);
+
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(gz_payload.clone()),
+            )
+            .mount(&pds)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getAuthorFeed"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("content-encoding", "br")
+                    .set_body_bytes(br_payload.clone()),
+            )
+            .mount(&pds)
+            .await;
+
+        let state = build_test_state(0, 8).await;
+        let (session, dpop_data) = test_session_and_dpop(pds.uri());
+
+        // 1. Gzip JSON via proxy_xrpc streams without gateway decompression
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert("accept-encoding", HeaderValue::from_static("gzip, br"));
+        let gz_resp = crate::handlers::atproto::proxy_xrpc(
+            axum::extract::State(state.clone()),
+            axum::Extension(session.clone()),
+            None,
+            Some(axum::Extension(dpop_data.clone())),
+            axum::http::Method::GET,
+            axum::extract::Path("app.bsky.feed.getTimeline".to_string()),
+            axum::extract::RawQuery(None),
+            gz_headers,
+            axum::body::Body::empty(),
+        )
+        .await
+        .expect("gzip pass-through must succeed even when active_stream_semaphore is 0");
+        assert_eq!(gz_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some(gz_payload.len().to_string().as_str())
+        );
+        let gz_wire = axum::body::to_bytes(gz_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(gz_wire.as_ref(), gz_payload.as_slice());
+
+        // 2. Brotli JSON via proxy_xrpc streams without gateway decompression
+        let mut br_headers = HeaderMap::new();
+        br_headers.insert("accept-encoding", HeaderValue::from_static("br, gzip"));
+        let br_resp = crate::handlers::atproto::proxy_xrpc(
+            axum::extract::State(state.clone()),
+            axum::Extension(session),
+            None,
+            Some(axum::Extension(dpop_data)),
+            axum::http::Method::GET,
+            axum::extract::Path("app.bsky.feed.getAuthorFeed".to_string()),
+            axum::extract::RawQuery(None),
+            br_headers,
+            axum::body::Body::empty(),
+        )
+        .await
+        .expect("brotli pass-through must succeed");
+        assert_eq!(br_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            br_resp
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        let br_wire = axum::body::to_bytes(br_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(br_wire.as_ref(), br_payload.as_slice());
+
+        // Verify upstream PDS received the client's validated Accept-Encoding headers
+        let received = pds.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(
+            received[0]
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip, br")
+        );
+        assert_eq!(
+            received[1]
+                .headers
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("br, gzip")
+        );
+
+        // Permits are returned once streams finish
+        assert_eq!(state.xrpc_stream_semaphore.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_passthrough_compressed_401_use_dpop_nonce_retries_once_and_streams_200() {
+        for (encoding, compress) in [
+            ("gzip", gzip_bytes as fn(&[u8]) -> Vec<u8>),
+            ("br", brotli_bytes as fn(&[u8]) -> Vec<u8>),
+        ] {
+            let pds = MockServer::start().await;
+            let challenge_json = serde_json::to_vec(&serde_json::json!({
+                "error": "use_dpop_nonce",
+                "message": "Authorization server requires nonce in DPoP proof"
+            }))
+            .unwrap();
+            let compressed_challenge = compress(&challenge_json);
+
+            let ok_json = serde_json::to_vec(&serde_json::json!({
+                "feed": [{"id": 1}]
+            }))
+            .unwrap();
+            let compressed_ok = compress(&ok_json);
+
+            Mock::given(method("GET"))
+                .and(path("/xrpc/app.bsky.feed.getTimeline"))
+                .respond_with(
+                    ResponseTemplate::new(401)
+                        .insert_header("dpop-nonce", format!("nonce-for-{encoding}"))
+                        .insert_header("content-type", "application/json")
+                        .insert_header("content-encoding", encoding)
+                        .set_body_bytes(compressed_challenge.clone()),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&pds)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/xrpc/app.bsky.feed.getTimeline"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .insert_header("content-encoding", encoding)
+                        .set_body_bytes(compressed_ok.clone()),
+                )
+                .expect(1)
+                .mount(&pds)
+                .await;
+
+            // Even with only 1 XRPC permit and 0 background permits, 401 retry must not deadlock
+            let state = build_test_state(0, 1).await;
+            let (session, dpop_data) = test_session_and_dpop(pds.uri());
+
+            let mut req_headers = HeaderMap::new();
+            req_headers.insert("accept-encoding", HeaderValue::from_str(encoding).unwrap());
+
+            let client = AtProtoClient::new(state.clone());
+            let proxy_resp = client
+                .proxy_request_passthrough(
+                    &session,
+                    reqwest::Method::GET,
+                    "/xrpc/app.bsky.feed.getTimeline",
+                    None,
+                    None,
+                    None,
+                    Some(&req_headers),
+                    "req-dpop-compressed",
+                    Some(&dpop_data),
+                )
+                .await
+                .expect("compressed 401 use_dpop_nonce must retry and succeed");
+
+            assert_eq!(proxy_resp.status(), 200);
+            assert_eq!(
+                proxy_resp.bytes_transferred(),
+                compressed_challenge.len(),
+                "bytes_transferred must include 401 challenge wire bytes"
+            );
+            match proxy_resp {
+                ProxyResponse::Streaming {
+                    headers,
+                    body,
+                    permit,
+                    ..
+                } => {
+                    assert_eq!(
+                        headers
+                            .get("content-encoding")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(encoding)
+                    );
+                    let wire = body.bytes().await.unwrap();
+                    assert_eq!(wire.as_ref(), compressed_ok.as_slice());
+                    drop(permit);
+                }
+                ProxyResponse::Buffered { .. } => {
+                    panic!("retried 200 pass-through response must be Streaming, not Buffered");
+                }
+            }
+            assert_eq!(state.xrpc_stream_semaphore.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_passthrough_enforces_max_bytes_on_wire_stream_and_isolates_pools() {
+        let pds = MockServer::start().await;
+        let wire_payload = vec![b'x'; 2048];
+
+        Mock::given(method("GET"))
+            .and(path("/xrpc/app.bsky.feed.getTimeline"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(wire_payload.clone()),
+            )
+            .mount(&pds)
+            .await;
+
+        let state = build_test_state(0, 2).await;
+        let (session, dpop_data) = test_session_and_dpop(pds.uri());
+        let client = AtProtoClient::new(state.clone());
+
+        // 1. Response exceeding max_bytes via Content-Length is rejected immediately
+        let err = client
+            .proxy_request_passthrough_with_limit(
+                &session,
+                reqwest::Method::GET,
+                "/xrpc/app.bsky.feed.getTimeline",
+                None,
+                None,
+                None,
+                None,
+                "req-too-large",
+                Some(&dpop_data),
+                1024,
+            )
+            .await
+            .expect_err("wire payload exceeding max_bytes must be rejected");
+        assert!(matches!(err, AppError::ResponseTooLarge(_)));
+
+        // 2. Mid-stream enforcement via bounded_byte_stream_with_accounting terminates before exceeding limit
+        let resp = client
+            .proxy_request_passthrough_with_limit(
+                &session,
+                reqwest::Method::GET,
+                "/xrpc/app.bsky.feed.getTimeline",
+                None,
+                None,
+                None,
+                None,
+                "req-stream-cap",
+                Some(&dpop_data),
+                4096,
+            )
+            .await
+            .unwrap();
+        match resp {
+            ProxyResponse::Streaming {
+                body,
+                permit,
+                rate_limit,
+                session_id,
+                ..
+            } => {
+                let mut stream = bounded_byte_stream_with_accounting(
+                    body.bytes_stream(),
+                    1024,
+                    permit,
+                    rate_limit,
+                    session_id,
+                );
+                let mut saw_size_error = false;
+                let mut total_ok_bytes = 0usize;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => total_ok_bytes += chunk.len(),
+                        Err(e) => {
+                            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+                            saw_size_error = true;
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    saw_size_error,
+                    "stream must terminate when wire bytes exceed max_bytes"
+                );
+                assert!(
+                    total_ok_bytes <= 1024,
+                    "stream must never yield more than max_bytes wire bytes"
+                );
+            }
+            ProxyResponse::Buffered { .. } => panic!("expected Streaming response"),
+        }
+
+        // 3. Exhausting xrpc_stream_semaphore returns 429 even when active_stream_semaphore has permits
+        let exhausted_xrpc_state = build_test_state(64, 0).await;
+        let exhausted_client = AtProtoClient::new(exhausted_xrpc_state);
+        let rate_err = exhausted_client
+            .proxy_request_passthrough(
+                &session,
+                reqwest::Method::GET,
+                "/xrpc/app.bsky.feed.getTimeline",
+                None,
+                None,
+                None,
+                None,
+                "req-xrpc-exhausted",
+                Some(&dpop_data),
+            )
+            .await
+            .expect_err("exhausted xrpc_stream_semaphore must fail closed with 429");
+        assert!(matches!(rate_err, AppError::RateLimitExceeded { .. }));
     }
 }

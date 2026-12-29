@@ -114,6 +114,7 @@ async fn fixture_state(service_url: &str) -> (Arc<AppState>, OwnedRedis) {
         dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
         session_encryption_key: None,
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(RateLimitState::default()),
         session_index_ready: Arc::new(AtomicBool::new(true)),
         session_index_readiness: Arc::new(tokio::sync::Notify::new()),
