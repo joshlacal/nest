@@ -543,6 +543,14 @@ fn default_push_send_timeout_seconds() -> u64 {
     10
 }
 
+fn default_max_active_streams() -> usize {
+    64
+}
+
+fn default_max_xrpc_streams() -> usize {
+    512
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     /// Host to bind to
@@ -562,6 +570,12 @@ pub struct ServerConfig {
     /// Trusted reverse proxy CIDRs (empty = none trusted; forwarding headers ignored)
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Maximum concurrent background worker / heavy buffered streams (default: 64)
+    #[serde(default = "default_max_active_streams")]
+    pub max_active_streams: usize,
+    /// Maximum concurrent pass-through XRPC proxy streams (default: 512)
+    #[serde(default = "default_max_xrpc_streams")]
+    pub max_xrpc_streams: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1438,8 +1452,10 @@ pub struct AppState {
     pub dpop_nonce_cache: Arc<crate::services::DpopNonceCache>,
     /// AES-256-GCM encryption key for Redis session records
     pub session_encryption_key: Option<[u8; 32]>,
-    /// Concurrency semaphore for active outbound proxy streams
+    /// Concurrency semaphore for background workers and heavy buffered reads
     pub active_stream_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Concurrency semaphore dedicated to pass-through XRPC proxy streams
+    pub xrpc_stream_semaphore: Arc<tokio::sync::Semaphore>,
     /// Rate limit state for session, IP, and byte rate limiting
     pub rate_limit: Arc<crate::middleware::RateLimitState>,
     /// Session index readiness signal for background workers
@@ -1540,6 +1556,9 @@ impl AppState {
         ));
         rate_limit.clone().start_cleanup_task();
 
+        let max_active_streams = config.server.max_active_streams;
+        let max_xrpc_streams = config.server.max_xrpc_streams;
+
         let mut state = Self {
             config: Arc::new(config),
             http_client,
@@ -1556,7 +1575,8 @@ impl AppState {
             push: None,
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key,
-            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(max_active_streams)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(max_xrpc_streams)),
             rate_limit,
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -3087,6 +3107,34 @@ pub(crate) mod tests {
             server.trusted_proxies,
             vec!["10.0.0.0/8".to_string(), "172.16.0.0/12".to_string()]
         );
+        assert_eq!(server.max_active_streams, 64);
+        assert_eq!(server.max_xrpc_streams, 512);
+    }
+
+    #[test]
+    fn test_server_config_stream_pool_limits_are_configurable_via_env() {
+        std::env::set_var("CATBIRD_POOL_UNIT__SERVER__MAX_ACTIVE_STREAMS", "96");
+        std::env::set_var("CATBIRD_POOL_UNIT__SERVER__MAX_XRPC_STREAMS", "1024");
+
+        let cfg = config::Config::builder()
+            .set_default("server.host", "0.0.0.0")
+            .unwrap()
+            .set_default("server.port", 8080)
+            .unwrap()
+            .set_default("server.base_url", "https://api.catbird.blue")
+            .unwrap()
+            .add_source(AppConfig::env_source("CATBIRD_POOL_UNIT"))
+            .build()
+            .expect("build config with CATBIRD_POOL_UNIT env");
+
+        std::env::remove_var("CATBIRD_POOL_UNIT__SERVER__MAX_ACTIVE_STREAMS");
+        std::env::remove_var("CATBIRD_POOL_UNIT__SERVER__MAX_XRPC_STREAMS");
+
+        let server: ServerConfig = cfg
+            .get("server")
+            .expect("deserialize server stream pool limits");
+        assert_eq!(server.max_active_streams, 96);
+        assert_eq!(server.max_xrpc_streams, 1024);
     }
 }
 

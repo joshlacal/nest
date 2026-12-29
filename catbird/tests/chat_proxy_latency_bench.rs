@@ -401,7 +401,7 @@ async fn bench_nest_full_proxy_xrpc_clean_chat_e2e() {
     store
         .upsert_session(ClientSessionData {
             account_did: did.clone(),
-            session_id: session_id.clone().into(),
+            session_id: session_id.clone(),
             host_url: url::Url::parse(&pds_localhost).unwrap(),
             authserver_url: pds_localhost.clone(),
             authserver_token_endpoint: format!("{pds_localhost}/oauth/token"),
