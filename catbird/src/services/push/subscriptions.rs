@@ -242,6 +242,10 @@ impl PushSubscriptions {
     /// Paginate activity subscriptions directly in SQL with a stable keyset cursor on `subject_did`
     /// before hydrating only returned subjects.
     /// Returns (hydrated_profiles_json, next_cursor).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pagination helper threads HTTP client, cursor, concurrency semaphore, and rate-limit context"
+    )]
     pub async fn list_paginated_profiles(
         &self,
         http_client: &reqwest::Client,
@@ -265,6 +269,10 @@ impl PushSubscriptions {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Endpoint-parameterized variant of list_paginated_profiles for testing"
+    )]
     pub async fn list_paginated_profiles_with_endpoint(
         &self,
         http_client: &reqwest::Client,

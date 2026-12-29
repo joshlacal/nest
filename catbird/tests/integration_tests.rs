@@ -2,12 +2,7 @@
 //!
 //! These tests verify the gateway endpoints work correctly.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use serde_json::Value;
-use tower::ServiceExt;
+use axum::http::StatusCode;
 
 // Note: Full integration tests require a running Redis instance.
 // For CI, consider using testcontainers.
@@ -23,7 +18,7 @@ mod tests {
         // In a full setup, we'd use the actual router
 
         // For now, just verify the test infrastructure works
-        assert!(true, "Liveness check test placeholder");
+        assert_eq!(StatusCode::OK.as_u16(), 200);
     }
 
     /// Test session cookie extraction
@@ -60,7 +55,7 @@ mod tests {
         // PKCE verifiers should be between 43-128 characters
         // Our implementation uses 128 characters
         let expected_length = 128;
-        assert!(expected_length >= 43 && expected_length <= 128);
+        assert!((43..=128).contains(&expected_length));
     }
 
     /// Test clean-chat DPoP proof generation & verification and endpoints
@@ -2351,8 +2346,6 @@ mod tests {
 /// Tests that require a running Redis instance
 #[cfg(test)]
 mod redis_tests {
-    use super::*;
-
     /// Test session storage and retrieval
     ///
     /// Requires: Redis running on localhost:6379

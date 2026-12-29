@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub const MAX_RESPONSE_SIZE: usize = 50 * 1024 * 1024;
 
 /// Threshold above which responses are streamed instead of buffered (1MB)
-pub const STREAM_THRESHOLD: usize = 1 * 1024 * 1024;
+pub const STREAM_THRESHOLD: usize = 1024 * 1024;
 
 /// Response from proxy request - either buffered bytes or a streaming body
 pub enum ProxyResponse {
@@ -584,6 +584,10 @@ impl AtProtoClient {
     ///
     /// Returns a ProxyResponse which can be either buffered (for small JSON responses
     /// that may need processing) or streaming (for large responses like blobs).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Proxy forwarding takes session, request parts, headers, request ID, and DPoP context"
+    )]
     pub async fn proxy_request(
         &self,
         session: &CatbirdSession,
@@ -1485,6 +1489,7 @@ pub fn validate_atproto_proxy_headers(
 /// - atproto-space-credential (signed capability delegation; required for cross-PDS Space reads/writes)
 /// - x-atproto-bsky-topics (the viewer's saved interest tags; read by AppView suggestion and feed
 ///   endpoints and by Catbird's feed generator), at most `MAX_TOPICS_HEADER_LEN` bytes
+///
 /// All other headers (e.g. host, forwarded, x-forwarded-*, sec-*, cookie, authorization, dpop, hop-by-hop) are dropped.
 /// Longest `x-atproto-bsky-topics` value forwarded upstream; longer values are dropped.
 pub const MAX_TOPICS_HEADER_LEN: usize = 2048;
@@ -1663,10 +1668,7 @@ where
                     }
                     Ok(chunk)
                 }
-                Err(e) => Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("Upstream stream error: {e}"),
-                )),
+                Err(e) => Err(std::io::Error::other(format!("Upstream stream error: {e}"))),
             }
         }
     }))
@@ -2361,9 +2363,9 @@ mod passthrough_tests {
     use flate2::Compression;
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     use std::io::Write;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use uuid::Uuid;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Starts a minimal in-process Redis RESP responder so tests that only need

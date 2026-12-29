@@ -11,7 +11,6 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 #[cfg(test)]
 use chrono::Utc;
-use futures_util::StreamExt;
 use p256::ecdsa::{
     signature::{Signer, Verifier},
     Signature, SigningKey, VerifyingKey,
@@ -167,7 +166,7 @@ pub fn public_p256_jwk_from_verifying_key(vk: &VerifyingKey) -> PublicP256Jwk {
 
 /// Extract PublicP256Jwk from an EC P-256 SigningKey
 pub fn public_p256_jwk_from_signing_key(sk: &SigningKey) -> PublicP256Jwk {
-    public_p256_jwk_from_verifying_key(&sk.verifying_key())
+    public_p256_jwk_from_verifying_key(sk.verifying_key())
 }
 
 /// Calculate RFC 7638 SHA-256 thumbprint (base64url URL_SAFE_NO_PAD) for an EC P-256 JWK
