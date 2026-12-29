@@ -128,12 +128,12 @@ $'services=[]\nhas_services=false\ndockerfiles=[]\nhas_dockerfiles=false'
 
 # --- workflow_dispatch: always runs full matrix ---
 
-EVENT_NAME=workflow_dispatch SHARED= CATBIRD= CIRCLE_APPVIEW= \
+EVENT_NAME=workflow_dispatch SHARED="" CATBIRD="" CIRCLE_APPVIEW="" \
   assert_output "workflow_dispatch/release" default \
 $'services=["catbird","circle-appview"]\nhas_services=true'
 
-EVENT_NAME=workflow_dispatch SHARED= CATBIRD= CIRCLE_APPVIEW= \
-  CATBIRD_DOCKERFILE= CIRCLE_APPVIEW_DOCKERFILE= \
+EVENT_NAME=workflow_dispatch SHARED="" CATBIRD="" CIRCLE_APPVIEW="" \
+  CATBIRD_DOCKERFILE="" CIRCLE_APPVIEW_DOCKERFILE="" \
   assert_output "workflow_dispatch/ci" with-dockerfiles \
 $'services=["catbird","circle-appview"]\nhas_services=true\ndockerfiles=["catbird","circle-appview"]\nhas_dockerfiles=true'
 
