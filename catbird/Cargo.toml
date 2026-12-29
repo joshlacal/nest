@@ -83,6 +83,7 @@ url = { version = "2.5", features = ["serde"] }
 futures-util = "0.3"
 regex = "1"
 async-trait = "0.1"
+unicode-segmentation = "1"
 
 # Metrics
 prometheus = { version = "0.13", default-features = false }
