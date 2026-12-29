@@ -2,6 +2,7 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::config::AppState;
 
@@ -226,15 +227,16 @@ impl PushDecisionEngine {
 
 /// The words on the lock screen.
 ///
-/// Whenever the body carries a post or a message, the title says who did what
-/// ("Robin replied", "Robin liked your post") so the body is never mistaken
-/// for something else. Words the actor wrote are shown bare. A post the actor
-/// only liked or reposted is shown inside quotation marks: it is not their
-/// words, and both a reader and the system's notification summary need to see
-/// that. With no text to show, the title is the person and the body names what
-/// happened.
+/// Speech notifications (`reply`, `mention`, `quote`) put the actor name in
+/// `title`, the action phrase in `subtitle`, and the normalized post text in
+/// `body` — or, when there is no text, omit `subtitle` and place the action
+/// phrase in `body` so it is never repeated. A post the actor only liked or
+/// reposted is shown inside quotation marks with `subtitle` naming the target
+/// ("Your post" / "Your repost"), while reactions without subject text put the
+/// actor in `title` and the action in `body`.
 struct AlertWords {
     title: String,
+    subtitle: Option<String>,
     body: String,
 }
 
@@ -244,67 +246,93 @@ fn alert_words(
     text: &str,
     subject_text: Option<&str>,
 ) -> AlertWords {
-    let text = truncate(text.trim(), ALERT_TEXT_MAX_CHARS);
-    let subject = truncate(
-        subject_text.unwrap_or_default().trim(),
-        ALERT_TEXT_MAX_CHARS,
-    );
+    let text = truncate(text, ALERT_TEXT_MAX_CHARS);
+    let subject = truncate(subject_text.unwrap_or_default(), ALERT_TEXT_MAX_CHARS);
     let plain = |body: &str| AlertWords {
         title: actor.to_string(),
+        subtitle: None,
         body: body.to_string(),
     };
-    // A push that quotes someone says what they did in the title, so the body
-    // is free for their words.
-    let quoting = |did: &str, without_text: &str| {
+    // A reply, mention, or quote: when text exists, the actor is in the title,
+    // the action label is in the subtitle, and the text is in the body. When
+    // text is empty (e.g. media-only), omit the subtitle so the action phrase
+    // is rendered once in the body.
+    let speech = |action: &str| {
         if text.is_empty() {
-            plain(without_text)
+            plain(action)
+        } else {
+            AlertWords {
+                title: actor.to_string(),
+                subtitle: Some(action.to_string()),
+                body: text.clone(),
+            }
+        }
+    };
+    // Subscribed activity keeps its "Subscribed activity" subtitle and puts
+    // the action verb in the title when text exists.
+    let activity = |did: &str, without_text: &str| {
+        let subtitle = Some("Subscribed activity".to_string());
+        if text.is_empty() {
+            AlertWords {
+                title: actor.to_string(),
+                subtitle,
+                body: without_text.to_string(),
+            }
         } else {
             AlertWords {
                 title: format!("{actor} {did}"),
+                subtitle,
                 body: text.clone(),
             }
         }
     };
     // A like or a repost: the body is the post it was about, in quotation marks.
-    let acting_on = |did: &str, without_text: &str| {
+    let acting_on = |did: &str, subtitle: &str, without_text: &str| {
         if subject.is_empty() {
             plain(without_text)
         } else {
             AlertWords {
                 title: format!("{actor} {did}"),
+                subtitle: Some(subtitle.to_string()),
                 body: format!("\u{201C}{subject}\u{201D}"),
             }
         }
     };
     match notification_type {
-        "like" => acting_on("liked your post", "Liked your post"),
-        "via_like" => acting_on("liked your repost", "Liked your repost"),
-        "repost" => acting_on("reposted your post", "Reposted your post"),
-        "via_repost" => acting_on("reposted your repost", "Reposted your repost"),
+        "like" => acting_on("liked your post", "Your post", "Liked your post"),
+        "via_like" => acting_on("liked your repost", "Your repost", "Liked your repost"),
+        "repost" => acting_on("reposted your post", "Your post", "Reposted your post"),
+        "via_repost" => acting_on(
+            "reposted your repost",
+            "Your repost",
+            "Reposted your repost",
+        ),
         "follow" => plain("Followed you"),
-        "reply" => quoting("replied", "Replied to you"),
-        "mention" => quoting("mentioned you", "Mentioned you"),
-        "quote" => quoting("quoted you", "Quoted your post"),
-        "activity_post" => quoting("posted", "Posted"),
-        "activity_reply" => quoting("replied", "Replied"),
+        "reply" => speech("Replied to you"),
+        "mention" => speech("Mentioned you"),
+        "quote" => speech("Quoted your post"),
+        "activity_post" => activity("posted", "Posted"),
+        "activity_reply" => activity("replied", "Replied"),
         "chat_message" => {
             if text.is_empty() {
                 plain("Sent you a message")
             } else {
                 AlertWords {
                     title: actor.to_string(),
+                    subtitle: None,
                     body: text,
                 }
             }
         }
         _ => AlertWords {
             title: "Catbird".to_string(),
+            subtitle: None,
             body: "New notification".to_string(),
         },
     }
 }
 
-/// The most post or message text an alert shows, in characters.
+/// The most post or message text an alert shows, in extended grapheme clusters.
 const ALERT_TEXT_MAX_CHARS: usize = 160;
 
 /// What the delivery decision learned beyond the queue row.
@@ -439,18 +467,6 @@ pub fn apply_rollup_title(
         super::rollup::format_rolled_up_title(notification_type, rollup, has_subject_text);
 }
 
-fn subtitle_for(notification_type: &str, has_subject_text: bool) -> Option<String> {
-    match notification_type {
-        "like" | "repost" if has_subject_text => Some("Your post".to_string()),
-        "via_like" | "via_repost" if has_subject_text => Some("Your repost".to_string()),
-        "reply" => Some("Replied to you".to_string()),
-        "mention" => Some("Mentioned you".to_string()),
-        "quote" => Some("Quoted your post".to_string()),
-        "activity_post" | "activity_reply" => Some("Subscribed activity".to_string()),
-        _ => None,
-    }
-}
-
 fn interruption_level_for(notification_type: &str) -> Option<&'static str> {
     match notification_type {
         "like" | "via_like" | "repost" | "via_repost" | "follow" => Some("passive"),
@@ -514,7 +530,7 @@ fn build_chat_notification(
 
     ApnsNotification {
         title: words.title,
-        subtitle: None,
+        subtitle: words.subtitle,
         body: words.body,
         user_did: row.recipient_did.clone(),
         custom_data,
@@ -591,13 +607,9 @@ fn build_notification(
     if let Some(image) = image {
         custom_data.insert(super::alert_image::IMAGE_URL_KEY.to_string(), image);
     }
-    let has_subject_text = extras
-        .subject_text
-        .is_some_and(|text| !text.trim().is_empty());
-
     ApnsNotification {
         title: words.title,
-        subtitle: subtitle_for(&row.notification_type, has_subject_text),
+        subtitle: words.subtitle,
         body: words.body,
         user_did: row.recipient_did.clone(),
         custom_data,
@@ -621,11 +633,38 @@ fn fallback_actor_label(actor_did: &str) -> String {
     }
 }
 
-fn truncate(value: &str, max_len: usize) -> String {
-    if value.chars().count() <= max_len {
-        return value.to_string();
+pub(super) fn truncate(value: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
     }
-    value.chars().take(max_len).collect::<String>()
+    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return collapsed;
+    }
+    let graphemes: Vec<&str> = collapsed.graphemes(true).collect();
+    if graphemes.len() <= max_len {
+        return collapsed;
+    }
+    let budget = max_len - 1;
+    if budget == 0 {
+        return "\u{2026}".to_string();
+    }
+    let cut = if graphemes[budget] == " " {
+        budget
+    } else {
+        match graphemes[..budget].iter().rposition(|g| *g == " ") {
+            Some(idx) if idx >= budget / 2 && idx > 0 => idx,
+            _ => budget,
+        }
+    };
+    let mut out = String::with_capacity(
+        graphemes[..cut].iter().map(|g| g.len()).sum::<usize>() + '\u{2026}'.len_utf8(),
+    );
+    for g in &graphemes[..cut] {
+        out.push_str(g);
+    }
+    out.push('\u{2026}');
+    out
 }
 
 #[cfg(test)]
@@ -845,7 +884,11 @@ mod tests {
             "sealedText": sealed(&"é".repeat(500), &row.recipient_did, "m")
         });
         let notification = build_chat_notification(&row, Some("Alice"), false);
-        assert_eq!(notification.body.chars().count(), ALERT_TEXT_MAX_CHARS);
+        assert_eq!(
+            notification.body.graphemes(true).count(),
+            ALERT_TEXT_MAX_CHARS
+        );
+        assert!(notification.body.ends_with('\u{2026}'));
         assert_eq!(notification.custom_data["messageText"], notification.body);
     }
 
@@ -853,37 +896,77 @@ mod tests {
     fn every_kind_of_push_reads_who_then_what() {
         let words = |kind: &str, text: &str| {
             let w = alert_words(kind, "Robin", text, None);
-            (w.title, w.body)
+            (w.title, w.subtitle, w.body)
         };
-        let pair = |title: &str, body: &str| (title.to_string(), body.to_string());
-        assert_eq!(words("like", "ignored"), pair("Robin", "Liked your post"));
-        assert_eq!(words("via_like", ""), pair("Robin", "Liked your repost"));
-        assert_eq!(words("repost", ""), pair("Robin", "Reposted your post"));
+        let triple = |title: &str, subtitle: Option<&str>, body: &str| {
+            (
+                title.to_string(),
+                subtitle.map(str::to_string),
+                body.to_string(),
+            )
+        };
+        assert_eq!(
+            words("like", "ignored"),
+            triple("Robin", None, "Liked your post")
+        );
+        assert_eq!(
+            words("via_like", ""),
+            triple("Robin", None, "Liked your repost")
+        );
+        assert_eq!(
+            words("repost", ""),
+            triple("Robin", None, "Reposted your post")
+        );
         assert_eq!(
             words("via_repost", ""),
-            pair("Robin", "Reposted your repost")
+            triple("Robin", None, "Reposted your repost")
         );
-        assert_eq!(words("follow", ""), pair("Robin", "Followed you"));
+        assert_eq!(words("follow", ""), triple("Robin", None, "Followed you"));
         assert_eq!(
             words("reply", " hi there "),
-            pair("Robin replied", "hi there")
+            triple("Robin", Some("Replied to you"), "hi there")
         );
-        assert_eq!(words("reply", ""), pair("Robin", "Replied to you"));
-        assert_eq!(words("mention", "hey"), pair("Robin mentioned you", "hey"));
-        assert_eq!(words("mention", ""), pair("Robin", "Mentioned you"));
-        assert_eq!(words("quote", "look"), pair("Robin quoted you", "look"));
-        assert_eq!(words("quote", ""), pair("Robin", "Quoted your post"));
-        assert_eq!(words("activity_post", "news"), pair("Robin posted", "news"));
-        assert_eq!(words("activity_post", ""), pair("Robin", "Posted"));
-        assert_eq!(words("activity_reply", "yes"), pair("Robin replied", "yes"));
-        assert_eq!(words("chat_message", "hello"), pair("Robin", "hello"));
+        assert_eq!(words("reply", ""), triple("Robin", None, "Replied to you"));
+        assert_eq!(
+            words("mention", "hey"),
+            triple("Robin", Some("Mentioned you"), "hey")
+        );
+        assert_eq!(words("mention", ""), triple("Robin", None, "Mentioned you"));
+        assert_eq!(
+            words("quote", "look"),
+            triple("Robin", Some("Quoted your post"), "look")
+        );
+        assert_eq!(
+            words("quote", ""),
+            triple("Robin", None, "Quoted your post")
+        );
+        assert_eq!(
+            words("activity_post", "news"),
+            triple("Robin posted", Some("Subscribed activity"), "news")
+        );
+        assert_eq!(
+            words("activity_post", ""),
+            triple("Robin", Some("Subscribed activity"), "Posted")
+        );
+        assert_eq!(
+            words("activity_reply", "yes"),
+            triple("Robin replied", Some("Subscribed activity"), "yes")
+        );
+        assert_eq!(
+            words("activity_reply", ""),
+            triple("Robin", Some("Subscribed activity"), "Replied")
+        );
+        assert_eq!(
+            words("chat_message", "hello"),
+            triple("Robin", None, "hello")
+        );
         assert_eq!(
             words("chat_message", ""),
-            pair("Robin", "Sent you a message")
+            triple("Robin", None, "Sent you a message")
         );
         assert_eq!(
             words("something_new", "x"),
-            pair("Catbird", "New notification")
+            triple("Catbird", None, "New notification")
         );
     }
 
@@ -891,34 +974,160 @@ mod tests {
     fn a_like_or_repost_quotes_the_post_it_was_about() {
         let words = |kind: &str, subject: Option<&str>| {
             let w = alert_words(kind, "Robin", "", subject);
-            (w.title, w.body)
+            (w.title, w.subtitle, w.body)
         };
-        let pair = |title: &str, body: &str| (title.to_string(), body.to_string());
+        let triple = |title: &str, subtitle: Option<&str>, body: &str| {
+            (
+                title.to_string(),
+                subtitle.map(str::to_string),
+                body.to_string(),
+            )
+        };
         assert_eq!(
             words("like", Some(" spring is here ")),
-            pair("Robin liked your post", "\u{201C}spring is here\u{201D}")
+            triple(
+                "Robin liked your post",
+                Some("Your post"),
+                "\u{201C}spring is here\u{201D}"
+            )
         );
         assert_eq!(
             words("via_like", Some("a")),
-            pair("Robin liked your repost", "\u{201C}a\u{201D}")
+            triple(
+                "Robin liked your repost",
+                Some("Your repost"),
+                "\u{201C}a\u{201D}"
+            )
         );
         assert_eq!(
             words("repost", Some("a")),
-            pair("Robin reposted your post", "\u{201C}a\u{201D}")
+            triple(
+                "Robin reposted your post",
+                Some("Your post"),
+                "\u{201C}a\u{201D}"
+            )
         );
         assert_eq!(
             words("via_repost", Some("a")),
-            pair("Robin reposted your repost", "\u{201C}a\u{201D}")
+            triple(
+                "Robin reposted your repost",
+                Some("Your repost"),
+                "\u{201C}a\u{201D}"
+            )
         );
         // A post with no text (a photo), or no read of it: name what happened.
-        assert_eq!(words("like", Some("  ")), pair("Robin", "Liked your post"));
-        assert_eq!(words("like", None), pair("Robin", "Liked your post"));
+        assert_eq!(
+            words("like", Some("  ")),
+            triple("Robin", None, "Liked your post")
+        );
+        assert_eq!(
+            words("like", None),
+            triple("Robin", None, "Liked your post")
+        );
         // Only likes and reposts quote. A reply shows the reply.
         let reply = alert_words("reply", "Robin", "agreed", Some("my post"));
-        assert_eq!((reply.title, reply.body), pair("Robin replied", "agreed"));
-        // The quotation is cut to the alert length, marks outside the cut.
+        assert_eq!(
+            (reply.title, reply.subtitle, reply.body),
+            triple("Robin", Some("Replied to you"), "agreed")
+        );
+        // The quotation is cut to the alert length with an ellipsis, marks outside the cut.
         let long = alert_words("like", "Robin", "", Some(&"x".repeat(400)));
-        assert_eq!(long.body.chars().count(), ALERT_TEXT_MAX_CHARS + 2);
+        assert_eq!(long.body.graphemes(true).count(), ALERT_TEXT_MAX_CHARS + 2);
+        assert!(long.body.ends_with("\u{2026}\u{201D}"));
+    }
+
+    #[test]
+    fn media_only_speech_alerts_omit_subtitle_and_avoid_duplication() {
+        for (kind, expected_body) in [
+            ("reply", "Replied to you"),
+            ("mention", "Mentioned you"),
+            ("quote", "Quoted your post"),
+        ] {
+            for raw_text in ["", "   \n\t  "] {
+                let mut row = queue_row(kind);
+                row.event_record_json = json!({ "text": raw_text });
+                let notification = build_notification(
+                    &row,
+                    &PushPreferencesDocument::default(),
+                    Some("Robin"),
+                    AlertExtras::default(),
+                );
+                assert_eq!(notification.title, "Robin");
+                assert_eq!(notification.subtitle, None);
+                assert_eq!(notification.body, expected_body);
+            }
+        }
+    }
+
+    #[test]
+    fn alert_words_and_chat_collapse_embedded_newlines_and_whitespace() {
+        let reply = alert_words("reply", "Robin", "line one\n\nline\t two   three", None);
+        assert_eq!(reply.title, "Robin");
+        assert_eq!(reply.subtitle.as_deref(), Some("Replied to you"));
+        assert_eq!(reply.body, "line one line two three");
+
+        let like = alert_words("like", "Robin", "", Some("first\r\n\r\nsecond"));
+        assert_eq!(like.body, "\u{201C}first second\u{201D}");
+
+        let mut chat_row = queue_row("chat_message");
+        chat_row.event_record_json = json!({
+            "convoId": "c",
+            "messageId": "m",
+            "sealedText": sealed("hey\n\nthere\tfriend", &chat_row.recipient_did, "m")
+        });
+        let chat = build_chat_notification(&chat_row, Some("Alice"), false);
+        assert_eq!(chat.title, "Alice");
+        assert_eq!(chat.subtitle, None);
+        assert_eq!(chat.body, "hey there friend");
+        assert_eq!(chat.custom_data["messageText"], "hey there friend");
+    }
+
+    #[test]
+    fn truncate_respects_word_boundaries_ellipsis_and_edge_cases() {
+        assert_eq!(truncate("hello world", 0), "");
+        assert_eq!(truncate("hello world", 1), "\u{2026}");
+        assert_eq!(truncate("   \n\t  ", 1), "");
+        assert_eq!(truncate("hello", 5), "hello");
+
+        // Exact word boundary right after the budget keeps the full word.
+        assert_eq!(truncate("hello world foo", 12), "hello world\u{2026}");
+
+        // Mid-word cut with a space in the upper half trims back to the space.
+        assert_eq!(truncate("hello world foo", 10), "hello\u{2026}");
+        assert_eq!(truncate("hello world foo", 7), "hello\u{2026}");
+
+        // Space only in the lower half falls back to hard cut so we don't drop most of the budget.
+        assert_eq!(truncate("a bbbbbbbbbbbbb", 10), "a bbbbbbb\u{2026}");
+
+        // No-space inputs (long URLs, CJK) fall back to hard grapheme cut with ellipsis.
+        let url = "https://example.com/very/long/path/without/any/spaces";
+        let cut_url = truncate(url, 20);
+        assert_eq!(cut_url.graphemes(true).count(), 20);
+        assert_eq!(cut_url, "https://example.com\u{2026}");
+
+        let cjk = "日本語のテキストはスペースなしで続きます";
+        let cut_cjk = truncate(cjk, 8);
+        assert_eq!(cut_cjk.graphemes(true).count(), 8);
+        assert_eq!(cut_cjk, "日本語のテキス\u{2026}");
+    }
+
+    #[test]
+    fn truncate_preserves_zwj_emoji_and_combining_grapheme_clusters() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let repeated = family.repeat(10);
+        let cut = truncate(&repeated, 5);
+        assert_eq!(cut.graphemes(true).count(), 5);
+        assert_eq!(cut, format!("{}\u{2026}", family.repeat(4)));
+
+        let combining = "e\u{0301}".repeat(10);
+        let cut_combining = truncate(&combining, 4);
+        assert_eq!(cut_combining.graphemes(true).count(), 4);
+        assert_eq!(cut_combining, format!("{}\u{2026}", "e\u{0301}".repeat(3)));
+
+        let flags = "🇺🇸🇯🇵🇫🇷🇩🇪🇬🇧";
+        let cut_flags = truncate(flags, 3);
+        assert_eq!(cut_flags.graphemes(true).count(), 3);
+        assert_eq!(cut_flags, "🇺🇸🇯🇵\u{2026}");
     }
 
     #[test]
@@ -1061,7 +1270,9 @@ mod tests {
                 ..Default::default()
             },
         );
+        assert_eq!(reply.title, "Robin");
         assert_eq!(reply.subtitle.as_deref(), Some("Replied to you"));
+        assert_eq!(reply.body, "hello from the post");
         assert_eq!(reply.interruption_level, Some("active"));
         assert!(reply.mutable_content);
         assert!(reply.collapse_id.is_none());
@@ -1082,7 +1293,9 @@ mod tests {
                 ..Default::default()
             },
         );
+        assert_eq!(mention.title, "Robin");
         assert_eq!(mention.subtitle.as_deref(), Some("Mentioned you"));
+        assert_eq!(mention.body, "hello from the post");
         assert_eq!(mention.interruption_level, Some("active"));
         assert!(mention.mutable_content);
         assert!(mention.collapse_id.is_none());
@@ -1108,7 +1321,9 @@ mod tests {
             Some("Robin"),
             AlertExtras::default(),
         );
+        assert_eq!(quote.title, "Robin");
         assert_eq!(quote.subtitle.as_deref(), Some("Quoted your post"));
+        assert_eq!(quote.body, "adding thoughts");
         assert_eq!(quote.interruption_level, Some("active"));
         assert!(quote.mutable_content);
         assert!(quote.collapse_id.is_none());
@@ -1116,6 +1331,215 @@ mod tests {
         assert_eq!(
             quote.thread_id.as_deref(),
             Some(format!("quotes:{acct}:{quoted_hash}").as_str())
+        );
+    }
+
+    #[test]
+    fn emoji_and_json_escaped_decision_notifications_fit_apns_serialized_limit() {
+        use a2::request::payload::PayloadLike;
+
+        let registration = RegistrationRow {
+            id: uuid::Uuid::nil(),
+            did: "did:plc:recipient".to_string(),
+            device_token: "test-device-token".to_string(),
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            service_did: None,
+            age_restricted: false,
+            is_active: true,
+            apns_environment: Some("production".to_string()),
+        };
+
+        // 120 family emoji in post (3,000 bytes) + 25 in display name (625 bytes in
+        // title + 625 bytes in actorLabel = 4,250 bytes before JSON).
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let display_name = family.repeat(25);
+        let mut emoji_row = queue_row("reply");
+        emoji_row.event_path = "app.bsky.feed.post/3emoji".to_string();
+        emoji_row.subject_uri = Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.thread_root_uri =
+            Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.event_record_json = json!({ "text": family.repeat(120) });
+
+        let mut emoji_notif = build_notification(
+            &emoji_row,
+            &PushPreferencesDocument::default(),
+            Some(&display_name),
+            AlertExtras {
+                actor_avatar_url: Some(
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/bafkreiavatar@jpeg",
+                ),
+                ..Default::default()
+            },
+        );
+        emoji_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+        );
+        let emoji_payload =
+            super::super::apns::build_payload("blue.catbird", &registration, &emoji_notif).unwrap();
+        let emoji_json_str = emoji_payload.to_json_string().unwrap();
+        assert!(
+            emoji_json_str.len() <= super::super::apns::APNS_MAX_PAYLOAD_BYTES,
+            "emoji reply APNs payload was {} bytes",
+            emoji_json_str.len()
+        );
+        let emoji_json: serde_json::Value = serde_json::from_str(&emoji_json_str).unwrap();
+        let body = emoji_json["aps"]["alert"]["body"].as_str().unwrap();
+        assert!(body.ends_with('\u{2026}'));
+        assert!(body
+            .strip_suffix('\u{2026}')
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+
+        // JSON escapes (`\"`, `\\`, `\u0001`) combined with multi-byte graphemes and
+        // repeated display name labels must also fit within 4,096 serialized bytes.
+        let escaped_name = format!("{}{}", family.repeat(20), "\"\\\x01".repeat(20));
+        let mut escaped_row = queue_row("mention");
+        escaped_row.event_path = "app.bsky.feed.post/3escaped".to_string();
+        escaped_row.event_record_json = json!({
+            "text": format!("{}{}", family.repeat(80), "\"\\\x01".repeat(25))
+        });
+        let mut escaped_notif = build_notification(
+            &escaped_row,
+            &PushPreferencesDocument::default(),
+            Some(&escaped_name),
+            AlertExtras::default(),
+        );
+        escaped_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "16b2d004-4027-41ba-8d7b-590d619a95ba".to_string(),
+        );
+        let escaped_payload =
+            super::super::apns::build_payload("blue.catbird", &registration, &escaped_notif)
+                .unwrap();
+        let escaped_json_str = escaped_payload.to_json_string().unwrap();
+        assert!(
+            escaped_json_str.len() <= super::super::apns::APNS_MAX_PAYLOAD_BYTES,
+            "escaped mention APNs payload was {} bytes",
+            escaped_json_str.len()
+        );
+        let escaped_json: serde_json::Value = serde_json::from_str(&escaped_json_str).unwrap();
+        assert!(escaped_json["aps"]["alert"]["body"]
+            .as_str()
+            .unwrap()
+            .ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn emoji_and_chat_decision_notifications_fit_fcm_data_limit() {
+        let registration = RegistrationRow {
+            id: uuid::Uuid::nil(),
+            did: "did:plc:recipient".to_string(),
+            device_token: "fcm-device-token-123".to_string(),
+            platform: "android".to_string(),
+            app_id: "blue.catbird".to_string(),
+            service_did: None,
+            age_restricted: false,
+            is_active: true,
+            apns_environment: None,
+        };
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let display_name = family.repeat(25);
+
+        // 120 family emoji in post + 25 in display name (4,250 value bytes in body,
+        // title, and actorLabel alone; 4,269 key+value bytes before identifiers).
+        let mut emoji_row = queue_row("reply");
+        emoji_row.event_path = "app.bsky.feed.post/3emoji".to_string();
+        emoji_row.subject_uri = Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.thread_root_uri =
+            Some("at://did:plc:recipient/app.bsky.feed.post/3root".to_string());
+        emoji_row.event_record_json = json!({ "text": family.repeat(120) });
+
+        let mut emoji_notif = build_notification(
+            &emoji_row,
+            &PushPreferencesDocument::default(),
+            Some(&display_name),
+            AlertExtras {
+                actor_avatar_url: Some(
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/bafkreiavatar@jpeg",
+                ),
+                ..Default::default()
+            },
+        );
+        emoji_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+        );
+        let emoji_env =
+            super::super::fcm::build_social_or_chat_fcm_envelope(&registration, &emoji_notif)
+                .unwrap();
+        let emoji_data = &emoji_env["message"]["data"];
+        let emoji_serialized_len = serde_json::to_vec(emoji_data).unwrap().len();
+        assert!(
+            emoji_serialized_len <= super::super::fcm::FCM_MAX_DATA_PAYLOAD_BYTES,
+            "emoji reply FCM data was {emoji_serialized_len} bytes"
+        );
+        let emoji_body = emoji_data["body"].as_str().unwrap();
+        assert!(emoji_body.ends_with('\u{2026}'));
+        assert!(emoji_body
+            .strip_suffix('\u{2026}')
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+        assert_eq!(emoji_data["recipientDid"], "did:plc:recipient");
+        assert_eq!(emoji_data["reason"], "reply");
+        assert_eq!(
+            emoji_data["pushDeliveryId"],
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+
+        // Chat notification with 120 family emoji repeated in both `body` and `messageText`.
+        let mut chat_row = queue_row("chat_message");
+        chat_row.event_record_json = json!({
+            "convoId": "convo-emoji-1",
+            "messageId": "msg-emoji-1",
+            "sealedText": sealed(&family.repeat(120), "did:plc:recipient", "msg-emoji-1"),
+        });
+        let mut chat_notif = build_notification(
+            &chat_row,
+            &PushPreferencesDocument::default(),
+            Some(&display_name),
+            AlertExtras::default(),
+        );
+        chat_notif.custom_data.insert(
+            "pushDeliveryId".to_string(),
+            "16b2d004-4027-41ba-8d7b-590d619a95ba".to_string(),
+        );
+        assert_eq!(
+            chat_notif
+                .custom_data
+                .get("messageText")
+                .map(String::as_str),
+            Some(chat_notif.body.as_str())
+        );
+
+        let chat_env =
+            super::super::fcm::build_social_or_chat_fcm_envelope(&registration, &chat_notif)
+                .unwrap();
+        let chat_data = &chat_env["message"]["data"];
+        let chat_serialized_len = serde_json::to_vec(chat_data).unwrap().len();
+        assert!(
+            chat_serialized_len <= super::super::fcm::FCM_MAX_DATA_PAYLOAD_BYTES,
+            "chat FCM data was {chat_serialized_len} bytes"
+        );
+        assert_eq!(chat_data["body"], chat_data["messageText"]);
+        let chat_body = chat_data["body"].as_str().unwrap();
+        assert!(chat_body.ends_with('\u{2026}'));
+        assert!(chat_body
+            .strip_suffix('\u{2026}')
+            .unwrap()
+            .graphemes(true)
+            .all(|g| g == family));
+        assert_eq!(chat_data["recipientDid"], "did:plc:recipient");
+        assert_eq!(chat_data["convoId"], "convo-emoji-1");
+        assert_eq!(chat_data["messageId"], "msg-emoji-1");
+        assert_eq!(chat_data["type"], "chat_message");
+        assert_eq!(
+            chat_data["pushDeliveryId"],
+            "16b2d004-4027-41ba-8d7b-590d619a95ba"
         );
     }
 }

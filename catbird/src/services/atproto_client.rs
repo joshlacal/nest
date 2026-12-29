@@ -733,57 +733,39 @@ impl AtProtoClient {
         session_id: Option<&str>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> AppResult<bytes::Bytes> {
-        let initial_cap = response
+        let content_length = response
             .content_length()
-            .and_then(|len| usize::try_from(len).ok())
-            .unwrap_or(0)
-            .min(max_size)
-            .min(64 * 1024);
-        let mut held_permit = permit;
-        let mut stream = response.bytes_stream();
-        let mut body = Vec::with_capacity(initial_cap);
+            .and_then(|len| usize::try_from(len).ok());
+        let too_large_message =
+            format!("Response exceeded maximum size of {max_size} bytes while reading");
 
-        while let Some(chunk_result) = stream.next().await {
-            let chunk = chunk_result?;
-            if body.len() + chunk.len() > max_size {
+        super::proxy_response::read_bounded_body(
+            response,
+            max_size,
+            content_length,
+            &self.state.active_stream_semaphore,
+            &self.state.rate_limit,
+            session_id,
+            permit,
+            &too_large_message,
+        )
+        .await
+        .inspect_err(|err| match err {
+            AppError::ResponseTooLarge(_) => {
                 tracing::warn!(
                     request_id = %request_id,
-                    current_size = body.len(),
-                    chunk_size = chunk.len(),
                     max_size = max_size,
                     "[BFF-UPSTREAM-ERR] Response exceeded size limit while reading"
                 );
-                return Err(AppError::ResponseTooLarge(format!(
-                    "Response exceeded maximum size of {} bytes while reading",
-                    max_size
-                )));
             }
-            if held_permit.is_none() && body.len() + chunk.len() > STREAM_THRESHOLD {
-                held_permit = Some(
-                    self.state
-                        .active_stream_semaphore
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| {
-                            tracing::warn!(
-                                request_id = %request_id,
-                                "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while reading response > 1 MiB (64 max)"
-                            );
-                            AppError::RateLimitExceeded { retry_after: 5 }
-                        })?,
+            AppError::RateLimitExceeded { retry_after: 5 } => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached while reading response > 1 MiB (64 max)"
                 );
             }
-            if let Some(sess_id) = session_id {
-                self.state
-                    .rate_limit
-                    .check_and_record_bytes(sess_id, chunk.len() as u64)
-                    .await
-                    .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-            }
-            body.extend_from_slice(&chunk);
-        }
-
-        Ok(bytes::Bytes::from(body))
+            _ => {}
+        })
     }
 
     /// Update the shared per-origin DPoP nonce cache from a response's
