@@ -1,9 +1,10 @@
 //! Shared stream-concurrency permit acquisition.
 //!
-//! All gateway proxy paths share `AppState::active_stream_semaphore` (64 permits).
-//! Exhausting the global semaphore indicates temporary server load rather than a
-//! per-client rate-limit violation, so callers return HTTP 503 `TemporarilyUnavailable`
-//! with `Retry-After: 5` instead of HTTP 429 `rate_limit_exceeded`.
+//! Gateway proxy paths share global stream semaphores (`AppState::active_stream_semaphore`
+//! for buffered/background streams and `AppState::xrpc_stream_semaphore` for foreground
+//! pass-through XRPC streams). Exhausting either global semaphore indicates temporary
+//! server load rather than a per-client rate-limit violation, so callers return HTTP 503
+//! `TemporarilyUnavailable` with `Retry-After: 5` instead of HTTP 429 `rate_limit_exceeded`.
 //!
 //! Bounded upstream response reading lives in [`crate::services::proxy_response`],
 //! which delegates semaphore acquisition here.
@@ -18,7 +19,7 @@ use crate::error::{AppError, AppResult};
 /// concurrency permits are exhausted.
 pub const STREAM_PERMIT_RETRY_AFTER_SECS: u64 = 5;
 
-/// Public error message returned when `active_stream_semaphore` is exhausted.
+/// Public error message returned when a global stream semaphore is exhausted.
 pub const STREAM_PERMIT_EXHAUSTED_MESSAGE: &str =
     "Active stream concurrency limit reached. Please retry.";
 
@@ -30,7 +31,7 @@ pub fn stream_concurrency_exhausted_error() -> AppError {
     )
 }
 
-/// Try to acquire an owned permit from `active_stream_semaphore` without blocking.
+/// Try to acquire an owned permit from a global stream semaphore without blocking.
 ///
 /// On exhaustion, logs a warning with `context` and returns HTTP 503
 /// `TemporarilyUnavailable` with `Retry-After: 5`.
@@ -41,7 +42,7 @@ pub fn try_acquire_stream_permit(
     semaphore.clone().try_acquire_owned().map_err(|_| {
         tracing::warn!(
             context = context,
-            "[BFF-UPSTREAM-ERR] Active stream concurrency limit reached (64 max)"
+            "[BFF-UPSTREAM-ERR] Stream concurrency limit reached"
         );
         stream_concurrency_exhausted_error()
     })

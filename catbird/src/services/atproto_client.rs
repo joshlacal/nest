@@ -289,19 +289,10 @@ impl AtProtoClient {
                     )));
                 }
             }
-            let permit = self
-                .state
-                .xrpc_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        max_xrpc_streams = self.state.config.server.max_xrpc_streams,
-                        "[BFF-UPSTREAM-ERR] XRPC stream concurrency limit reached while reading 401"
-                    );
-                    AppError::RateLimitExceeded { retry_after: 5 }
-                })?;
+            let permit = crate::services::stream_permit::try_acquire_stream_permit(
+                &self.state.xrpc_stream_semaphore,
+                "pds_passthrough_401",
+            )?;
 
             let raw_error_body = self
                 .read_response_with_limit(
@@ -558,17 +549,10 @@ impl AtProtoClient {
             }
         }
 
-        let permit = match self.state.xrpc_stream_semaphore.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                tracing::warn!(
-                    request_id = %request_id,
-                    max_xrpc_streams = self.state.config.server.max_xrpc_streams,
-                    "[BFF-UPSTREAM-ERR] XRPC stream concurrency limit reached"
-                );
-                return Err(AppError::RateLimitExceeded { retry_after: 5 });
-            }
-        };
+        let permit = crate::services::stream_permit::try_acquire_stream_permit(
+            &self.state.xrpc_stream_semaphore,
+            "pds_passthrough_streaming",
+        )?;
 
         let elapsed_ms = start.elapsed().as_millis();
         tracing::debug!(
@@ -2862,10 +2846,11 @@ mod passthrough_tests {
             ProxyResponse::Buffered { .. } => panic!("expected Streaming response"),
         }
 
-        // 3. Exhausting xrpc_stream_semaphore returns 429 even when active_stream_semaphore has permits
+        // 3. Exhausting xrpc_stream_semaphore returns 503 TemporarilyUnavailable with Retry-After: 5
+        // even when active_stream_semaphore has permits.
         let exhausted_xrpc_state = build_test_state(64, 0).await;
         let exhausted_client = AtProtoClient::new(exhausted_xrpc_state);
-        let rate_err = exhausted_client
+        let exhausted_err = exhausted_client
             .proxy_request_passthrough(
                 &session,
                 reqwest::Method::GET,
@@ -2878,7 +2863,27 @@ mod passthrough_tests {
                 Some(&dpop_data),
             )
             .await
-            .expect_err("exhausted xrpc_stream_semaphore must fail closed with 429");
-        assert!(matches!(rate_err, AppError::RateLimitExceeded { .. }));
+            .expect_err("exhausted xrpc_stream_semaphore must fail closed with 503");
+        assert!(matches!(
+            exhausted_err,
+            AppError::ServiceUnavailableWithRetry { retry_after: 5, .. }
+        ));
+        let exhausted_resp = axum::response::IntoResponse::into_response(exhausted_err);
+        assert_eq!(
+            exhausted_resp.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            exhausted_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body_bytes = axum::body::to_bytes(exhausted_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], "TemporarilyUnavailable");
     }
 }

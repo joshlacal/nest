@@ -1566,7 +1566,7 @@ mod tests {
         .expect("exhausting background active_stream_semaphore must not block proxy_xrpc");
         assert_eq!(isolated_resp.status(), StatusCode::OK);
 
-        // 3. With 0 permits in xrpc_stream_semaphore, proxy_xrpc must fail closed with 429
+        // 3. With 0 permits in xrpc_stream_semaphore, proxy_xrpc must fail closed with 503
         let zero_xrpc_sem_state = Arc::new(AppState {
             config: Arc::new(config),
             http_client,
