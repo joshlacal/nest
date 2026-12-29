@@ -12,5 +12,4 @@
 !nest/catbird/Cargo.lock
 !nest/catbird/src/**
 !nest/catbird/migrations/**
-!nest/catbird/migrations_phase2/**
 **/target/**

@@ -377,13 +377,6 @@ pub struct PushConfig {
     /// Enable the chat poll background service
     #[serde(default)]
     pub chat_poll_enabled: bool,
-    /// When true (Phase 2), writers bind the SHA-256 fingerprint into session_id instead of raw plaintext bearer strings.
-    /// Defaults to true; set false only as an emergency rollback to legacy raw writes.
-    #[serde(default = "default_phase2_writers")]
-    pub phase2_writers: bool,
-    /// Chat push wake payload format (`"sealed"` default for Sealed Wake v2; `"clear"` only for legacy v1 rollback).
-    #[serde(default = "default_push_wake_envelope")]
-    pub wake_envelope: String,
 }
 
 impl PushConfig {
@@ -420,14 +413,8 @@ impl Default for PushConfig {
             apns: Default::default(),
             fcm: Default::default(),
             chat_poll_enabled: false,
-            phase2_writers: default_phase2_writers(),
-            wake_envelope: default_push_wake_envelope(),
         }
     }
-}
-
-fn default_push_wake_envelope() -> String {
-    "sealed".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -550,10 +537,6 @@ fn default_max_inactive_devices_per_account() -> i64 {
 
 fn default_max_fanout_per_notification() -> i64 {
     10
-}
-
-fn default_phase2_writers() -> bool {
-    crate::services::push::registry::phase2_writers_from_env()
 }
 
 fn default_push_send_timeout_seconds() -> u64 {
@@ -1165,6 +1148,8 @@ impl AppConfig {
     pub fn load() -> Result<Self, config::ConfigError> {
         dotenvy::dotenv().ok();
 
+        Self::validate_removed_rollback_env_vars().map_err(config::ConfigError::Message)?;
+
         let config = config::Config::builder()
             // Set defaults
             .set_default("server.host", default_host())?
@@ -1310,6 +1295,60 @@ impl AppConfig {
             .map_err(config::ConfigError::Message)?;
 
         Ok(app_config)
+    }
+
+    /// Fail startup if any removed security-weakening rollback environment variable
+    /// is explicitly set to its legacy unsafe value.
+    pub fn validate_removed_rollback_env_vars() -> Result<(), String> {
+        Self::validate_removed_rollback_env_values(
+            std::env::var("PUSH_ACCOUNTS_PHASE2_WRITERS")
+                .ok()
+                .as_deref(),
+            std::env::var("CATBIRD_PUSH_WAKE_ENVELOPE").ok().as_deref(),
+            std::env::var("NEST_ALLOW_MISSING_DIRECT_OAUTH_COOKIE")
+                .ok()
+                .as_deref(),
+            std::env::var("NEST_LEGACY_DIRECT_OAUTH_HANDOFF")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    pub fn validate_removed_rollback_env_values(
+        push_accounts_phase2_writers: Option<&str>,
+        push_wake_envelope: Option<&str>,
+        allow_missing_direct_oauth_cookie: Option<&str>,
+        legacy_direct_oauth_handoff: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(raw) = push_accounts_phase2_writers.map(str::trim) {
+            if raw == "0" || raw.eq_ignore_ascii_case("false") {
+                return Err(format!(
+                    "Removed rollback variable PUSH_ACCOUNTS_PHASE2_WRITERS={raw:?} is no longer supported; remove it from the deployment environment (push_accounts always writes SHA-256 session fingerprints)"
+                ));
+            }
+        }
+        if let Some(raw) = push_wake_envelope.map(str::trim) {
+            if raw.eq_ignore_ascii_case("clear") || raw == "1" {
+                return Err(format!(
+                    "Removed rollback variable CATBIRD_PUSH_WAKE_ENVELOPE={raw:?} is no longer supported; remove it from the deployment environment (push gateway always sends Sealed Wake v2 envelopes)"
+                ));
+            }
+        }
+        if let Some(raw) = allow_missing_direct_oauth_cookie.map(str::trim) {
+            if raw.eq_ignore_ascii_case("true") {
+                return Err(format!(
+                    "Removed rollback variable NEST_ALLOW_MISSING_DIRECT_OAUTH_COOKIE={raw:?} is no longer supported; remove it from the deployment environment (direct OAuth callbacks always require a browser nonce cookie)"
+                ));
+            }
+        }
+        if let Some(raw) = legacy_direct_oauth_handoff.map(str::trim) {
+            if raw.eq_ignore_ascii_case("true") {
+                return Err(format!(
+                    "Removed rollback variable NEST_LEGACY_DIRECT_OAUTH_HANDOFF={raw:?} is no longer supported; remove it from the deployment environment (direct OAuth callbacks always redirect to '/')"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether this deployment serves MLS chat to clients.
@@ -1612,8 +1651,7 @@ impl AppState {
         tracing::info!("Push services initialized successfully");
         Ok(())
     }
-    /// Returns the active `PushRegistry` if push services or `push_db` is available,
-    /// ensuring `phase2_writers` is configured from `config.push.phase2_writers`.
+    /// Returns the active `PushRegistry` if push services or `push_db` is available.
     pub fn push_registry(&self) -> Option<crate::services::push::registry::PushRegistry> {
         if let Some(push) = &self.push {
             return Some(push.registry.clone());
@@ -3158,5 +3196,54 @@ mod spaces_sign_in_scope_tests {
         off.extra_sign_in_scopes = Some(parsed.unwrap());
         let config = OAuthConfig::try_from(off).unwrap();
         assert!(config.extra_sign_in_scopes.is_empty());
+    }
+
+    #[test]
+    fn removed_rollback_env_validation_allows_unset_and_safe_values() {
+        assert!(AppConfig::validate_removed_rollback_env_values(None, None, None, None).is_ok());
+        assert!(AppConfig::validate_removed_rollback_env_values(
+            Some("1"),
+            Some("sealed"),
+            Some("false"),
+            Some("false"),
+        )
+        .is_ok());
+        assert!(AppConfig::validate_removed_rollback_env_values(
+            Some("true"),
+            Some("2"),
+            Some(""),
+            Some("0"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn removed_rollback_env_validation_rejects_all_legacy_unsafe_values() {
+        for bad in ["0", "false", " FALSE "] {
+            let err = AppConfig::validate_removed_rollback_env_values(Some(bad), None, None, None)
+                .unwrap_err();
+            assert!(err.contains("PUSH_ACCOUNTS_PHASE2_WRITERS"), "{err}");
+        }
+
+        for bad in ["clear", " CLEAR ", "1", " 1 "] {
+            let err = AppConfig::validate_removed_rollback_env_values(None, Some(bad), None, None)
+                .unwrap_err();
+            assert!(err.contains("CATBIRD_PUSH_WAKE_ENVELOPE"), "{err}");
+        }
+
+        for bad in ["true", " TRUE "] {
+            let err = AppConfig::validate_removed_rollback_env_values(None, None, Some(bad), None)
+                .unwrap_err();
+            assert!(
+                err.contains("NEST_ALLOW_MISSING_DIRECT_OAUTH_COOKIE"),
+                "{err}"
+            );
+        }
+
+        for bad in ["true", " TRUE "] {
+            let err = AppConfig::validate_removed_rollback_env_values(None, None, None, Some(bad))
+                .unwrap_err();
+            assert!(err.contains("NEST_LEGACY_DIRECT_OAUTH_HANDOFF"), "{err}");
+        }
     }
 }

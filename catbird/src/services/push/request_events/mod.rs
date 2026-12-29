@@ -130,8 +130,8 @@ struct Paired {
     pool: PgPool,
     schema: String,
     provider: Arc<Provider>,
-    /// `(platform, native token)` in registration order; process memory only.
-    registrations: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(platform, native token, push key)` in registration order; process memory only.
+    registrations: Arc<Mutex<Vec<(String, String, String)>>>,
     acks_dropped: Arc<AtomicUsize>,
     deliveries: Arc<AtomicUsize>,
     base_url: String,
@@ -207,7 +207,6 @@ impl Paired {
             PushGatewayConfig {
                 gateway_url: CANONICAL_GATEWAY_URL.into(),
                 token_encryption_key: token_key,
-                wake_envelope: crate::services::push::gateway::WakeEnvelopeMode::ClearV1,
                 per_key_burst: 10,
                 per_key_per_minute: 30,
                 per_ds_burst: 200,
@@ -237,7 +236,11 @@ impl Paired {
                                 Json(input),
                             )
                             .await?;
-                            registrations.lock().unwrap().push((platform, token));
+                            registrations.lock().unwrap().push((
+                                platform,
+                                token,
+                                output.0.push_key.as_str().to_owned(),
+                            ));
                             Ok::<_, crate::error::AppError>(output)
                         }
                     },
@@ -320,7 +323,7 @@ impl Paired {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, token)| token.clone())
+            .map(|(_, token, _)| token.clone())
             .collect();
         for row in &rows {
             let key_hash: Vec<u8> = row.get("push_key_sha256");
@@ -345,9 +348,14 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Nest's generic, metadata-only envelope for exactly this request's wake:
-/// a fixed alert, no sender, no plaintext, no ciphertext.
-fn verify_generic_envelope(call: &DispatchedGatewayPush, fixture: &Fixture) -> Result<()> {
+/// Nest's generic, metadata-only Sealed Wake v2 envelope for exactly this
+/// request's wake: a fixed alert, opaque provider payload, and decrypted header
+/// matching the request with no ciphertext.
+fn verify_generic_envelope(
+    call: &DispatchedGatewayPush,
+    fixture: &Fixture,
+    push_key: &str,
+) -> Result<crate::services::push::wake_envelope::OpenedWake> {
     let catbird = if matches!(call.platform, GatewayPlatform::Fcm) {
         let message = &call.fcm_envelope["message"];
         ensure!(
@@ -368,35 +376,30 @@ fn verify_generic_envelope(call: &DispatchedGatewayPush, fixture: &Fixture) -> R
         );
         call.apns_envelope["catbird"].clone()
     };
-    let object = catbird
-        .as_object()
-        .ok_or_else(|| anyhow!("catbird payload is not an object"))?;
-    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    ensure!(
-        keys == [
-            "conversationId",
-            "epoch",
-            "fetchRequired",
-            "generation",
-            "recipientAccountHash",
-            "seq",
-            "wakeKind"
-        ],
-        "unexpected wake payload fields {keys:?}"
+    let visible = format!(
+        "{}{}{}",
+        call.apns_envelope, call.fcm_envelope, call.collapse_id
     );
+    let conversation_id = fixture.conversation_id.to_string();
     ensure!(
-        catbird["wakeKind"] == "directRequest"
-            && catbird["conversationId"] == fixture.conversation_id.to_string()
-            && catbird["fetchRequired"] == true
-            && catbird["recipientAccountHash"]
-                == hex(&Sha256::digest(fixture.recipient_did.as_bytes()))
-            && ["generation", "seq", "epoch"]
-                .iter()
-                .all(|field| catbird[*field].as_i64().is_some_and(|value| value >= 0)),
-        "wake payload does not describe this request"
+        !visible.contains(&conversation_id)
+            && !visible.contains(&fixture.recipient_did)
+            && !visible.contains("directRequest"),
+        "sealed wake leaked metadata to push provider"
     );
-    Ok(())
+    let keys = crate::services::push::wake_envelope::WakeKeys::derive(push_key);
+    let opened = crate::services::push::wake_envelope::open(&keys, "blue.catbird", &catbird)?;
+    ensure!(
+        opened.header.wake_kind == "directRequest"
+            && opened.header.conversation_id == conversation_id
+            && opened.header.fetch_required
+            && opened.ciphertext.is_none()
+            && opened.header.generation >= 0
+            && opened.header.seq >= 0
+            && opened.header.epoch >= 0,
+        "sealed wake payload does not describe this request"
+    );
+    Ok(opened)
 }
 
 fn create(path: &Path, value: &Value) -> Result<()> {
@@ -496,6 +499,7 @@ async fn observe(paired: &Paired, directory: &Path, fixture: &Fixture) -> Result
         .ok_or_else(|| anyhow!("the device never registered a native token"))?
         .clone();
     let suppressed = ds["suppressed"] == true;
+    let mut opened_headers = Vec::new();
     let (status, result) = if fixture.scenario == Scenario::CanonicalIneligible {
         ensure!(
             suppressed,
@@ -520,13 +524,15 @@ async fn observe(paired: &Paired, directory: &Path, fixture: &Fixture) -> Result
                 call.app_id == "blue.catbird",
                 "a provider call used the wrong app"
             );
-            verify_generic_envelope(call, fixture)?;
+            let opened = verify_generic_envelope(call, fixture, &latest.2)?;
+            opened_headers.push(opened.header);
         }
         ("delivered", "provider_accepted")
     };
     let stable_identity = calls.windows(2).all(|pair| {
-        pair[0].collapse_id == pair[1].collapse_id && pair[0].apns_envelope == pair[1].apns_envelope
-    });
+        pair[0].collapse_id == pair[1].collapse_id
+            && pair[0].apns_envelope["aps"] == pair[1].apns_envelope["aps"]
+    }) && opened_headers.windows(2).all(|pair| pair[0] == pair[1]);
     ensure!(stable_identity, "retries changed the wake identity");
     let ack_lost_retry =
         paired.acks_dropped.load(Ordering::SeqCst) == 1 && calls.len() == 2 && ds["attempts"] == 2;
@@ -691,7 +697,7 @@ mod tests {
         let calls = paired.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].collapse_id, calls[1].collapse_id);
-        assert_eq!(calls[0].apns_envelope, calls[1].apns_envelope);
+        assert_eq!(calls[0].apns_envelope["aps"], calls[1].apns_envelope["aps"]);
         let fixture = Fixture {
             event_id: Uuid::new_v4(),
             conversation_id: conversation,
@@ -700,10 +706,12 @@ mod tests {
             ds_did_document: Value::Null,
             scenario: Scenario::ProviderAcceptedAckLost,
         };
+        let mut opened = Vec::new();
         for call in &calls {
             assert_eq!(call.native_token, token);
-            verify_generic_envelope(call, &fixture).unwrap();
+            opened.push(verify_generic_envelope(call, &fixture, &push_key).unwrap());
         }
+        assert_eq!(opened[0].header, opened[1].header);
         assert_eq!(paired.verify_keys_at_rest().await.unwrap(), 1);
 
         // A wake from a DS the recipient never named is accepted blindly and

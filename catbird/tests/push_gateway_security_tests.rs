@@ -286,7 +286,6 @@ impl TestGatewayEnv {
         let gw_cfg = PushGatewayConfig {
             gateway_url: "https://api.catbird.blue/xrpc/blue.catbird.push.deliver".to_string(),
             token_encryption_key: [0x5Au8; 32],
-            wake_envelope: catbird::services::push::gateway::WakeEnvelopeMode::ClearV1,
             per_key_burst: 10,
             per_key_per_minute: 30,
             per_ds_burst: 200,
@@ -438,11 +437,12 @@ async fn authorized_wake_delivers_nest_owned_aps_and_supports_self_hosted_ds() {
     assert_eq!(dispatched.native_token, native_token);
     assert_eq!(dispatched.app_id, "blue.catbird");
 
-    let mut collapse_hasher = Sha256::new();
-    collapse_hasher.update(reg_out.push_key.as_bytes());
-    collapse_hasher.update(convo_id.as_bytes());
-    let expected_collapse = &hex_encode(&collapse_hasher.finalize())[..32];
-    assert_eq!(dispatched.collapse_id, expected_collapse);
+    let keys = catbird::services::push::wake_envelope::WakeKeys::derive(reg_out.push_key.as_str());
+    let utc_day = Utc::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        dispatched.collapse_id,
+        keys.collapse_id(&convo_id, &utc_day)
+    );
 
     assert_eq!(
         dispatched.apns_envelope["aps"],
@@ -452,21 +452,26 @@ async fn authorized_wake_delivers_nest_owned_aps_and_supports_self_hosted_ds() {
         }),
         "nest must exclusively own APNs aps construction"
     );
-    let expected_acct_hash = hex_encode(&Sha256::digest(alice_did.as_bytes()));
-    assert_eq!(
-        dispatched.apns_envelope["catbird"]["recipientAccountHash"],
-        json!(expected_acct_hash)
+    let visible = format!(
+        "{}{}{}",
+        dispatched.apns_envelope, dispatched.fcm_envelope, dispatched.collapse_id
     );
-    assert_eq!(
-        dispatched.apns_envelope["catbird"]["conversationId"],
-        json!(convo_id)
-    );
-    assert_eq!(dispatched.apns_envelope["catbird"]["seq"], json!(7));
-    assert_eq!(dispatched.apns_envelope["catbird"]["epoch"], json!(3));
-    assert_eq!(
-        dispatched.apns_envelope["catbird"]["ciphertext"],
-        json!(BASE64_STD.encode(&inline_ct))
-    );
+    assert!(!visible.contains(&convo_id));
+    assert!(!visible.contains(alice_did));
+    assert!(!visible.contains("applicationMessage"));
+
+    let opened = catbird::services::push::wake_envelope::open(
+        &keys,
+        "blue.catbird",
+        &dispatched.apns_envelope["catbird"],
+    )
+    .expect("sealed wake must open with registered push key");
+    assert_eq!(opened.header.wake_kind, "applicationMessage");
+    assert_eq!(opened.header.conversation_id, convo_id);
+    assert_eq!(opened.header.seq, 7);
+    assert_eq!(opened.header.epoch, 3);
+    assert!(!opened.header.fetch_required);
+    assert_eq!(opened.ciphertext.as_deref(), Some(inline_ct.as_slice()));
 
     // Self-hosted #atproto_mls user (Bob on did:web:mls.bob-home.org) also works end-to-end.
     let bob_session = make_session("did:plc:bobselfhost0000000000002");
@@ -1794,12 +1799,17 @@ async fn deliver_accepts_invite_link_wake_kinds_end_to_end() {
         assert_eq!(resp.status(), StatusCode::ACCEPTED, "{wake_kind}");
         let sent = env.spy_transport.sent_calls();
         assert_eq!(sent.len(), idx + 1, "{wake_kind}");
-        assert_eq!(sent[idx].apns_envelope["catbird"]["wakeKind"], *wake_kind);
-        assert_eq!(
-            sent[idx].apns_envelope["catbird"]["conversationId"],
-            conversation_id
-        );
-        assert_eq!(sent[idx].apns_envelope["catbird"]["seq"], (idx as i64) + 2);
+        let keys =
+            catbird::services::push::wake_envelope::WakeKeys::derive(reg_out.push_key.as_str());
+        let opened = catbird::services::push::wake_envelope::open(
+            &keys,
+            "blue.catbird",
+            &sent[idx].apns_envelope["catbird"],
+        )
+        .expect("sealed wake must open with registered push key");
+        assert_eq!(opened.header.wake_kind, *wake_kind);
+        assert_eq!(opened.header.conversation_id, conversation_id);
+        assert_eq!(opened.header.seq, (idx as i64) + 2);
     }
 
     // Unknown wake kinds remain fail-closed with 400 and zero provider calls.

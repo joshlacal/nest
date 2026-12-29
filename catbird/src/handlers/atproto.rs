@@ -48,15 +48,9 @@ pub const OAUTH_DIRECT_NONCE_COOKIE_NAME: &str = "catbird_oauth_direct_nonce";
 fn validate_direct_browser_nonce(
     cookie_nonce: Option<&str>,
     expected_nonce: Option<&str>,
-    allow_missing_cookie: bool,
 ) -> Result<(), &'static str> {
     match (cookie_nonce, expected_nonce) {
         (Some(cookie), Some(expected)) if !cookie.is_empty() && cookie == expected => Ok(()),
-        // Temporary legacy TestFlight exception; never accept a mismatched or empty cookie.
-        (None, Some(expected)) if allow_missing_cookie && !expected.is_empty() => {
-            tracing::warn!("Direct OAuth callback accepted without browser nonce cookie: temporary compatibility enabled");
-            Ok(())
-        }
         (None, _) => Err("Direct OAuth callback browser nonce missing"),
         (Some(_), None) => Err("Direct OAuth callback flow record missing nonce"),
         (Some(_), Some(_)) => Err("Direct OAuth callback browser nonce mismatched"),
@@ -65,18 +59,15 @@ fn validate_direct_browser_nonce(
 
 #[cfg(test)]
 #[test]
-fn direct_browser_nonce_compatibility_preserves_binding_when_present() {
-    for enabled in [false, true] {
-        assert!(validate_direct_browser_nonce(Some("nonce"), Some("nonce"), enabled).is_ok());
-        assert!(validate_direct_browser_nonce(Some("wrong"), Some("nonce"), enabled).is_err());
-        assert!(validate_direct_browser_nonce(Some(""), Some("nonce"), enabled).is_err());
-        assert!(validate_direct_browser_nonce(Some(""), Some(""), enabled).is_err());
-        assert!(validate_direct_browser_nonce(Some("nonce"), None, enabled).is_err());
-        assert!(validate_direct_browser_nonce(None, None, enabled).is_err());
-        assert!(validate_direct_browser_nonce(None, Some(""), enabled).is_err());
-    }
-    assert!(validate_direct_browser_nonce(None, Some("nonce"), false).is_err());
-    assert!(validate_direct_browser_nonce(None, Some("nonce"), true).is_ok());
+fn direct_browser_nonce_requires_matching_cookie() {
+    assert!(validate_direct_browser_nonce(Some("nonce"), Some("nonce")).is_ok());
+    assert!(validate_direct_browser_nonce(Some("wrong"), Some("nonce")).is_err());
+    assert!(validate_direct_browser_nonce(Some(""), Some("nonce")).is_err());
+    assert!(validate_direct_browser_nonce(Some(""), Some("")).is_err());
+    assert!(validate_direct_browser_nonce(Some("nonce"), None).is_err());
+    assert!(validate_direct_browser_nonce(None, None).is_err());
+    assert!(validate_direct_browser_nonce(None, Some("")).is_err());
+    assert!(validate_direct_browser_nonce(None, Some("nonce")).is_err());
 }
 
 /// One set of scopes to ask an authorization server for: the raw spellings sent byte-exact in
@@ -190,13 +181,8 @@ async fn spaces_sign_in_scopes(
     supported.then_some(spaces)
 }
 
-fn direct_callback_redirect(session_id: &str, is_catmos: bool, legacy_handoff: bool) -> String {
-    if legacy_handoff && !is_catmos {
-        // Fixed native callback only; never use a caller-supplied redirect for bearer handoff.
-        build_app_redirect("", session_id)
-    } else {
-        "/".to_string()
-    }
+fn direct_callback_redirect() -> String {
+    "/".to_string()
 }
 
 /// Returns a non-replayable fingerprint of a session ID for privacy-safe logging.
@@ -877,13 +863,9 @@ async fn process_oauth_callback(
             ));
         }
 
-        // Default-off compatibility for legacy TestFlight's missing browser cookie only.
-        let allow_missing_cookie =
-            std::env::var("NEST_ALLOW_MISSING_DIRECT_OAUTH_COOKIE").as_deref() == Ok("true");
         if let Err(message) = validate_direct_browser_nonce(
             jar.get(OAUTH_DIRECT_NONCE_COOKIE_NAME).map(|c| c.value()),
             flow_record.browser_nonce.as_deref(),
-            allow_missing_cookie,
         ) {
             let _ = redis::cmd("DEL")
                 .arg(&claim_key)
@@ -1126,9 +1108,7 @@ async fn process_oauth_callback(
                 .same_site(SameSite::Lax)
                 .max_age(time::Duration::ZERO)
                 .build();
-            let legacy_handoff =
-                std::env::var("NEST_LEGACY_DIRECT_OAUTH_HANDOFF").as_deref() == Ok("true");
-            let redirect_target = direct_callback_redirect(&session_id, is_catmos, legacy_handoff);
+            let redirect_target = direct_callback_redirect();
 
             (jar.add(cookie).add(direct_cleanup_cookie), redirect_target)
         };
@@ -3563,22 +3543,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_callback_handoff_matches_legacy_app_without_affecting_other_clients() {
-        let session_id = "550e8400-e29b-41d4-a716-446655440000";
-        let target = direct_callback_redirect(session_id, false, true);
-        let url = url::Url::parse(&target).unwrap();
-        assert_eq!(url.scheme(), "https");
-        assert_eq!(url.host_str(), Some("catbird.blue"));
-        assert_eq!(url.path(), "/oauth/callback");
-        assert_eq!(url.query(), None);
-        // The old SDK reads session_id from the fragment, not a query code or browser cookie.
-        assert_eq!(
-            url.fragment(),
-            Some(format!("session_id={session_id}").as_str())
-        );
-        assert_eq!(direct_callback_redirect(session_id, false, false), "/");
-        assert_eq!(direct_callback_redirect(session_id, true, true), "/");
-        assert_eq!(direct_callback_redirect(session_id, true, false), "/");
+    fn direct_callback_always_redirects_to_root_without_bearer_fragment() {
+        assert_eq!(direct_callback_redirect(), "/");
     }
 
     #[test]
