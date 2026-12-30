@@ -87,6 +87,10 @@ impl PushQueue {
         Self { db_pool }
     }
 
+    pub fn max_connections(&self) -> u32 {
+        self.db_pool.options().get_max_connections()
+    }
+
     pub async fn claim_ready(&self, batch_size: i64) -> Result<Vec<QueueRow>> {
         let rows = sqlx::query_as::<_, QueueRow>(
             r#"

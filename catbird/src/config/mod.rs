@@ -356,7 +356,7 @@ pub struct PushConfig {
     /// Max queue rows to lease per poll
     #[serde(default = "default_push_queue_batch_size")]
     pub queue_batch_size: u32,
-    /// Max queue rows processed concurrently per batch (default: 4, keeping headroom in the 16-connection push_db pool while fence transactions span provider I/O)
+    /// Max queue rows processed concurrently per batch (default: 4; clamped at runtime to `(pool_max_connections - 1) / 2`, minimum 1, so active workers holding fence transactions across provider I/O cannot exhaust the pool waiting for a second connection)
     #[serde(default = "default_push_worker_concurrency")]
     pub worker_concurrency: usize,
     /// Max active devices per account (default: 10)
@@ -543,6 +543,8 @@ fn default_push_queue_poll_interval_ms() -> u64 {
 fn default_push_queue_batch_size() -> u32 {
     32
 }
+
+pub const PUSH_DB_MAX_CONNECTIONS: u32 = 16;
 
 fn default_push_worker_concurrency() -> usize {
     4
@@ -1468,7 +1470,7 @@ impl AppState {
         let push_db = match config.push.database_url.as_deref() {
             Some(database_url) => {
                 let pool = PgPoolOptions::new()
-                    .max_connections(16)
+                    .max_connections(PUSH_DB_MAX_CONNECTIONS)
                     .connect(database_url)
                     .await?;
                 tracing::info!("Connected to Postgres push database");

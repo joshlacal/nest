@@ -3636,6 +3636,174 @@ async fn test_bounded_worker_concurrency_with_16_connection_pool_no_starvation()
     assert_eq!(remaining, 0);
 }
 
+/// Verifies that configuring excessive `worker_concurrency` (16 or 32) on a
+/// 16-connection `push_db` pool is clamped to the pool budget
+/// (`max_worker_concurrency_for_pool(16) == 7`), preventing all 16 connections
+/// from being held by workers waiting for a second connection during
+/// `begin_device_attempt` / `record_device_outcome`, while still processing a
+/// full 32-row batch concurrently without timeouts or deadlocks.
+#[tokio::test]
+async fn test_excessive_worker_concurrency_clamped_to_16_connection_pool_budget() {
+    struct ConcurrencyTrackingApns {
+        pause_duration: std::time::Duration,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        sends: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApnsSender for ConcurrencyTrackingApns {
+        async fn send(
+            &self,
+            device: &catbird::services::push::types::RegistrationRow,
+            _notification: &catbird::services::push::apns::ApnsNotification,
+        ) -> anyhow::Result<&'static str> {
+            let current = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.max_in_flight
+                .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.pause_duration).await;
+            self.sends.lock().await.push(device.device_token.clone());
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("sent")
+        }
+    }
+
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let auth_store = test_db.auth_store.clone();
+
+    let base_url = cleanup_auth::disposable_url("DATABASE_URL", "postgres", 5432);
+    let mut test_url = url::Url::parse(&base_url).unwrap();
+    test_url.set_path(&test_db.db_name);
+
+    let pool_16 = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(test_url.as_str())
+        .await
+        .expect("16-connection pool");
+
+    let expected_cap = PushServices::max_worker_concurrency_for_pool(16);
+    assert_eq!(expected_cap, 7);
+
+    // Verify default (4) is preserved unchanged on the 16-connection pool.
+    let default_services = PushServices::new(
+        pool_16.clone(),
+        PushConfig {
+            service_did: Some("did:web:push.catbird.blue".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(default_services.effective_worker_concurrency(), 4);
+
+    // Verify worker_concurrency = 16 is also clamped to the pool budget.
+    let services_16 = PushServices::new(
+        pool_16.clone(),
+        PushConfig {
+            service_did: Some("did:web:push.catbird.blue".to_string()),
+            worker_concurrency: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(services_16.effective_worker_concurrency(), expected_cap);
+
+    // Exercise a full 32-row batch with worker_concurrency configured to 32 on
+    // the 16-connection pool (which would self-deadlock without budget clamping).
+    let fake_apns = Arc::new(ConcurrencyTrackingApns {
+        pause_duration: std::time::Duration::from_millis(60),
+        in_flight: std::sync::atomic::AtomicUsize::new(0),
+        max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+        sends: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    });
+
+    let config = PushConfig {
+        service_did: Some("did:web:push.catbird.blue".to_string()),
+        queue_batch_size: 32,
+        worker_concurrency: 32,
+        ..Default::default()
+    };
+
+    let services = Arc::new(
+        PushServices::new(pool_16.clone(), config)
+            .unwrap()
+            .with_auth_store(auth_store.clone())
+            .with_apns_sender(fake_apns.clone()),
+    );
+    assert_eq!(services.effective_worker_concurrency(), expected_cap);
+
+    let state = make_test_app_state(pool_16.clone(), services.clone(), auth_store.clone()).await;
+
+    for i in 0..32u32 {
+        let did = format!("did:plc:clamped_user_{i:02}");
+        let token = format!("{:064x}", 1000 + i);
+        let session = make_session(&auth_store, &did).await;
+        let reg_input = RegisterPushInput {
+            service_did: "did:web:push.catbird.blue".to_string(),
+            token,
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            age_restricted: Some(false),
+        };
+        register(&services, &auth_store, &session, &reg_input)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+            VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+            "#,
+        )
+        .bind(&did)
+        .execute(&pool_16)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO push_event_queue (
+                recipient_did, actor_did, notification_type, event_cid, event_path,
+                event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
+            )
+            VALUES ($1, 'did:plc:actor', 'like', $2, 'app.bsky.feed.like/clamped',
+                    '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, $2, NOW(),
+                    (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+            "#,
+        )
+        .bind(&did)
+        .bind(format!("dedupe-clamped-{i:02}"))
+        .execute(&pool_16)
+        .await
+        .unwrap();
+    }
+
+    let processed = services.process_queue_batch(&state).await.unwrap();
+    assert_eq!(processed, 32);
+    assert_eq!(fake_apns.sends.lock().await.len(), 32);
+
+    let observed_max_in_flight = fake_apns
+        .max_in_flight
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        observed_max_in_flight <= expected_cap,
+        "expected concurrent in-flight APNs sends ({observed_max_in_flight}) to be bounded by pool budget ({expected_cap})"
+    );
+    assert!(
+        observed_max_in_flight > 1,
+        "expected concurrent processing across multiple workers, observed max_in_flight={observed_max_in_flight}"
+    );
+
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_event_queue")
+        .fetch_one(&pool_16)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
 /// Verifies that when more rows are claimed in a batch than `worker_concurrency`
 /// can start immediately, queued rows waiting for a concurrency slot have their
 /// leases renewed in the background before the 30-second lease expires and still

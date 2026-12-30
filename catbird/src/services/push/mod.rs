@@ -308,11 +308,43 @@ pub struct PushServices {
 }
 
 impl PushServices {
+    /// Maximum safe push worker concurrency for a Postgres pool of `pool_max_connections`.
+    ///
+    /// Each active worker holds one connection for its pre-send fence transaction
+    /// across provider I/O and checks out a second connection for
+    /// `begin_device_attempt` and `record_device_outcome`. Keeping
+    /// `2 * concurrency < pool_max_connections` (with a floor of 1) prevents active
+    /// workers from self-deadlocking waiting for a second connection while leaving
+    /// headroom for lease heartbeats, waiting-row renewal, and HTTP handlers.
+    pub fn max_worker_concurrency_for_pool(pool_max_connections: u32) -> usize {
+        (pool_max_connections.saturating_sub(1) as usize / 2).max(1)
+    }
+
+    /// Effective per-batch worker concurrency after clamping `config.worker_concurrency`
+    /// to `[1, max_worker_concurrency_for_pool(pool.max_connections())]`.
+    pub fn effective_worker_concurrency(&self) -> usize {
+        let budget_cap = Self::max_worker_concurrency_for_pool(self.queue.max_connections());
+        self.config.worker_concurrency.clamp(1, budget_cap)
+    }
+
     pub fn new(db_pool: Pool<Postgres>, config: PushConfig) -> Result<Self> {
         config
             .service_did
             .as_ref()
             .ok_or_else(|| anyhow!("push.service_did must be configured when push is enabled"))?;
+
+        let pool_max_connections = db_pool.options().get_max_connections();
+        let budget_cap = Self::max_worker_concurrency_for_pool(pool_max_connections);
+        if config.worker_concurrency == 0 || config.worker_concurrency > budget_cap {
+            let effective = config.worker_concurrency.clamp(1, budget_cap);
+            tracing::warn!(
+                configured_worker_concurrency = config.worker_concurrency,
+                pool_max_connections,
+                max_safe_concurrency = budget_cap,
+                effective_worker_concurrency = effective,
+                "Clamping push.worker_concurrency to push_db pool budget to prevent connection self-deadlock"
+            );
+        }
 
         let apns = ApnsDelivery::new(&config.apns)?.map(|d| Arc::new(d) as Arc<dyn ApnsSender>);
         let registry = PushRegistry::with_config(db_pool.clone(), &config);
@@ -761,7 +793,7 @@ impl PushServices {
         let count = rows.len();
         let revoked_dids = Arc::new(DashSet::<String>::new());
         let send_timeout = std::time::Duration::from_secs(self.config.send_timeout_seconds.max(1));
-        let concurrency = self.config.worker_concurrency.max(1);
+        let concurrency = self.effective_worker_concurrency();
         let waiting_leases = WaitingBatchLeases::start(self.queue.clone(), &rows, concurrency);
         let waiting_entries = Arc::clone(&waiting_leases.entries);
 
@@ -1924,5 +1956,18 @@ mod terminal_failure_tests {
         // Verify that passing fingerprint to parse_str fails and falls back if not using raw_session_id
         let fingerprint = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
         assert!(uuid::Uuid::parse_str(fingerprint).is_err());
+    }
+
+    #[test]
+    fn max_worker_concurrency_respects_two_connection_per_worker_budget() {
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(0), 1);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(1), 1);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(2), 1);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(3), 1);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(4), 1);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(5), 2);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(10), 4);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(16), 7);
+        assert_eq!(PushServices::max_worker_concurrency_for_pool(32), 15);
     }
 }
