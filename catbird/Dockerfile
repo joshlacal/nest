@@ -1,6 +1,6 @@
 # Build from the directory containing nest, Petrel and PetrelCatbird.
 # docker build -f nest/catbird/Dockerfile -t catbird-nest .
-FROM rust:1.100.0-slim-bookworm AS builder
+FROM rust:1.97.1-slim-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Petrel/rust Petrel/rust
