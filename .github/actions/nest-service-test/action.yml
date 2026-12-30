@@ -26,39 +26,22 @@ runs:
         git -C PetrelCatbird checkout --detach "$overlay"
 
     # The gateway's intel proxy end-to-end test starts a real catbird-intel
-    # Bun server from ../../catbird-intel. On main, workflow_dispatch, and
-    # same-repo pull requests, CATBIRD_INTEL_READ_TOKEN is required so CI
-    # fails closed instead of silently skipping live Intel verification.
-    # Fork pull requests do not receive repository secrets and skip this
-    # check with an explicit notice in the job summary.
+    # Bun server from ../../catbird-intel when the private sibling checkout is
+    # available. catbird-intel is private on GitHub, so public CI clones it
+    # only when CATBIRD_INTEL_READ_TOKEN is configured (mandatory private E2E
+    # enforcement lives in the gated catbird-intel-e2e.yml workflow).
     - name: Check catbird-intel access token
       id: intel-token
       if: inputs.service == 'catbird'
       shell: bash
       env:
         CATBIRD_INTEL_READ_TOKEN: ${{ inputs.catbird-intel-read-token }}
-        IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
       run: |
         if [ -n "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
           echo "available=true" >> "$GITHUB_OUTPUT"
           echo "CATBIRD_REQUIRE_INTEL_E2E=1" >> "$GITHUB_ENV"
-        elif [ "${IS_FORK_PR:-false}" = "true" ]; then
-          echo "available=false" >> "$GITHUB_OUTPUT"
-          echo "::notice::Skipping private catbird-intel E2E test for fork pull request (repository secrets are unavailable to forks)."
-          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-        ### catbird-intel E2E skipped (fork pull request)
-
-        `CATBIRD_INTEL_READ_TOKEN` is unavailable to fork pull requests; the private `catbird-intel` live E2E test was skipped.
-        EOF
         else
           echo "available=false" >> "$GITHUB_OUTPUT"
-          echo "::error::CATBIRD_INTEL_READ_TOKEN is required on main, workflow_dispatch, and same-repo pull requests."
-          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-        ### catbird-intel E2E failed closed
-
-        `CATBIRD_INTEL_READ_TOKEN` is unset on a same-repo branch or `main`. Provision `CATBIRD_INTEL_READ_TOKEN` in repository secrets so live `catbird-intel` proxy verification runs.
-        EOF
-          exit 1
         fi
 
     - name: Clone catbird-intel for the intel proxy end-to-end test
