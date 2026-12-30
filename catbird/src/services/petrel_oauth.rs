@@ -10,8 +10,9 @@ use petrel::{
     identity::{CachePolicy, HickoryResolver, IdentityOptions, IdentityResolver},
     net::{HttpTransport, ReqwestTransport, SendOptions, SharedTransport, TransportError},
     oauth::{
-        AuthorizationServerMetadata, ClientAuth, OAuthClient, OAuthConfig, OAuthError,
-        OAuthIdentityAdapter, OAuthIdentityResolver, OAuthStartOptions, OAuthTarget,
+        AuthorizationServerMetadata, ClientAuth, MetadataError, OAuthClient, OAuthConfig,
+        OAuthError, OAuthIdentityAdapter, OAuthIdentityResolver, OAuthProtocolError,
+        OAuthStartOptions, OAuthTarget,
     },
     storage::{SessionStore, StoreError},
 };
@@ -22,14 +23,79 @@ use std::sync::{
 };
 use url::Url;
 
-/// Error returned by [`GatewayOAuth::start_checked`], distinguishing an authorization
-/// server's explicit `invalid_scope` PAR rejection from other authorization errors.
+/// Error returned by [`GatewayOAuth::start_checked`], distinguishing client input and
+/// `invalid_scope` rejections from transient upstream timeouts, upstream transport failures,
+/// and Redis storage outages.
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthStartError {
     #[error("authorization server rejected requested scopes with invalid_scope")]
     InvalidScope(anyhow::Error),
+    #[error("upstream OAuth server timed out")]
+    UpstreamTimeout(anyhow::Error),
+    #[error("upstream OAuth server transport failed")]
+    UpstreamTransport(anyhow::Error),
+    #[error("Redis OAuth flow state storage failed")]
+    Redis(anyhow::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl OAuthStartError {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::InvalidScope(e)
+            | Self::UpstreamTimeout(e)
+            | Self::UpstreamTransport(e)
+            | Self::Redis(e)
+            | Self::Other(e) => e,
+        }
+    }
+}
+
+fn classify_oauth_start_error(
+    err: OAuthError,
+    saw_invalid_scope: bool,
+    saw_timeout: bool,
+    saw_policy_violation: bool,
+) -> OAuthStartError {
+    if saw_invalid_scope {
+        return OAuthStartError::InvalidScope(err.into());
+    }
+    match &err {
+        OAuthError::Protocol(OAuthProtocolError::Transport(TransportError::Timeout)) => {
+            OAuthStartError::UpstreamTimeout(err.into())
+        }
+        OAuthError::Protocol(OAuthProtocolError::Transport(TransportError::PolicyViolation(_))) => {
+            OAuthStartError::Other(err.into())
+        }
+        OAuthError::Protocol(OAuthProtocolError::Transport(_)) => {
+            OAuthStartError::UpstreamTransport(err.into())
+        }
+        OAuthError::Protocol(OAuthProtocolError::Metadata(meta)) | OAuthError::Metadata(meta) => {
+            match meta {
+                MetadataError::Transport(_) => {
+                    if saw_timeout {
+                        OAuthStartError::UpstreamTimeout(err.into())
+                    } else if saw_policy_violation {
+                        OAuthStartError::Other(err.into())
+                    } else {
+                        OAuthStartError::UpstreamTransport(err.into())
+                    }
+                }
+                MetadataError::UnexpectedStatus { status, .. }
+                    if *status >= 500 || *status == 429 =>
+                {
+                    OAuthStartError::UpstreamTransport(err.into())
+                }
+                _ => OAuthStartError::Other(err.into()),
+            }
+        }
+        OAuthError::ServerStatus(status) if *status >= 500 || *status == 429 => {
+            OAuthStartError::UpstreamTransport(err.into())
+        }
+        OAuthError::Store(StoreError::Unavailable(_)) => OAuthStartError::Redis(err.into()),
+        _ => OAuthStartError::Other(err.into()),
+    }
 }
 
 /// Error returned by [`GatewayOAuth::complete_initial_login`], distinguishing an older
@@ -96,6 +162,8 @@ fn is_invalid_scope_oauth_error(res: &http::Response<Bytes>) -> bool {
 struct ParInvalidScopeDetector {
     inner: SharedTransport,
     saw_invalid_scope: Arc<AtomicBool>,
+    saw_timeout: Arc<AtomicBool>,
+    saw_policy_violation: Arc<AtomicBool>,
 }
 
 impl HttpTransport for ParInvalidScopeDetector {
@@ -105,7 +173,21 @@ impl HttpTransport for ParInvalidScopeDetector {
         opts: &SendOptions,
     ) -> Result<http::Response<Bytes>, TransportError> {
         let is_par = is_par_form_request(&req);
-        let res = self.inner.send_dyn(req, opts).await?;
+        let res = match self.inner.send_dyn(req, opts).await {
+            Ok(res) => res,
+            Err(err) => {
+                match &err {
+                    TransportError::Timeout => {
+                        self.saw_timeout.store(true, Ordering::Release);
+                    }
+                    TransportError::PolicyViolation(_) => {
+                        self.saw_policy_violation.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
+                return Err(err);
+            }
+        };
         if is_par && is_invalid_scope_oauth_error(&res) {
             self.saw_invalid_scope.store(true, Ordering::Release);
         }
@@ -317,9 +399,7 @@ impl GatewayOAuth {
     ) -> anyhow::Result<String> {
         self.start_checked(identifier, scope, route)
             .await
-            .map_err(|err| match err {
-                OAuthStartError::InvalidScope(e) | OAuthStartError::Other(e) => e,
-            })
+            .map_err(OAuthStartError::into_anyhow)
     }
 
     pub async fn start_checked(
@@ -338,12 +418,18 @@ impl GatewayOAuth {
                 AtIdentifier::parse(identifier).map_err(|e| OAuthStartError::Other(e.into()))?,
             )
         };
-        let storage = RedisSessionSecrets::flow_store(&self.store, route)
-            .map_err(|e| OAuthStartError::Other(e.into()))?;
+        let storage = RedisSessionSecrets::flow_store(&self.store, route).map_err(|e| match e {
+            StoreError::Unavailable(_) => OAuthStartError::Redis(e.into()),
+            other => OAuthStartError::Other(other.into()),
+        })?;
         let saw_invalid_scope = Arc::new(AtomicBool::new(false));
+        let saw_timeout = Arc::new(AtomicBool::new(false));
+        let saw_policy_violation = Arc::new(AtomicBool::new(false));
         let transport: SharedTransport = Arc::new(ParInvalidScopeDetector {
             inner: self.transport.clone(),
             saw_invalid_scope: saw_invalid_scope.clone(),
+            saw_timeout: saw_timeout.clone(),
+            saw_policy_violation: saw_policy_violation.clone(),
         });
         let client = self
             .client_with_transport(storage.clone(), transport)
@@ -364,10 +450,12 @@ impl GatewayOAuth {
                     .secrets()
                     .delete_namespace(storage.namespace())
                     .await;
-                if saw_invalid_scope.load(Ordering::Acquire) {
-                    return Err(OAuthStartError::InvalidScope(err.into()));
-                }
-                return Err(OAuthStartError::Other(err.into()));
+                return Err(classify_oauth_start_error(
+                    err,
+                    saw_invalid_scope.load(Ordering::Acquire),
+                    saw_timeout.load(Ordering::Acquire),
+                    saw_policy_violation.load(Ordering::Acquire),
+                ));
             }
         };
 
@@ -381,7 +469,7 @@ impl GatewayOAuth {
             .arg(600)
             .query_async(&mut self.store.redis_connection())
             .await
-            .map_err(|e| OAuthStartError::Other(e.into()))?;
+            .map_err(|e| OAuthStartError::Redis(e.into()))?;
         Ok(flow.authorize_url.to_string())
     }
 
@@ -717,5 +805,100 @@ mod tests {
             .body(Bytes::from_static(br#"{"error":"invalid_scope"}"#))
             .unwrap();
         assert!(!is_invalid_scope_oauth_error(&server_err));
+    }
+
+    #[test]
+    fn classify_oauth_start_error_distinguishes_transient_and_client_failures() {
+        use petrel::oauth::MetadataDocument;
+
+        assert!(matches!(
+            classify_oauth_start_error(OAuthError::ServerStatus(400), true, false, false),
+            OAuthStartError::InvalidScope(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Protocol(OAuthProtocolError::Transport(TransportError::Timeout)),
+                false,
+                true,
+                false
+            ),
+            OAuthStartError::UpstreamTimeout(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Protocol(OAuthProtocolError::Transport(TransportError::Connect(
+                    "connection refused".into()
+                ))),
+                false,
+                false,
+                false
+            ),
+            OAuthStartError::UpstreamTransport(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Protocol(OAuthProtocolError::Transport(
+                    TransportError::PolicyViolation("blocked".into())
+                )),
+                false,
+                false,
+                true
+            ),
+            OAuthStartError::Other(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Metadata(MetadataError::Transport(
+                    MetadataDocument::AuthorizationServer
+                )),
+                false,
+                true,
+                false
+            ),
+            OAuthStartError::UpstreamTimeout(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Metadata(MetadataError::Transport(
+                    MetadataDocument::AuthorizationServer
+                )),
+                false,
+                false,
+                true
+            ),
+            OAuthStartError::Other(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Metadata(MetadataError::Transport(
+                    MetadataDocument::ProtectedResource
+                )),
+                false,
+                false,
+                false
+            ),
+            OAuthStartError::UpstreamTransport(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(
+                OAuthError::Store(StoreError::Unavailable("redis down".into())),
+                false,
+                false,
+                false
+            ),
+            OAuthStartError::Redis(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(OAuthError::ServerStatus(503), false, false, false),
+            OAuthStartError::UpstreamTransport(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(OAuthError::ServerStatus(400), false, false, false),
+            OAuthStartError::Other(_)
+        ));
+        assert!(matches!(
+            classify_oauth_start_error(OAuthError::Identity, false, false, false),
+            OAuthStartError::Other(_)
+        ));
     }
 }
