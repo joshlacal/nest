@@ -258,10 +258,12 @@ impl Fixture {
     }
 
     fn services(&self) -> Arc<PushServices> {
-        let mut config = PushConfig::default();
-        config.service_did = Some("did:web:push.fixture.test".to_string());
+        let mut config = PushConfig {
+            service_did: Some("did:web:push.fixture.test".to_string()),
+            send_timeout_seconds: 1,
+            ..Default::default()
+        };
         config.apns.enabled = false;
-        config.send_timeout_seconds = 1;
         Arc::new(
             PushServices::new(self.pool.clone(), config)
                 .unwrap()
@@ -362,6 +364,7 @@ async fn make_state(
         dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
         session_encryption_key: Some(cleanup_auth::KEY),
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
         session_index_ready: Arc::new(AtomicBool::new(true)),
         session_index_readiness: Arc::new(Notify::new()),
@@ -928,10 +931,12 @@ async fn subprocess_delivery_worker_entrypoint() {
         pool: pool.clone(),
         stall_after_acceptance: mode == "accept-then-stall",
     });
-    let mut config = PushConfig::default();
-    config.service_did = Some("did:web:push.fixture.test".to_string());
+    let mut config = PushConfig {
+        service_did: Some("did:web:push.fixture.test".to_string()),
+        send_timeout_seconds: 60,
+        ..Default::default()
+    };
     config.apns.enabled = false;
-    config.send_timeout_seconds = 60;
     let auth_store = cleanup_auth::store_with_prefix(
         &std::env::var("LITE_PUSH_AUTH_PREFIX").expect("owning fixture auth prefix"),
     )

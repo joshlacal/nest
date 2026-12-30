@@ -1378,7 +1378,7 @@ impl OAuthUpgradeService {
         // so token refresh persists under candidate session ID, and carry the exact requested
         // scopes forward so subsequent upgrades preserve permission sets (`include:*`).
         let mut session_data = session_data;
-        session_data.session_id = candidate_session_id.clone().into();
+        session_data.session_id = candidate_session_id.clone();
         session_data.requested_scopes = Some(flow.requested_scopes.clone());
 
         // Generate 32 random bytes encoded as 43-char base64url for one-time exchange code
@@ -1818,6 +1818,10 @@ mod tests {
     }
 
     impl CommitSim {
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Test simulator mirrors the 14 Redis KEYS/ARGV parameters of the Lua commit script"
+        )]
         fn commit(
             &mut self,
             cand_k: &str,
@@ -2940,7 +2944,7 @@ mod disposable_fence_tests {
         })).unwrap();
         ClientSessionData {
             account_did: did.clone(),
-            session_id: bearer.to_owned().into(),
+            session_id: bearer.to_owned(),
             host_url: url::Url::parse("http://127.0.0.1:9").unwrap().to_owned(),
             authserver_url: "http://127.0.0.1:9".into(),
             authserver_token_endpoint: "".into(),
@@ -3413,7 +3417,7 @@ mod granular_permission_set_upgrade_tests {
 
     #[test]
     fn upgrade_callback_rejects_dropped_or_out_of_authority_expansions() {
-        let planned = vec![
+        let planned = [
             "atproto".to_string(),
             APP_INCLUDE.to_string(),
             crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
