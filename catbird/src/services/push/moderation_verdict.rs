@@ -867,6 +867,7 @@ struct ActorFilterEvidence {
     refresh_at: Option<i64>,
 }
 
+#[cfg(test)]
 fn actor_filter_evidence_from_profile(
     profile: &Value,
     actor_did: &str,
@@ -1011,19 +1012,12 @@ fn actor_label_from_profile_json(profile: &serde_json::Value) -> Option<String> 
 }
 
 fn clean_profile_label(value: &str) -> Option<String> {
-    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
+    let cleaned = super::decision::truncate(value, 80);
+    if cleaned.is_empty() {
         None
     } else {
-        Some(truncate(&collapsed, 80))
+        Some(cleaned)
     }
-}
-
-fn truncate(value: &str, max_len: usize) -> String {
-    if value.chars().count() <= max_len {
-        return value.to_string();
-    }
-    value.chars().take(max_len).collect::<String>()
 }
 
 #[cfg(test)]
@@ -1229,6 +1223,32 @@ mod tests {
 
         let profile_empty = json!({});
         assert_eq!(actor_label_from_profile_json(&profile_empty), None);
+    }
+
+    #[test]
+    fn test_clean_profile_label_truncates_at_80_graphemes_with_ellipsis() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        assert_eq!(
+            clean_profile_label("  Alice\n\t  Bob  "),
+            Some("Alice Bob".to_string())
+        );
+        assert_eq!(clean_profile_label("  \n\t  "), None);
+
+        let exact_80 = "a".repeat(80);
+        assert_eq!(clean_profile_label(&exact_80), Some(exact_80));
+
+        let long_words = format!("{} tailword", "word ".repeat(16).trim_end());
+        let cleaned_words = clean_profile_label(&long_words).expect("non-empty label");
+        assert!(cleaned_words.graphemes(true).count() <= 80);
+        assert!(cleaned_words.ends_with('\u{2026}'));
+        assert!(!cleaned_words.ends_with(" \u{2026}"));
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let emoji_name = family.repeat(90);
+        let cleaned_emoji = clean_profile_label(&emoji_name).expect("non-empty emoji label");
+        assert_eq!(cleaned_emoji.graphemes(true).count(), 80);
+        assert_eq!(cleaned_emoji, format!("{}\u{2026}", family.repeat(79)));
     }
 
     #[test]

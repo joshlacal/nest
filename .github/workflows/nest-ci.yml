@@ -6,9 +6,17 @@ name: nest CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      services:
+        description: Services to test
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - catbird
+          - circle-appview
 
 permissions:
   contents: read
@@ -26,6 +34,38 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  changes:
+    name: Detect changed services
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.detect.outputs.services }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+    steps:
+      - name: Resolve services
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SERVICES: ${{ inputs.services }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${INPUT_SERVICES:-all}" in
+              catbird) services='["catbird"]' ;;
+              circle-appview) services='["circle-appview"]' ;;
+              *) services='["catbird","circle-appview"]' ;;
+            esac
+            has_changes=true
+          else
+            # Always run both required service checks on pull requests (including
+            # single-service and documentation-only PRs) so branch protection
+            # checks are never omitted.
+            services='["catbird","circle-appview"]'
+            has_changes=true
+          fi
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+          echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
+
   static-checks:
     name: Static checks
     runs-on: ubuntu-latest
@@ -36,42 +76,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rustfmt
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
-        with:
-          toolchain: 1.97.1
-          components: rustfmt
-
-      - name: Check Rust formatting
-        run: |
-          mapfile -d '' rust_files < <(find catbird circle-appview -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z)
-          if (( ${#rust_files[@]} == 0 )); then
-            echo "No Rust files found under catbird/ or circle-appview/" >&2
-            exit 1
-          fi
-          rustfmt --edition 2021 --check "${rust_files[@]}"
-
-      - name: Lint shell scripts with ShellCheck
-        run: |
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y shellcheck
-          fi
-          mapfile -d '' shell_scripts < <(find scripts ops -type f -name '*.sh' -print0 | sort -z)
-          if (( ${#shell_scripts[@]} == 0 )); then
-            echo "No shell scripts found under scripts/ or ops/" >&2
-            exit 1
-          fi
-          shellcheck "${shell_scripts[@]}"
+      - name: Run static checks
+        uses: ./.github/actions/nest-static-checks
 
   test:
     name: ${{ matrix.service }}
+    needs: changes
+    if: needs.changes.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        service: [catbird, circle-appview]
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
     services:
       postgres:
         image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
@@ -95,130 +112,8 @@ jobs:
           path: nest
           persist-credentials: false
 
-      - name: Clone pinned Petrel siblings
-        run: |
-          conf=nest/scripts/canonical-sibling-provenance.conf
-          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
-          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
-          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
-          git -C Petrel checkout --detach "$petrel"
-          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
-          git -C PetrelCatbird checkout --detach "$overlay"
-
-      # The gateway's intel proxy end-to-end test starts a real catbird-intel
-      # Bun server from ../../catbird-intel when the private sibling checkout is
-      # available. catbird-intel is private on GitHub, so public CI clones it
-      # only when CATBIRD_INTEL_READ_TOKEN is configured.
-      - name: Check catbird-intel access token
-        id: intel-token
-        if: matrix.service == 'catbird'
-        env:
-          CATBIRD_INTEL_READ_TOKEN: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
-        run: |
-          if [ -n "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Clone catbird-intel for the intel proxy end-to-end test
-        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run service tests
+        uses: ./nest/.github/actions/nest-service-test
         with:
-          repository: joshlacal/catbird-intel
-          ref: 47578035b589080e88cd5435caf9da68ebd0323c # claude/live-onboarding-20261122
-          path: catbird-intel
-          token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Setup Bun
-        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.4.3"
-
-      - name: Install catbird-intel dependencies
-        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-        working-directory: catbird-intel
-        run: bun install --frozen-lockfile
-
-      - name: Audit catbird-intel dependencies
-        if: matrix.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-        working-directory: catbird-intel
-        run: bun audit --audit-level=critical
-
-      # Ubuntu's redis-server serves the default config's Redis on 6379, and
-      # the OAuth upgrade tests start their own isolated instances from the
-      # same binary instead of pulling a Redis container.
-      - name: Install Redis
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y redis-server
-          redis-cli -p 6379 ping
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
-        with:
-          toolchain: 1.97.1
-          components: clippy
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
-        with:
-          workspaces: nest/${{ matrix.service }}
-
-      - name: Fetch locked dependencies
-        working-directory: nest/${{ matrix.service }}
-        run: cargo fetch --locked
-
-      - name: Verify sibling provenance
-        run: nest/scripts/check-canonical-sibling-provenance.sh "${{ matrix.service }}"
-
-      - name: Install Rust audit tools
-        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-        with:
-          tool: cargo-audit,cargo-deny
-
-      - name: Audit Rust dependencies (cargo audit)
-        working-directory: nest/${{ matrix.service }}
-        run: cargo audit
-
-      - name: Check Rust dependency policy (cargo deny)
-        working-directory: nest/${{ matrix.service }}
-        run: cargo deny --config ../deny.toml check advisories sources
-
-      - name: Clippy
-        working-directory: nest/${{ matrix.service }}
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test environment
-        run: |
-          if [ "${{ matrix.service }}" = catbird ]; then
-            # The lite-push and request-push tests need explicit disposable stores
-            # on non-default ports.
-            {
-              echo "LITE_PUSH_DISPOSABLE=1"
-              echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres"
-              echo "REDIS_URL=redis://127.0.0.1:6390"
-              echo "CATBIRD_REQUEST_PUSH_TEST_DB=postgres://postgres@127.0.0.1:5440/postgres"
-            } >> "$GITHUB_ENV"
-          else
-            # sqlx::test databases and a throwaway session key for the AppView config.
-            echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres" >> "$GITHUB_ENV"
-            key=$(openssl rand -hex 32)
-            echo "::add-mask::$key"
-            echo "SESSION_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
-          fi
-
-      - name: Test
-        working-directory: nest/${{ matrix.service }}
-        run: cargo test --locked --no-fail-fast
-
-      # The database-backed set AGENTS.md lists, against disposable Postgres and
-      # Redis. Other ignored tests need a paired mls-ds process or a dedicated
-      # environment and run from mls-ds/e2e-tests.
-      - name: Test against disposable Postgres and Redis
-        if: matrix.service == 'catbird'
-        working-directory: nest/catbird
-        run: cargo test --locked --test push_session_signout -- --include-ignored
+          service: ${{ matrix.service }}
+          catbird-intel-read-token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}

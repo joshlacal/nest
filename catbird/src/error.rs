@@ -42,6 +42,13 @@ pub enum AppError {
 
     #[error("Service temporarily unavailable: {0}")]
     ServiceUnavailable(String),
+
+    #[error("Service temporarily unavailable (retry after {retry_after}s): {message}")]
+    ServiceUnavailableWithRetry { message: String, retry_after: u64 },
+
+    #[error("Gateway timeout: {0}")]
+    GatewayTimeout(String),
+
     #[error("ATProto error: {error} - {message}")]
     AtprotoResponse {
         status: StatusCode,
@@ -80,6 +87,90 @@ pub enum AppError {
 /// Constant public error message returned for all internal 500 error variants
 pub const CONSTANT_INTERNAL_ERROR_MESSAGE: &str = "An internal error occurred";
 pub const CONSTANT_INTERNAL_ERROR_CODE: &str = "internal_error";
+
+/// Unified error taxonomy constants for transient gateway and upstream failures
+pub const CONSTANT_TEMPORARILY_UNAVAILABLE_CODE: &str = "TemporarilyUnavailable";
+pub const CONSTANT_TEMPORARILY_UNAVAILABLE_MESSAGE: &str =
+    "Service is temporarily unavailable. Please retry.";
+pub const CONSTANT_GATEWAY_TIMEOUT_CODE: &str = "GatewayTimeout";
+pub const CONSTANT_GATEWAY_TIMEOUT_MESSAGE: &str = "Upstream server timed out";
+pub const CONSTANT_UPSTREAM_UNAVAILABLE_CODE: &str = "UpstreamUnavailable";
+pub const CONSTANT_UPSTREAM_UNAVAILABLE_MESSAGE: &str =
+    "Failed to communicate with upstream server";
+
+/// Default `Retry-After` duration (seconds) for transient 503 responses.
+pub const DEFAULT_RETRY_AFTER_SECONDS: u64 = 5;
+
+/// Canonical HTTP classification for transient gateway/upstream errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientErrorClassification {
+    pub status: StatusCode,
+    pub error_code: &'static str,
+    pub message: String,
+    pub retry_after: Option<u64>,
+}
+
+impl AppError {
+    /// Construct a 503 `TemporarilyUnavailable` error carrying a `Retry-After` header.
+    pub fn service_unavailable_with_retry(message: impl Into<String>, retry_after: u64) -> Self {
+        Self::ServiceUnavailableWithRetry {
+            message: message.into(),
+            retry_after,
+        }
+    }
+
+    /// Central transient-error classification shared by `IntoResponse` and auth middleware.
+    ///
+    /// Returns `Some(TransientErrorClassification)` for transient infrastructure/upstream
+    /// error variants, or `None` for non-transient/client/internal variants.
+    pub fn classify_transient(&self) -> Option<TransientErrorClassification> {
+        match self {
+            AppError::Redis(_) | AppError::Sqlx(_) => Some(TransientErrorClassification {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                error_code: CONSTANT_TEMPORARILY_UNAVAILABLE_CODE,
+                message: CONSTANT_TEMPORARILY_UNAVAILABLE_MESSAGE.to_string(),
+                retry_after: Some(DEFAULT_RETRY_AFTER_SECONDS),
+            }),
+            AppError::HttpClient(e) if e.is_timeout() => Some(TransientErrorClassification {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                error_code: CONSTANT_GATEWAY_TIMEOUT_CODE,
+                message: CONSTANT_GATEWAY_TIMEOUT_MESSAGE.to_string(),
+                retry_after: None,
+            }),
+            AppError::HttpClient(_) => Some(TransientErrorClassification {
+                status: StatusCode::BAD_GATEWAY,
+                error_code: CONSTANT_UPSTREAM_UNAVAILABLE_CODE,
+                message: CONSTANT_UPSTREAM_UNAVAILABLE_MESSAGE.to_string(),
+                retry_after: None,
+            }),
+            AppError::GatewayTimeout(msg) => Some(TransientErrorClassification {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                error_code: CONSTANT_GATEWAY_TIMEOUT_CODE,
+                message: msg.clone(),
+                retry_after: None,
+            }),
+            AppError::AuthTemporarilyUnavailable(msg) | AppError::ServiceUnavailable(msg) => {
+                Some(TransientErrorClassification {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    error_code: CONSTANT_TEMPORARILY_UNAVAILABLE_CODE,
+                    message: msg.clone(),
+                    retry_after: None,
+                })
+            }
+            AppError::ServiceUnavailableWithRetry {
+                message,
+                retry_after,
+            } => Some(TransientErrorClassification {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                error_code: CONSTANT_TEMPORARILY_UNAVAILABLE_CODE,
+                message: message.clone(),
+                retry_after: Some(*retry_after),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Sanitize an error message to prevent leaking sensitive information in internal/system logs
 pub fn sanitize_error_message(msg: &str) -> String {
     let mut sanitized = msg.to_string();
@@ -116,81 +207,102 @@ pub fn sanitize_error_message(msg: &str) -> String {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if let AppError::RateLimitExceeded { retry_after } = &self {
-            tracing::warn!("Rate limit exceeded, retry after {} seconds", retry_after);
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
-                Json(json!({
-                    "error": "rate_limit_exceeded",
-                    "message": format!(
-                        "Too many requests. Please retry after {} seconds.",
-                        retry_after
-                    ),
-                })),
-            )
-                .into_response();
-        }
-
-        let (status, error_type, message) = match &self {
-            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
-            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
-            AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg.clone()),
+        let (status, error_type, message, retry_after) = match &self {
+            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone(), None),
+            AppError::BadRequest(msg) => {
+                (StatusCode::BAD_REQUEST, "bad_request", msg.clone(), None)
+            }
+            AppError::Unauthorized(msg) => {
+                (StatusCode::UNAUTHORIZED, "unauthorized", msg.clone(), None)
+            }
             AppError::SessionExpired => (
                 StatusCode::UNAUTHORIZED,
                 "session_expired",
                 "Your session has expired. Please log in again.".to_string(),
+                None,
             ),
             AppError::InvalidSession => (
                 StatusCode::UNAUTHORIZED,
                 "invalid_session",
                 "Invalid session. Please log in again.".to_string(),
+                None,
             ),
-            AppError::OAuth(msg) => (StatusCode::BAD_REQUEST, "oauth_error", msg.clone()),
+            AppError::OAuth(msg) => (StatusCode::BAD_REQUEST, "oauth_error", msg.clone(), None),
             AppError::Upstream { status, message } => {
                 let status_code = StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY);
-                (status_code, "UpstreamUnavailable", message.clone())
+                (
+                    status_code,
+                    CONSTANT_UPSTREAM_UNAVAILABLE_CODE,
+                    message.clone(),
+                    None,
+                )
             }
             AppError::TokenRefresh(msg) => (
                 StatusCode::UNAUTHORIZED,
                 "token_refresh_failed",
                 msg.clone(),
+                None,
             ),
-            AppError::AuthTemporarilyUnavailable(msg) | AppError::ServiceUnavailable(msg) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "TemporarilyUnavailable",
-                msg.clone(),
-            ),
+            AppError::AuthTemporarilyUnavailable(_)
+            | AppError::ServiceUnavailable(_)
+            | AppError::ServiceUnavailableWithRetry { .. }
+            | AppError::GatewayTimeout(_) => {
+                let classified = self
+                    .classify_transient()
+                    .expect("transient variant must classify");
+                (
+                    classified.status,
+                    classified.error_code,
+                    classified.message,
+                    classified.retry_after,
+                )
+            }
             AppError::AtprotoResponse {
                 status,
                 error,
                 message,
-            } => (*status, error.as_str(), message.clone()),
+            } => (*status, error.as_str(), message.clone(), None),
             AppError::Redis(e) => {
                 let safe_err = sanitize_error_message(&e.to_string());
-                tracing::error!(error_kind = "redis", error = %safe_err, "Internal Redis error occurred");
+                tracing::error!(error_kind = "redis", error = %safe_err, "Transient Redis error occurred");
+                let classified = self
+                    .classify_transient()
+                    .expect("Redis error must classify as transient");
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    CONSTANT_INTERNAL_ERROR_CODE,
-                    CONSTANT_INTERNAL_ERROR_MESSAGE.to_string(),
+                    classified.status,
+                    classified.error_code,
+                    classified.message,
+                    classified.retry_after,
                 )
             }
             AppError::Sqlx(e) => {
                 let safe_err = sanitize_error_message(&e.to_string());
-                tracing::error!(error_kind = "sqlx", error = %safe_err, "Internal database error occurred");
+                tracing::error!(error_kind = "sqlx", error = %safe_err, "Transient database error occurred");
+                let classified = self
+                    .classify_transient()
+                    .expect("Sqlx error must classify as transient");
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    CONSTANT_INTERNAL_ERROR_CODE,
-                    CONSTANT_INTERNAL_ERROR_MESSAGE.to_string(),
+                    classified.status,
+                    classified.error_code,
+                    classified.message,
+                    classified.retry_after,
                 )
             }
             AppError::HttpClient(e) => {
                 let safe_err = sanitize_error_message(&e.to_string());
-                tracing::error!(error_kind = "http_client", error = %safe_err, "Upstream communication error");
+                if e.is_timeout() {
+                    tracing::error!(error_kind = "http_client_timeout", error = %safe_err, "Upstream communication timed out");
+                } else {
+                    tracing::error!(error_kind = "http_client", error = %safe_err, "Upstream communication error");
+                }
+                let classified = self
+                    .classify_transient()
+                    .expect("HttpClient error must classify as transient");
                 (
-                    StatusCode::BAD_GATEWAY,
-                    "UpstreamUnavailable",
-                    "Failed to communicate with upstream server".to_string(),
+                    classified.status,
+                    classified.error_code,
+                    classified.message,
+                    classified.retry_after,
                 )
             }
             AppError::Json(e) => {
@@ -200,6 +312,7 @@ impl IntoResponse for AppError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     CONSTANT_INTERNAL_ERROR_CODE,
                     CONSTANT_INTERNAL_ERROR_MESSAGE.to_string(),
+                    None,
                 )
             }
             AppError::Config(msg) => {
@@ -209,6 +322,7 @@ impl IntoResponse for AppError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     CONSTANT_INTERNAL_ERROR_CODE,
                     CONSTANT_INTERNAL_ERROR_MESSAGE.to_string(),
+                    None,
                 )
             }
             AppError::RateLimitExceeded { retry_after } => {
@@ -220,6 +334,7 @@ impl IntoResponse for AppError {
                         "Too many requests. Please retry after {} seconds.",
                         retry_after
                     ),
+                    Some(*retry_after),
                 )
             }
             AppError::Crypto(msg) => {
@@ -229,6 +344,7 @@ impl IntoResponse for AppError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     CONSTANT_INTERNAL_ERROR_CODE,
                     CONSTANT_INTERNAL_ERROR_MESSAGE.to_string(),
+                    None,
                 )
             }
             AppError::Internal(msg) => {
@@ -238,11 +354,15 @@ impl IntoResponse for AppError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     CONSTANT_INTERNAL_ERROR_CODE,
                     CONSTANT_INTERNAL_ERROR_MESSAGE.to_string(),
+                    None,
                 )
             }
-            AppError::ResponseTooLarge(msg) => {
-                (StatusCode::BAD_GATEWAY, "response_too_large", msg.clone())
-            }
+            AppError::ResponseTooLarge(msg) => (
+                StatusCode::BAD_GATEWAY,
+                "response_too_large",
+                msg.clone(),
+                None,
+            ),
         };
 
         let body = Json(json!({
@@ -250,7 +370,16 @@ impl IntoResponse for AppError {
             "message": message,
         }));
 
-        (status, body).into_response()
+        if let Some(secs) = retry_after {
+            (
+                status,
+                [(axum::http::header::RETRY_AFTER, secs.to_string())],
+                body,
+            )
+                .into_response()
+        } else {
+            (status, body).into_response()
+        }
     }
 }
 
@@ -342,12 +471,157 @@ mod tests {
         let err = AppError::ServiceUnavailable("Stream concurrency limit reached".into());
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .is_none());
 
         let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(json["error"], "TemporarilyUnavailable");
+        assert_eq!(json["error"], CONSTANT_TEMPORARILY_UNAVAILABLE_CODE);
         assert_eq!(json["message"], "Stream concurrency limit reached");
+    }
+
+    #[tokio::test]
+    async fn test_service_unavailable_with_retry_returns_503_and_retry_after_header() {
+        let err = AppError::service_unavailable_with_retry("Stream concurrency limit reached", 5);
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+            "5"
+        );
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], CONSTANT_TEMPORARILY_UNAVAILABLE_CODE);
+        assert_eq!(json["message"], "Stream concurrency limit reached");
+    }
+
+    #[tokio::test]
+    async fn test_gateway_timeout_returns_504() {
+        let err = AppError::GatewayTimeout("Upstream timed out".into());
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], CONSTANT_GATEWAY_TIMEOUT_CODE);
+        assert_eq!(json["message"], "Upstream timed out");
+    }
+
+    #[tokio::test]
+    async fn test_redis_error_returns_503_with_retry_after_and_redacts_credentials() {
+        let redis_err = redis::RedisError::from((
+            redis::ErrorKind::IoError,
+            "connection refused",
+            "redis://user:supersecret@10.0.0.5:6379/0".to_string(),
+        ));
+        let resp = AppError::Redis(redis_err).into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+            "5"
+        );
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], CONSTANT_TEMPORARILY_UNAVAILABLE_CODE);
+        assert_eq!(json["message"], CONSTANT_TEMPORARILY_UNAVAILABLE_MESSAGE);
+        assert!(!body_str.contains("supersecret"));
+        assert!(!body_str.contains("redis://"));
+    }
+
+    #[tokio::test]
+    async fn test_sqlx_error_returns_503_with_retry_after_and_redacts_details() {
+        let sqlx_err = sqlx::Error::Protocol(
+            "postgres://admin:db_secret_pass@db.internal:5432/catbird connection lost".into(),
+        );
+        let resp = AppError::Sqlx(sqlx_err).into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+            "5"
+        );
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], CONSTANT_TEMPORARILY_UNAVAILABLE_CODE);
+        assert_eq!(json["message"], CONSTANT_TEMPORARILY_UNAVAILABLE_MESSAGE);
+        assert!(!body_str.contains("db_secret_pass"));
+        assert!(!body_str.contains("postgres://"));
+    }
+
+    #[tokio::test]
+    async fn test_http_client_timeout_returns_504_and_transport_returns_502() {
+        // Bind a local listener that accepts connections and never responds to trigger a reqwest timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let timeout_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let timeout_err = timeout_client
+            .get(format!("http://{addr}/slow"))
+            .send()
+            .await
+            .expect_err("request should time out");
+        assert!(timeout_err.is_timeout());
+
+        let timeout_resp = AppError::HttpClient(timeout_err).into_response();
+        assert_eq!(timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let timeout_body = axum::body::to_bytes(timeout_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let timeout_json: serde_json::Value = serde_json::from_slice(&timeout_body).unwrap();
+        assert_eq!(timeout_json["error"], CONSTANT_GATEWAY_TIMEOUT_CODE);
+        assert_eq!(timeout_json["message"], CONSTANT_GATEWAY_TIMEOUT_MESSAGE);
+        server_task.abort();
+
+        // Bind and immediately drop a listener so connecting to that port fails with a non-timeout transport error.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let connect_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let connect_err = connect_client
+            .get(format!("http://{closed_addr}/refused"))
+            .send()
+            .await
+            .expect_err("request should fail to connect");
+        assert!(!connect_err.is_timeout());
+
+        let connect_resp = AppError::HttpClient(connect_err).into_response();
+        assert_eq!(connect_resp.status(), StatusCode::BAD_GATEWAY);
+        let connect_body = axum::body::to_bytes(connect_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let connect_json: serde_json::Value = serde_json::from_slice(&connect_body).unwrap();
+        assert_eq!(connect_json["error"], CONSTANT_UPSTREAM_UNAVAILABLE_CODE);
+        assert_eq!(
+            connect_json["message"],
+            CONSTANT_UPSTREAM_UNAVAILABLE_MESSAGE
+        );
     }
 }

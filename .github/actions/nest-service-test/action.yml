@@ -1,0 +1,160 @@
+name: Run nest service tests
+description: Clone pinned Petrel siblings, verify provenance, lint with Clippy, and run tests for a nest service.
+
+inputs:
+  service:
+    description: Service to test (catbird or circle-appview)
+    required: true
+  catbird-intel-read-token:
+    description: Optional read token for private joshlacal/catbird-intel end-to-end tests
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Clone pinned Petrel siblings
+      shell: bash
+      run: |
+        set -euo pipefail
+        conf=nest/scripts/canonical-sibling-provenance.conf
+        petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+        overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+        git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+        git -C Petrel checkout --detach "$petrel"
+        git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+        git -C PetrelCatbird checkout --detach "$overlay"
+
+    # The gateway's intel proxy end-to-end test starts a real catbird-intel
+    # Bun server from ../../catbird-intel when the private sibling checkout is
+    # available. catbird-intel is private on GitHub, so public CI clones it
+    # only when CATBIRD_INTEL_READ_TOKEN is configured.
+    - name: Check catbird-intel access token
+      id: intel-token
+      if: inputs.service == 'catbird'
+      shell: bash
+      env:
+        CATBIRD_INTEL_READ_TOKEN: ${{ inputs.catbird-intel-read-token }}
+      run: |
+        if [ -n "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
+          echo "available=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "available=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Clone catbird-intel for the intel proxy end-to-end test
+      if: inputs.service == 'catbird' && steps.intel-token.outputs.available == 'true'
+      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        repository: joshlacal/catbird-intel
+        ref: 47578035b589080e88cd5435caf9da68ebd0323c # claude/live-onboarding-20261122
+        path: catbird-intel
+        token: ${{ inputs.catbird-intel-read-token }}
+        fetch-depth: 1
+        persist-credentials: false
+
+    - name: Setup Bun
+      if: inputs.service == 'catbird' && steps.intel-token.outputs.available == 'true'
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: "1.4.3"
+
+    - name: Install catbird-intel dependencies
+      if: inputs.service == 'catbird' && steps.intel-token.outputs.available == 'true'
+      shell: bash
+      working-directory: catbird-intel
+      run: bun install --frozen-lockfile
+
+    - name: Audit catbird-intel dependencies
+      if: inputs.service == 'catbird' && steps.intel-token.outputs.available == 'true'
+      shell: bash
+      working-directory: catbird-intel
+      run: bun audit --audit-level=critical
+
+    # Ubuntu's redis-server serves the default config's Redis on 6379, and
+    # the OAuth upgrade tests start their own isolated instances from the
+    # same binary instead of pulling a Redis container.
+    - name: Install Redis
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y redis-server
+        redis-cli -p 6379 ping
+
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+      with:
+        toolchain: 1.97.1
+        components: clippy
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+      with:
+        workspaces: nest/${{ inputs.service }}
+
+    - name: Fetch locked dependencies
+      shell: bash
+      working-directory: nest/${{ inputs.service }}
+      run: cargo fetch --locked
+
+    - name: Verify sibling provenance
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+      run: nest/scripts/check-canonical-sibling-provenance.sh "$SERVICE"
+
+    - name: Install Rust audit tools
+      uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+      with:
+        tool: cargo-audit,cargo-deny
+
+    - name: Audit Rust dependencies (cargo audit)
+      shell: bash
+      working-directory: nest/${{ inputs.service }}
+      run: cargo audit
+
+    - name: Check Rust dependency policy (cargo deny)
+      shell: bash
+      working-directory: nest/${{ inputs.service }}
+      run: cargo deny --config ../deny.toml check advisories sources
+
+    - name: Clippy
+      shell: bash
+      working-directory: nest/${{ inputs.service }}
+      run: cargo clippy --locked --all-targets -- -D warnings
+
+    - name: Test environment
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+      run: |
+        if [ "$SERVICE" = "catbird" ]; then
+          # The lite-push and request-push tests need explicit disposable stores
+          # on non-default ports.
+          {
+            echo "LITE_PUSH_DISPOSABLE=1"
+            echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres"
+            echo "REDIS_URL=redis://127.0.0.1:6390"
+            echo "CATBIRD_REQUEST_PUSH_TEST_DB=postgres://postgres@127.0.0.1:5440/postgres"
+          } >> "$GITHUB_ENV"
+        else
+          # sqlx::test databases and a throwaway session key for the AppView config.
+          echo "DATABASE_URL=postgres://postgres@127.0.0.1:5440/postgres" >> "$GITHUB_ENV"
+          key=$(openssl rand -hex 32)
+          echo "::add-mask::$key"
+          echo "SESSION_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+        fi
+
+    - name: Test
+      shell: bash
+      working-directory: nest/${{ inputs.service }}
+      run: cargo test --locked --no-fail-fast
+
+    # The database-backed set AGENTS.md lists, against disposable Postgres and
+    # Redis. Other ignored tests need a paired mls-ds process or a dedicated
+    # environment and run from mls-ds/e2e-tests.
+    - name: Test against disposable Postgres and Redis
+      if: inputs.service == 'catbird'
+      shell: bash
+      working-directory: nest/catbird
+      run: cargo test --locked --test push_session_signout -- --include-ignored
