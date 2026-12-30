@@ -504,6 +504,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_profiles_oversized_chunked_response_preserves_single_flight_cache_and_fallback() {
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_clone = req_count.clone();
+        let bytes_streamed = Arc::new(AtomicUsize::new(0));
+        let bytes_streamed_clone = bytes_streamed.clone();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_clone = gate.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_clone = started.clone();
+
+        // Stream 8 MiB in 32 KiB chunks with no Content-Length header.
+        let total_chunks = 256usize;
+        let chunk_size = 32 * 1024usize;
+        let app = Router::new().route(
+            "/xrpc/app.bsky.actor.getProfiles",
+            get(move || {
+                let reqs = req_count_clone.clone();
+                let counter = bytes_streamed_clone.clone();
+                let gate = gate_clone.clone();
+                let started = started_clone.clone();
+                async move {
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    gate.notified().await;
+                    let stream = futures_util::stream::unfold(0usize, move |sent| {
+                        let counter = counter.clone();
+                        async move {
+                            if sent >= total_chunks {
+                                return None;
+                            }
+                            let chunk = bytes::Bytes::from(vec![b'a'; chunk_size]);
+                            counter.fetch_add(chunk.len(), Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            Some((Ok::<_, std::io::Error>(chunk), sent + 1))
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Body::from_stream(stream),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let hydrator = ProfileHydrator::new(format!("http://{addr}"), reqwest::Client::new());
+        let h1 = hydrator.clone();
+        let h2 = hydrator.clone();
+
+        let t1 = tokio::spawn(async move {
+            h1.get_profiles(&["did:plc:oversized-1", "did:plc:oversized-2"])
+                .await
+        });
+        started.notified().await;
+
+        let t2 = tokio::spawn(async move {
+            h2.get_profiles(&["did:plc:oversized-1", "did:plc:oversized-2"])
+                .await
+        });
+        tokio::task::yield_now().await;
+        gate.notify_waiters();
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        let r1 = r1.expect("first caller task should complete");
+        let r2 = r2.expect("second caller task should complete");
+
+        for map in [&r1, &r2] {
+            assert_eq!(map.len(), 2);
+            for did in ["did:plc:oversized-1", "did:plc:oversized-2"] {
+                let profile = map
+                    .get(did)
+                    .expect("fallback profile should be present for each DID");
+                assert_eq!(profile.did.as_str(), did);
+                assert_eq!(profile.handle.as_str(), "handle.invalid");
+            }
+        }
+
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            1,
+            "concurrent callers for the same DIDs must coalesce into a single batch request"
+        );
+        let streamed = bytes_streamed.load(Ordering::SeqCst);
+        let full_body_bytes = total_chunks * chunk_size;
+        assert!(
+            streamed < full_body_bytes,
+            "batch hydration should abort oversized chunked response early (streamed {streamed} of {full_body_bytes}, cap={MAX_PROFILE_RESPONSE_BYTES})"
+        );
+        assert_eq!(
+            hydrator.cached_count().await,
+            2,
+            "fallback profiles from oversized batch response should populate the cache"
+        );
+
+        // Subsequent call should be served directly from cache with no additional upstream request.
+        let cached = hydrator
+            .get_profiles(&["did:plc:oversized-1", "did:plc:oversized-2"])
+            .await;
+        assert_eq!(cached.len(), 2);
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            1,
+            "cached fallback profiles must avoid another upstream request"
+        );
+    }
+
+    #[tokio::test]
     async fn get_profile_enforces_capacity_eviction_and_ttl_pruning() {
         let app = Router::new().route(
             "/xrpc/app.bsky.actor.getProfiles",
