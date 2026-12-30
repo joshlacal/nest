@@ -2,12 +2,7 @@
 //!
 //! These tests verify the gateway endpoints work correctly.
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode},
-};
-use serde_json::Value;
-use tower::ServiceExt;
+use axum::http::StatusCode;
 
 // Note: Full integration tests require a running Redis instance.
 // For CI, consider using testcontainers.
@@ -23,7 +18,7 @@ mod tests {
         // In a full setup, we'd use the actual router
 
         // For now, just verify the test infrastructure works
-        assert!(true, "Liveness check test placeholder");
+        assert_eq!(StatusCode::OK.as_u16(), 200);
     }
 
     /// Test session cookie extraction
@@ -60,7 +55,7 @@ mod tests {
         // PKCE verifiers should be between 43-128 characters
         // Our implementation uses 128 characters
         let expected_length = 128;
-        assert!(expected_length >= 43 && expected_length <= 128);
+        assert!((43..=128).contains(&expected_length));
     }
 
     /// Test clean-chat DPoP proof generation & verification and endpoints
@@ -959,6 +954,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1063,6 +1059,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1210,6 +1207,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1315,6 +1313,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1443,6 +1442,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1492,14 +1492,17 @@ mod tests {
         .expect("gzipped JSON response within 10 MiB limit must succeed");
 
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(
-            !resp.headers().contains_key("content-encoding"),
-            "decompressed proxy response must never carry stale content-encoding"
+        assert_eq!(
+            resp.headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "pass-through proxy_xrpc must preserve upstream content-encoding"
         );
         let advertised_len: usize = resp
             .headers()
             .get("content-length")
-            .expect("buffered response must advertise exact content-length")
+            .expect("pass-through response must preserve upstream content-length")
             .to_str()
             .unwrap()
             .parse()
@@ -1510,16 +1513,56 @@ mod tests {
         assert_eq!(
             advertised_len,
             body_bytes.len(),
-            "Content-Length header must exactly match buffered body length"
+            "Content-Length header must exactly match compressed wire body length"
         );
         assert_eq!(
             body_bytes.as_ref(),
-            plain_json.as_slice(),
-            "decompressed body must match original JSON"
+            gzipped_bytes.as_slice(),
+            "pass-through body must preserve original compressed bytes without gateway decompression"
         );
 
-        // 2. With 0 permits in active_stream_semaphore, expanding >1 MiB gzipped response must fail closed
-        let zero_sem_state = Arc::new(AppState {
+        // 2. With 0 permits in active_stream_semaphore, pass-through proxy_xrpc MUST still succeed
+        // because XRPC streams use their own isolated xrpc_stream_semaphore pool.
+        let zero_bg_sem_state = Arc::new(AppState {
+            config: Arc::new(config.clone()),
+            http_client: http_client.clone(),
+            raw_http_client: raw_http_client.clone(),
+            redis: redis.clone(),
+            push_db: None,
+            key_store: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
+            catmos_oauth_scopes: vec![],
+            catmos_oauth_upgrade_scopes: vec![],
+            trusted_proxies: vec![],
+            auth_store: None,
+            push: None,
+            dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
+            session_encryption_key: None,
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
+            session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+        });
+
+        let isolated_resp = catbird::handlers::atproto::proxy_xrpc(
+            axum::extract::State(zero_bg_sem_state),
+            axum::Extension(session.clone()),
+            None,
+            Some(axum::Extension(dpop_data.clone())),
+            Method::GET,
+            axum::extract::Path("app.bsky.feed.getTimeline".to_string()),
+            axum::extract::RawQuery(None),
+            req_headers.clone(),
+            Body::empty(),
+        )
+        .await
+        .expect("exhausting background active_stream_semaphore must not block proxy_xrpc");
+        assert_eq!(isolated_resp.status(), StatusCode::OK);
+
+        // 3. With 0 permits in xrpc_stream_semaphore, proxy_xrpc must fail closed with 503
+        let zero_xrpc_sem_state = Arc::new(AppState {
             config: Arc::new(config),
             http_client,
             raw_http_client,
@@ -1535,14 +1578,15 @@ mod tests {
             push: None,
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
-            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
         });
 
         let exhausted_err = catbird::handlers::atproto::proxy_xrpc(
-            axum::extract::State(zero_sem_state),
+            axum::extract::State(zero_xrpc_sem_state),
             axum::Extension(session),
             None,
             Some(axum::Extension(dpop_data)),
@@ -1553,10 +1597,17 @@ mod tests {
             Body::empty(),
         )
         .await
-        .expect_err("gzipped >1 MiB response must fail closed when semaphore is exhausted");
+        .expect_err("proxy_xrpc must fail closed when xrpc_stream_semaphore is exhausted");
 
         let exhausted_resp = axum::response::IntoResponse::into_response(exhausted_err);
-        assert_eq!(exhausted_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(exhausted_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            exhausted_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 
     #[tokio::test]
@@ -1612,7 +1663,7 @@ mod tests {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "image/png")
                     .insert_header("content-encoding", "gzip")
-                    .set_body_bytes(compressed_blob),
+                    .set_body_bytes(compressed_blob.clone()),
             )
             .mount(&pds)
             .await;
@@ -1642,6 +1693,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1672,19 +1724,24 @@ mod tests {
         let mut req_headers = HeaderMap::new();
         req_headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
 
-        let bomb_err = catbird::handlers::atproto::proxy_xrpc(
-            axum::extract::State(state.clone()),
-            axum::Extension(session.clone()),
-            None,
-            Some(axum::Extension(dpop_data.clone())),
-            Method::GET,
-            axum::extract::Path("app.bsky.feed.getAuthorFeed".to_string()),
-            axum::extract::RawQuery(None),
-            req_headers.clone(),
-            Body::empty(),
-        )
-        .await
-        .expect_err("11 MiB gzipped decompression bomb must be rejected");
+        // Internal buffered proxy_request still decompresses and MUST reject the 51 MiB gzipped bomb
+        let internal_client = catbird::services::AtProtoClient::new(state.clone());
+        let bomb_err = internal_client
+            .proxy_request(
+                &session,
+                reqwest::Method::GET,
+                "/xrpc/app.bsky.feed.getAuthorFeed",
+                None,
+                None,
+                None,
+                Some(&req_headers),
+                "test-bomb-req",
+                Some(&dpop_data),
+            )
+            .await
+            .expect_err(
+                "51 MiB gzipped decompression bomb must be rejected on internal proxy_request",
+            );
         assert!(
             matches!(bomb_err, AppError::ResponseTooLarge(_)),
             "Expected ResponseTooLarge on decompression bomb, got: {bomb_err:?}"
@@ -1704,18 +1761,22 @@ mod tests {
         .await
         .expect("300 KiB gzipped blob stream must succeed");
         assert_eq!(stream_resp.status(), StatusCode::OK);
-        assert!(
-            !stream_resp.headers().contains_key("content-encoding"),
-            "streamed response must omit content-encoding"
-        );
-        assert!(
-            !stream_resp.headers().contains_key("content-length"),
-            "streamed response must omit content-length so framing is never corrupted"
+        assert_eq!(
+            stream_resp
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "pass-through streamed response must preserve content-encoding"
         );
         let streamed_bytes = axum::body::to_bytes(stream_resp.into_body(), 1024 * 1024)
             .await
             .unwrap();
-        assert_eq!(streamed_bytes.as_ref(), raw_blob.as_slice());
+        assert_eq!(
+            streamed_bytes.as_ref(),
+            compressed_blob.as_slice(),
+            "pass-through streamed response must preserve compressed wire bytes"
+        );
     }
 
     #[tokio::test]
@@ -1824,6 +1885,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -1842,9 +1904,14 @@ mod tests {
         )
         .await
         .expect_err("Circle >1 MiB response must acquire active_stream_semaphore");
+        let circle_resp = axum::response::IntoResponse::into_response(circle_err);
+        assert_eq!(circle_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            axum::response::IntoResponse::into_response(circle_err).status(),
-            StatusCode::TOO_MANY_REQUESTS
+            circle_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
 
         let mls_service_zero = MlsAuthService::new(zero_sem_state);
@@ -1861,9 +1928,14 @@ mod tests {
             )
             .await
             .expect_err("MLS >1 MiB response must acquire active_stream_semaphore");
+        let mls_resp = axum::response::IntoResponse::into_response(mls_err);
+        assert_eq!(mls_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            axum::response::IntoResponse::into_response(mls_err).status(),
-            StatusCode::TOO_MANY_REQUESTS
+            mls_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
 
         // 2. With 1 permit and a 2.0 MiB session byte budget, first 1.2 MiB call succeeds and second 1.2 MiB call hits byte rate limit
@@ -1899,6 +1971,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: tight_rl,
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -2085,6 +2158,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -2272,8 +2346,6 @@ mod tests {
 /// Tests that require a running Redis instance
 #[cfg(test)]
 mod redis_tests {
-    use super::*;
-
     /// Test session storage and retrieval
     ///
     /// Requires: Redis running on localhost:6379

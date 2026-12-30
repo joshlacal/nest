@@ -69,9 +69,7 @@ impl From<ActivityHydrationError> for crate::error::AppError {
     fn from(err: ActivityHydrationError) -> Self {
         match err {
             ActivityHydrationError::ConcurrencyExhausted => {
-                crate::error::AppError::ServiceUnavailable(
-                    "Active stream concurrency limit reached. Please retry.".to_string(),
-                )
+                crate::services::stream_permit::stream_concurrency_exhausted_error()
             }
             ActivityHydrationError::RateLimitExceeded { retry_after } => {
                 crate::error::AppError::RateLimitExceeded { retry_after }
@@ -244,6 +242,10 @@ impl PushSubscriptions {
     /// Paginate activity subscriptions directly in SQL with a stable keyset cursor on `subject_did`
     /// before hydrating only returned subjects.
     /// Returns (hydrated_profiles_json, next_cursor).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pagination helper threads HTTP client, cursor, concurrency semaphore, and rate-limit context"
+    )]
     pub async fn list_paginated_profiles(
         &self,
         http_client: &reqwest::Client,
@@ -267,6 +269,10 @@ impl PushSubscriptions {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Endpoint-parameterized variant of list_paginated_profiles for testing"
+    )]
     pub async fn list_paginated_profiles_with_endpoint(
         &self,
         http_client: &reqwest::Client,
@@ -348,9 +354,11 @@ impl PushSubscriptions {
         // Acquire stream-admission permit before issuing any upstream HTTP request and hold across entire hydration
         let _permit = match semaphore.as_ref() {
             Some(sem) => Some(
-                sem.clone()
-                    .try_acquire_owned()
-                    .map_err(|_| ActivityHydrationError::ConcurrencyExhausted)?,
+                crate::services::stream_permit::try_acquire_stream_permit(
+                    sem,
+                    "activity_hydration",
+                )
+                .map_err(|_| ActivityHydrationError::ConcurrencyExhausted)?,
             ),
             None => None,
         };
@@ -1329,6 +1337,12 @@ mod tests {
         let err: crate::error::AppError = ActivityHydrationError::ConcurrencyExhausted.into();
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
 
         let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await

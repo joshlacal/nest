@@ -247,7 +247,7 @@ pub async fn list_activity_subscriptions(
     }
 
     let cursor = query.cursor.as_deref();
-    let limit = query.limit.unwrap_or(50) as usize;
+    let limit = query.limit.unwrap_or(50);
 
     let (subscriptions, next_cursor) = push
         .subscriptions
