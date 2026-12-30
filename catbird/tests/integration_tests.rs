@@ -1561,7 +1561,7 @@ mod tests {
         .expect("exhausting background active_stream_semaphore must not block proxy_xrpc");
         assert_eq!(isolated_resp.status(), StatusCode::OK);
 
-        // 3. With 0 permits in xrpc_stream_semaphore, proxy_xrpc must fail closed with 429
+        // 3. With 0 permits in xrpc_stream_semaphore, proxy_xrpc must fail closed with 503
         let zero_xrpc_sem_state = Arc::new(AppState {
             config: Arc::new(config),
             http_client,
@@ -1600,7 +1600,14 @@ mod tests {
         .expect_err("proxy_xrpc must fail closed when xrpc_stream_semaphore is exhausted");
 
         let exhausted_resp = axum::response::IntoResponse::into_response(exhausted_err);
-        assert_eq!(exhausted_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(exhausted_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            exhausted_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 
     #[tokio::test]
@@ -1897,9 +1904,14 @@ mod tests {
         )
         .await
         .expect_err("Circle >1 MiB response must acquire active_stream_semaphore");
+        let circle_resp = axum::response::IntoResponse::into_response(circle_err);
+        assert_eq!(circle_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            axum::response::IntoResponse::into_response(circle_err).status(),
-            StatusCode::TOO_MANY_REQUESTS
+            circle_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
 
         let mls_service_zero = MlsAuthService::new(zero_sem_state);
@@ -1916,9 +1928,14 @@ mod tests {
             )
             .await
             .expect_err("MLS >1 MiB response must acquire active_stream_semaphore");
+        let mls_resp = axum::response::IntoResponse::into_response(mls_err);
+        assert_eq!(mls_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            axum::response::IntoResponse::into_response(mls_err).status(),
-            StatusCode::TOO_MANY_REQUESTS
+            mls_resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
 
         // 2. With 1 permit and a 2.0 MiB session byte budget, first 1.2 MiB call succeeds and second 1.2 MiB call hits byte rate limit

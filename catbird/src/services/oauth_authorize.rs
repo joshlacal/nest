@@ -194,9 +194,7 @@ pub async fn start_auth_with_raw_scopes(
 ) -> Result<String> {
     start_auth_with_raw_scopes_checked(client, identifier, scopes, raw, route, redirect)
         .await
-        .map_err(|err| match err {
-            OAuthStartError::InvalidScope(e) | OAuthStartError::Other(e) => e,
-        })
+        .map_err(OAuthStartError::into_anyhow)
 }
 
 pub async fn start_auth_with_raw_scopes_checked(
