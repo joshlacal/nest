@@ -1,48 +1,14 @@
-# Pre-existing advisory baseline verified against the provenance-pinned Cargo.lock.
-# Any new vulnerability not listed here fails `cargo audit` in CI.
+# Non-shipping transitive dependency advisories verified against the production dependency graph (`cargo tree -e normal`).
 [advisories]
 ignore = [
-    # hickory-proto 0.25.2 / hickory-resolver 0.25.2: pulled exclusively via dev-dependency testcontainers 0.18.0 -> reqwest 0.12.28 (no 0.25.x fix exists).
-    # The production resolver is hickory-proto 0.26.x, which carries the fixes for these advisories.
+    # hickory-proto 0.25.2: pulled exclusively via dev-dependency testcontainers 0.18.0 -> reqwest 0.12.28 (no 0.25.x fix exists).
+    # The production resolver is hickory-proto 0.26.3, which carries the fixes for these four and for RUSTSEC-2026-0488.
     # If the production copy ever drops below 0.26.2 these ignores would hide it: check `cargo tree -e normal -i hickory-proto` before touching that pin.
-    "RUSTSEC-2026-0118",
-    "RUSTSEC-2026-0119",
     "RUSTSEC-2026-0487",
     "RUSTSEC-2026-0489",
     "RUSTSEC-2026-0490",
     "RUSTSEC-2026-0491",
-    "RUSTSEC-2026-0504",
-    "RUSTSEC-2026-0505",
-    "RUSTSEC-2026-0511",
-    "RUSTSEC-2026-0512",
-    "RUSTSEC-2026-0514",
-    "RUSTSEC-2026-0530",
-    "RUSTSEC-2026-0531",
-    "RUSTSEC-2026-0532",
-    "RUSTSEC-2026-0549",
-    "RUSTSEC-2026-0550",
-    "RUSTSEC-2026-0551",
     # libsqlite3-sys 0.30.1: in Cargo.lock only, through sqlx's SQLite driver, which nest never enables (PostgreSQL only).
     # `cargo tree --target all -e all -i libsqlite3-sys` is empty.
     "RUSTSEC-2026-0459",
-    # quinn-udp 0.5.15: in Cargo.lock only, not in active dependency graph.
-    "RUSTSEC-2026-0538",
-    # rsa 0.9.10: transitive via jose-jwk 0.1.2 / catbird (fix requires breaking upgrade to rsa 0.10.0).
-    "RUSTSEC-2023-0071",
-    # crypto-bigint 0.5.5: transitive via elliptic-curve 0.13.8 (fix requires breaking upgrade to 0.7.6).
-    "RUSTSEC-2026-0387",
-    # rustls 0.22.4 / rustls-webpki 0.102.8: transitive via a2 0.10.0 and dev-dep testcontainers 0.18.0 -> bollard 0.16.1 (fix requires 0.23 / 0.103).
-    "RUSTSEC-2026-0049",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
-    "RUSTSEC-2026-0346",
-    "RUSTSEC-2026-0349",
-    "RUSTSEC-2026-0382",
-    # Pre-existing patchable advisories in provenance-pinned Cargo.lock (CATBIRD_LOCK_SHA256); tracked for follow-up lockfile refresh.
-    "RUSTSEC-2026-0592", # url 2.5.8 -> >=2.5.9
-    "RUSTSEC-2026-0594", # cookie 0.18.2 -> >=0.18.3
-    "RUSTSEC-2026-0649", # serde_json 1.0.151 -> >=1.0.157
-    "RUSTSEC-2026-0650", # serde_json 1.0.151 -> >=1.0.157
-    "RUSTSEC-2026-0659", # serde_json 1.0.151 -> >=1.0.156
 ]

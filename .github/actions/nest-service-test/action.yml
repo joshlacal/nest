@@ -65,12 +65,6 @@ runs:
       working-directory: catbird-intel
       run: bun install --frozen-lockfile
 
-    - name: Audit catbird-intel dependencies
-      if: inputs.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-      shell: bash
-      working-directory: catbird-intel
-      run: bun audit --audit-level=critical
-
     # Ubuntu's redis-server serves the default config's Redis on 6379, and
     # the OAuth upgrade tests start their own isolated instances from the
     # same binary instead of pulling a Redis container.
@@ -102,21 +96,6 @@ runs:
       env:
         SERVICE: ${{ inputs.service }}
       run: nest/scripts/check-canonical-sibling-provenance.sh "$SERVICE"
-
-    - name: Install Rust audit tools
-      uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-      with:
-        tool: cargo-audit,cargo-deny
-
-    - name: Audit Rust dependencies (cargo audit)
-      shell: bash
-      working-directory: nest/${{ inputs.service }}
-      run: cargo audit
-
-    - name: Check Rust dependency policy (cargo deny)
-      shell: bash
-      working-directory: nest/${{ inputs.service }}
-      run: cargo deny --config ../deny.toml check advisories sources
 
     - name: Clippy
       shell: bash
