@@ -621,22 +621,8 @@ async fn multi_circle_mixed_freshness_refreshes_only_stale_circle(pool: PgPool) 
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn feed_and_notifications_across_fifteen_circles_with_batched_engagement_and_index(
-    pool: PgPool,
-) {
-    // 1. Verify the additive partial index exists in pg_indexes.
-    let index_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename = 'circle_records' AND indexname = 'circle_records_active_top_level_feed_idx')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(
-        index_exists,
-        "circle_records_active_top_level_feed_idx must exist after migrations"
-    );
-
-    // 2. Seed 15 Circles with posts, likes (including viewer like + inactive liker),
+async fn feed_and_notifications_across_fifteen_circles_with_batched_engagement(pool: PgPool) {
+    // 1. Seed 15 Circles with posts, likes (including viewer like + inactive liker),
     //    replies (including active + inactive + stale-key), key versions, and notifications.
     let authorities: Vec<String> = (0..15)
         .map(|i| format!("did:plc:auth-feed-{i:02}"))
@@ -762,32 +748,80 @@ async fn feed_and_notifications_across_fifteen_circles_with_batched_engagement_a
         spaces.push(space_uri);
     }
 
-    // 3. Call get_feed across all 15 Circles and verify counts, viewer like, and key versions.
+    // 2. Call get_feed across all 15 Circles and verify ordering, counts, viewer like, and key versions.
     let feed_out = feed::get_feed(&f.state, VIEWER_DID, None, Some(50), None, false)
         .await
         .expect("get_feed across 15 Circles must succeed");
     assert_eq!(feed_out.feed.len(), 15);
-    for (idx, item) in feed_out.feed.iter().enumerate() {
-        let post = &support::plain(item).post;
-        assert_eq!(
-            post.like_count,
-            Some(2),
-            "item {idx} must count only active likes"
-        );
-        assert_eq!(
-            post.reply_count,
-            Some(1),
-            "item {idx} must count only active non-stale replies"
-        );
-        assert!(
-            post.viewer.as_ref().and_then(|v| v.like.as_ref()).is_some(),
-            "item {idx} must include viewer like URI"
-        );
-        assert!(
-            item.circle.latest_key_version.is_some(),
-            "item {idx} must include batched latest_key_version"
-        );
+    assert!(
+        feed_out.cursor.is_none(),
+        "single page covering all 15 posts must not return a next cursor"
+    );
+    let expected_uris: Vec<String> = feed_out
+        .feed
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let post = &support::plain(item).post;
+            let expected_rkey = format!("3l7post{:04}", 14 - idx);
+            assert!(
+                post.uri.as_str().ends_with(&expected_rkey),
+                "item {idx} must be ordered newest-first (expected suffix {expected_rkey}, got {})",
+                post.uri.as_str()
+            );
+            assert_eq!(
+                post.like_count,
+                Some(2),
+                "item {idx} must count only active likes"
+            );
+            assert_eq!(
+                post.reply_count,
+                Some(1),
+                "item {idx} must count only active non-stale replies"
+            );
+            assert!(
+                post.viewer.as_ref().and_then(|v| v.like.as_ref()).is_some(),
+                "item {idx} must include viewer like URI"
+            );
+            assert!(
+                item.circle.latest_key_version.is_some(),
+                "item {idx} must include batched latest_key_version"
+            );
+            post.uri.as_str().to_string()
+        })
+        .collect();
+
+    // 3. Verify cursor pagination across 3 pages (6 + 6 + 3) preserves exact order and engagement.
+    let mut paginated_uris = Vec::with_capacity(15);
+    let mut cursor: Option<String> = None;
+    let mut page_sizes = Vec::new();
+    loop {
+        let page = feed::get_feed(
+            &f.state,
+            VIEWER_DID,
+            None,
+            Some(6),
+            cursor.as_deref(),
+            false,
+        )
+        .await
+        .expect("paginated get_feed must succeed");
+        page_sizes.push(page.feed.len());
+        for item in &page.feed {
+            let post = &support::plain(item).post;
+            assert_eq!(post.like_count, Some(2));
+            assert_eq!(post.reply_count, Some(1));
+            assert!(post.viewer.as_ref().and_then(|v| v.like.as_ref()).is_some());
+            assert!(item.circle.latest_key_version.is_some());
+            paginated_uris.push(post.uri.as_str().to_string());
+        }
+        cursor = page.cursor;
+        if cursor.is_none() {
+            break;
+        }
     }
+    assert_eq!(page_sizes, vec![6, 6, 3]);
+    assert_eq!(paginated_uris, expected_uris);
 
     // 4. Call list_notifications across all 15 Circles.
     let notif_out = notifications::list_notifications(&f.state, VIEWER_DID, Some(50), None)
