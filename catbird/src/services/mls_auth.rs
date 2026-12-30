@@ -11,7 +11,6 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 #[cfg(test)]
 use chrono::Utc;
-use futures_util::StreamExt;
 use p256::ecdsa::{
     signature::{Signer, Verifier},
     Signature, SigningKey, VerifyingKey,
@@ -167,7 +166,7 @@ pub fn public_p256_jwk_from_verifying_key(vk: &VerifyingKey) -> PublicP256Jwk {
 
 /// Extract PublicP256Jwk from an EC P-256 SigningKey
 pub fn public_p256_jwk_from_signing_key(sk: &SigningKey) -> PublicP256Jwk {
-    public_p256_jwk_from_verifying_key(&sk.verifying_key())
+    public_p256_jwk_from_verifying_key(sk.verifying_key())
 }
 
 /// Calculate RFC 7638 SHA-256 thumbprint (base64url URL_SAFE_NO_PAD) for an EC P-256 JWK
@@ -506,82 +505,16 @@ impl MlsAuthService {
         response: reqwest::Response,
         label: &str,
     ) -> AppResult<(u16, reqwest::header::HeaderMap, bytes::Bytes)> {
-        let status = response.status().as_u16();
-        let mut headers = response.headers().clone();
-
-        let had_content_encoding = headers.remove(reqwest::header::CONTENT_ENCODING).is_some();
-        let content_length = if had_content_encoding {
-            headers.remove(reqwest::header::CONTENT_LENGTH);
-            None
-        } else {
-            headers
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<usize>().ok())
-        };
-
-        if let Some(len) = content_length {
-            if len > MAX_RESPONSE_SIZE {
-                return Err(AppError::ResponseTooLarge(format!(
-                    "{label} response size {len} bytes exceeds maximum allowed {MAX_RESPONSE_SIZE} bytes"
-                )));
-            }
-        }
-
-        let mut held_permit = if content_length.is_none()
-            || had_content_encoding
-            || content_length.is_some_and(|l| l > super::atproto_client::STREAM_THRESHOLD)
-        {
-            Some(
-                self.state
-                    .active_stream_semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-            )
-        } else {
-            None
-        };
-
-        let session_id_str = session.id.to_string();
-        let mut stream = response.bytes_stream();
-        let mut body_vec = Vec::with_capacity(content_length.unwrap_or(0).min(256 * 1024));
-
-        while let Some(chunk_result) = stream.next().await {
-            let chunk = chunk_result
-                .map_err(|e| AppError::Internal(format!("Failed to read {label} response: {e}")))?;
-            if body_vec.len() + chunk.len() > MAX_RESPONSE_SIZE {
-                return Err(AppError::ResponseTooLarge(format!(
-                    "{label} response exceeded maximum size of {MAX_RESPONSE_SIZE} bytes while reading"
-                )));
-            }
-            if held_permit.is_none()
-                && body_vec.len() + chunk.len() > super::atproto_client::STREAM_THRESHOLD
-            {
-                held_permit = Some(
-                    self.state
-                        .active_stream_semaphore
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-                );
-            }
-            self.state
-                .rate_limit
-                .check_and_record_bytes(&session_id_str, chunk.len() as u64)
-                .await
-                .map_err(|retry_after| AppError::RateLimitExceeded { retry_after })?;
-            body_vec.extend_from_slice(&chunk);
-        }
-
-        if had_content_encoding || headers.contains_key(reqwest::header::CONTENT_LENGTH) {
-            headers.insert(
-                reqwest::header::CONTENT_LENGTH,
-                reqwest::header::HeaderValue::from(body_vec.len()),
-            );
-        }
-
-        Ok((status, headers, bytes::Bytes::from(body_vec)))
+        let session_id = session.id.to_string();
+        super::proxy_response::read_bounded_response(
+            response,
+            MAX_RESPONSE_SIZE,
+            &self.state.active_stream_semaphore,
+            &self.state.rate_limit,
+            Some(&session_id),
+            format!("{label} response exceeded maximum size of {MAX_RESPONSE_SIZE} bytes"),
+        )
+        .await
     }
 
     /// Make a clean-chat authenticated request (Authorization: Bearer <token>)
@@ -1509,6 +1442,7 @@ mod tests {
             dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
             session_encryption_key: None,
             active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
             rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
             session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             session_index_readiness: Arc::new(tokio::sync::Notify::new()),

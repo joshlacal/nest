@@ -9,7 +9,7 @@
 //!   session_migrate verify --source redis://old:6379 --target redis://new:6379
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use redis::AsyncCommands;
@@ -296,7 +296,7 @@ fn now_iso() -> String {
 
 async fn run_export(
     redis_url: &str,
-    output: &PathBuf,
+    output: &Path,
     prefix: &str,
     batch_size: usize,
     dry_run: bool,
