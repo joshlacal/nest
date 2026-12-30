@@ -226,11 +226,12 @@ pub async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-/// Resolve a session using the single-RTT Redis read fast path with lazy refresh.
+/// Resolve a session using the combined Redis read fast path with lazy refresh.
 ///
-/// 1. Executes one read-only Redis round trip (`lookup_and_get_session`) checking
-///    `upgrade_retired` and `account_erasure`, resolving the DID, and decrypting/verifying
-///    the AES-256-GCM envelope once (with gated sliding-TTL touch).
+/// 1. Executes `lookup_and_get_session`: one read-only Lua script checking
+///    `upgrade_retired` and `account_erasure`, resolving the DID, and fetching the
+///    encrypted envelope; one AES-256-GCM decryption and identity verification; and
+///    the verified sliding-TTL touch (preserving existing session lifetime behavior).
 /// 2. If the access token is fresh and valid (not v1, valid DPoP token, and `expires_at`
 ///    beyond `PROACTIVE_REFRESH_MARGIN_SECS`), bypasses `run_detached` and
 ///    `GatewayOAuth::refreshed` completely.

@@ -81,22 +81,19 @@ pub fn fingerprint_id(key: &[u8; 32], id: &str) -> String {
 
 /// Lua script for atomic session lookup (HMAC keys only, no raw key args):
 /// - Refuses read if retired tombstone or account erasure marker exists (returns nil)
-/// - Returns `{encrypted_session_blob, remaining_ttl_secs}` on hit, or `nil` on miss
+/// - Returns encrypted session blob on hit, or `nil` on miss
 const LUA_GET_SESSION_SCRIPT: &str = r#"
 if redis.call('EXISTS', KEYS[3]) == 1 then return nil end
 if KEYS[6] and redis.call('EXISTS', KEYS[6]) == 1 then return nil end
-local data = redis.call('GET', KEYS[1])
-if not data then return nil end
-local ttl = redis.call('TTL', KEYS[1])
-return {data, ttl}
+return redis.call('GET', KEYS[1])
 "#;
 
 /// Combined single-RTT Lua script for authenticated request fast path:
 /// - Refuses read if retired tombstone exists (returns nil)
 /// - Resolves DID from `session_index:{hmac_fp}`
 /// - Refuses read if account erasure marker exists for the resolved DID (returns nil)
-/// - Fetches encrypted session blob and remaining TTL in one atomic round trip
-/// - Returns `{did, encrypted_session_blob, remaining_ttl_secs}` on hit, or `nil` on miss
+/// - Fetches encrypted session blob in one atomic round trip
+/// - Returns `{did, encrypted_session_blob}` on hit, or `nil` on miss
 const LUA_LOOKUP_AND_GET_SESSION_SCRIPT: &str = r#"
 if redis.call('EXISTS', KEYS[2]) == 1 then return nil end
 local did = redis.call('GET', KEYS[1])
@@ -105,8 +102,7 @@ if redis.call('EXISTS', ARGV[1] .. 'account_erasure:' .. did) == 1 then return n
 local session_key = ARGV[1] .. 'session:' .. did .. '_' .. ARGV[2]
 local data = redis.call('GET', session_key)
 if not data then return nil end
-local ttl = redis.call('TTL', session_key)
-return {did, data, ttl}
+return {did, data}
 "#;
 
 const LUA_READ_SESSION_LOCAL_SCRIPT: &str = r#"
@@ -346,19 +342,12 @@ pub fn session_decrypt_count() -> u64 {
     SESSION_DECRYPT_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Default remaining-TTL threshold (75% of `session_ttl`) below which verified
-/// session reads execute `touch_verified_session_with_keys` to slide expiration.
-pub const fn default_ttl_touch_threshold(session_ttl: u64) -> u64 {
-    session_ttl.saturating_mul(3) / 4
-}
-
 /// Result of a verified single-RTT session lookup and decryption.
 #[derive(Debug, Clone)]
 pub struct VerifiedSessionLookup {
     pub did: Did,
     pub session: ClientSessionData,
     pub oauth_profile: String,
-    pub remaining_ttl: i64,
     pub is_v1: bool,
 }
 
@@ -510,7 +499,6 @@ pub struct RedisAuthStore {
     redis: redis::aio::ConnectionManager,
     key_prefix: String,
     session_ttl: u64,
-    ttl_touch_threshold: u64,
     encryption_key: [u8; 32],
     reconcile_cursor: std::sync::Arc<std::sync::atomic::AtomicU64>,
     oauth_profile: String,
@@ -555,7 +543,6 @@ impl RedisAuthStore {
             redis,
             key_prefix,
             session_ttl,
-            ttl_touch_threshold: default_ttl_touch_threshold(session_ttl),
             encryption_key,
             reconcile_cursor: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             oauth_profile: default_oauth_profile(),
@@ -574,28 +561,10 @@ impl RedisAuthStore {
             redis,
             key_prefix,
             session_ttl,
-            ttl_touch_threshold: default_ttl_touch_threshold(session_ttl),
             encryption_key,
             reconcile_cursor: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             oauth_profile: default_oauth_profile(),
         })
-    }
-
-    /// Override the remaining-TTL threshold (in seconds) below which verified reads
-    /// execute the sliding-TTL touch script.
-    pub fn with_ttl_touch_threshold(mut self, threshold_secs: u64) -> Self {
-        self.ttl_touch_threshold = threshold_secs.min(self.session_ttl);
-        self
-    }
-
-    pub fn ttl_touch_threshold(&self) -> u64 {
-        self.ttl_touch_threshold
-    }
-
-    /// Returns `true` when the remaining TTL on a verified session has fallen at or
-    /// below `self.ttl_touch_threshold` (or has no expiry set) and should be slid.
-    pub fn should_touch_ttl(&self, remaining_ttl: i64) -> bool {
-        remaining_ttl < 0 || (remaining_ttl as u64) <= self.ttl_touch_threshold
     }
 
     /// Return a clone of this store bound to a specific OAuth client profile (e.g. `"catmos"`),
@@ -611,7 +580,6 @@ impl RedisAuthStore {
             redis: self.redis.clone(),
             key_prefix: self.key_prefix.clone(),
             session_ttl: self.session_ttl,
-            ttl_touch_threshold: self.ttl_touch_threshold,
             encryption_key: self.encryption_key,
             reconcile_cursor: self.reconcile_cursor.clone(),
             oauth_profile: normalized,
@@ -813,13 +781,13 @@ impl RedisAuthStore {
         Ok(did)
     }
 
-    /// Single-RTT session lookup, decryption, identity verification, and gated TTL slide.
+    /// Single-RTT session lookup, decryption, identity verification, and sliding-TTL touch.
     ///
     /// Executes one read-only Lua script (`LOOKUP_AND_GET_SESSION_SCRIPT`) that checks
     /// `upgrade_retired` and `account_erasure`, resolves the DID, and returns the encrypted
-    /// session envelope and its remaining TTL. Decrypts and validates the envelope once.
-    /// Only executes `touch_verified_session_with_keys` when `remaining_ttl` falls at or
-    /// below `self.ttl_touch_threshold`.
+    /// session envelope. Decrypts and validates the envelope once, then executes
+    /// `touch_verified_session_with_keys` to preserve the existing sliding-TTL lifetime
+    /// behavior on verified reads while failing closed on concurrent retirement or erasure.
     pub async fn lookup_and_get_session(
         &self,
         session_id: &str,
@@ -829,7 +797,7 @@ impl RedisAuthStore {
         let hashed_retired_key = format!("{}upgrade_retired:{}", self.key_prefix, hmac_fp);
 
         let mut conn = self.redis.clone();
-        let raw: Option<(String, String, i64)> = LOOKUP_AND_GET_SESSION_SCRIPT
+        let raw: Option<(String, String)> = LOOKUP_AND_GET_SESSION_SCRIPT
             .key(&hashed_index_key)
             .key(&hashed_retired_key)
             .arg(&self.key_prefix)
@@ -837,7 +805,7 @@ impl RedisAuthStore {
             .invoke_async(&mut conn)
             .await?;
 
-        let Some((did_str, encrypted, remaining_ttl)) = raw else {
+        let Some((did_str, encrypted)) = raw else {
             return Ok(None);
         };
 
@@ -873,38 +841,34 @@ impl RedisAuthStore {
 
         let oauth_profile = extract_oauth_profile_from_session_json(&json);
 
-        if self.should_touch_ttl(remaining_ttl) {
-            let hashed_fp_index_key = self.session_fp_index_key(session_id);
-            let did_idx_key = self.did_index_key(did.as_str());
-            let erasure_key = self.account_erasure_key(did.as_str());
-            let touched = self
-                .touch_verified_session_with_keys(
-                    did.as_str(),
-                    &hmac_fp,
-                    &hashed_session_key,
-                    &hashed_index_key,
-                    &hashed_retired_key,
-                    &hashed_fp_index_key,
-                    &did_idx_key,
-                    &erasure_key,
-                    &encrypted,
-                )
-                .await
-                .map_err(|e| match e {
-                    SessionStoreError::Other(inner) => {
-                        match inner.downcast::<redis::RedisError>() {
-                            Ok(redis_error) => SessionLookupError::Redis(*redis_error),
-                            Err(other) => SessionLookupError::InvalidEnvelope(other.to_string()),
-                        }
-                    }
-                    SessionStoreError::Serde(err) => {
-                        SessionLookupError::InvalidEnvelope(err.to_string())
-                    }
-                })?;
-            if !touched {
-                SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session_key);
-                return Ok(None);
-            }
+        let hashed_fp_index_key = self.session_fp_index_key(session_id);
+        let did_idx_key = self.did_index_key(did.as_str());
+        let erasure_key = self.account_erasure_key(did.as_str());
+        let touched = self
+            .touch_verified_session_with_keys(
+                did.as_str(),
+                &hmac_fp,
+                &hashed_session_key,
+                &hashed_index_key,
+                &hashed_retired_key,
+                &hashed_fp_index_key,
+                &did_idx_key,
+                &erasure_key,
+                &encrypted,
+            )
+            .await
+            .map_err(|e| match e {
+                SessionStoreError::Other(inner) => match inner.downcast::<redis::RedisError>() {
+                    Ok(redis_error) => SessionLookupError::Redis(*redis_error),
+                    Err(other) => SessionLookupError::InvalidEnvelope(other.to_string()),
+                },
+                SessionStoreError::Serde(err) => {
+                    SessionLookupError::InvalidEnvelope(err.to_string())
+                }
+            })?;
+        if !touched {
+            SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session_key);
+            return Ok(None);
         }
 
         cache_session_oauth_profile(&hashed_session_key, &oauth_profile);
@@ -913,7 +877,6 @@ impl RedisAuthStore {
             did,
             session,
             oauth_profile,
-            remaining_ttl,
             is_v1,
         }))
     }
@@ -1618,7 +1581,7 @@ impl RedisAuthStore {
         let erasure_key = self.account_erasure_key(did.as_str());
 
         let mut conn = self.redis.clone();
-        let data: Option<(String, i64)> = GET_SESSION_SCRIPT
+        let data: Option<String> = GET_SESSION_SCRIPT
             .key(&hashed_session_key)
             .key(&hashed_index_key)
             .key(&hashed_retired_key)
@@ -1633,7 +1596,7 @@ impl RedisAuthStore {
             .await
             .map_err(redis_err)?;
 
-        if let Some((encrypted, remaining_ttl)) = data {
+        if let Some(encrypted) = data {
             SESSION_DECRYPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (json, metadata, is_v1) = open_v2_with_metadata(
                 &self.encryption_key,
@@ -1652,20 +1615,19 @@ impl RedisAuthStore {
                 }
             }
 
-            if self.should_touch_ttl(remaining_ttl)
-                && !self
-                    .touch_verified_session_with_keys(
-                        did.as_str(),
-                        &hmac_fp,
-                        &hashed_session_key,
-                        &hashed_index_key,
-                        &hashed_retired_key,
-                        &hashed_fp_index_key,
-                        &did_idx_key,
-                        &erasure_key,
-                        &encrypted,
-                    )
-                    .await?
+            if !self
+                .touch_verified_session_with_keys(
+                    did.as_str(),
+                    &hmac_fp,
+                    &hashed_session_key,
+                    &hashed_index_key,
+                    &hashed_retired_key,
+                    &hashed_fp_index_key,
+                    &did_idx_key,
+                    &erasure_key,
+                    &encrypted,
+                )
+                .await?
             {
                 SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session_key);
                 return Ok(None);
