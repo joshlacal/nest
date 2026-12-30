@@ -2106,8 +2106,19 @@ pub struct OAuthCallbackQuery {
 
 pub async fn oauth_callback_handler(
     State(state): State<AppState>,
-    Query(query): Query<OAuthCallbackQuery>,
+    query: Result<Query<OAuthCallbackQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Redirect, AppError> {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(_) => {
+            tracing::warn!(
+                error = "invalid_request",
+                "OAuth callback query missing required parameters or malformed"
+            );
+            let err_redirect = format!("{}?error=invalid_request", CALLBACK_DEEP_LINK);
+            return Ok(Redirect::temporary(&err_redirect));
+        }
+    };
     match state
         .oauth_service
         .handle_callback(&query.code, &query.state, &query.iss, &state.http_client)
@@ -4159,6 +4170,279 @@ mod tests {
             !entry.in_flight,
             "StateClaimGuard must release in_flight on mismatched sub rejection"
         );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn handle_callback_succeeds_with_matching_iss_and_sub(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+
+        let expected_iss = mock_server.uri();
+        let user_did = "did:plc:matching-iss-sub-user";
+        let state_str = "matching-iss-sub-state".to_string();
+        let pending = PendingOAuthState {
+            state: state_str.clone(),
+            code_verifier: "verifier-matching-iss-sub".to_string(),
+            user_did: user_did.to_string(),
+            pds_endpoint: expected_iss.clone(),
+            token_endpoint: format!("{expected_iss}/oauth/token"),
+            auth_server_iss: Some(expected_iss.clone()),
+            created_at: Utc::now(),
+            in_flight: false,
+            dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+        };
+        service
+            .pending_states
+            .write()
+            .insert(state_str.clone(), pending);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "matched-access-token",
+                "refresh_token": "matched-refresh-token",
+                "expires_in": 3600,
+                "sub": user_did
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let redirect_url = service
+            .handle_callback("auth-code", &state_str, &expected_iss, &http_client)
+            .await
+            .expect("Callback with matching iss and sub must succeed");
+        assert_eq!(redirect_url, CALLBACK_DEEP_LINK);
+
+        let session = service
+            .get_session(user_did)
+            .await
+            .unwrap()
+            .expect("Session must be persisted when iss and sub match");
+        assert_eq!(session.access_token, "matched-access-token");
+        assert_eq!(session.auth_server_iss, expected_iss);
+        assert!(
+            !service.pending_states.read().contains_key(&state_str),
+            "Pending state must be consumed after successful callback"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn oauth_callback_handler_verifies_success_and_keeps_untrusted_params_out_of_errors(
+        pool: PgPool,
+    ) {
+        use axum::body::to_bytes;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = Arc::new(OAuthService::with_transport(
+            pool.clone(),
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        ));
+        let http_client = reqwest::Client::new();
+        let expected_iss = mock_server.uri();
+        let user_did = "did:plc:callback-handler-user";
+        let state_str = "callback-handler-state".to_string();
+
+        service.pending_states.write().insert(
+            state_str.clone(),
+            PendingOAuthState {
+                state: state_str.clone(),
+                code_verifier: "verifier-callback-handler".to_string(),
+                user_did: user_did.to_string(),
+                pds_endpoint: expected_iss.clone(),
+                token_endpoint: format!("{expected_iss}/oauth/token"),
+                auth_server_iss: Some(expected_iss.clone()),
+                created_at: Utc::now(),
+                in_flight: false,
+                dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            },
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "handler-access-token",
+                "refresh_token": "handler-refresh-token",
+                "expires_in": 3600,
+                "sub": user_did
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let did_resolver = Arc::new(DidResolver::new(
+            "https://plc.directory".into(),
+            http_client.clone(),
+        ));
+        let config = Arc::new(crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 3002,
+            database_url: "postgres://unused".into(),
+            service_did: "did:web:circles.catbird.blue#atproto_circles".into(),
+            plc_directory_url: "https://plc.directory".into(),
+            identity_relay_url: None,
+            public_appview_url: "https://public.api.bsky.app".into(),
+            circle_media_base_url: url::Url::parse("https://media.circles.catbird.blue").unwrap(),
+            appview_base_url: "http://127.0.0.1:3002".into(),
+            oauth_key_id: None,
+            oauth_signing_key_path: None,
+            oauth_signing_key_hex: None,
+            push_key_id: "did:web:circles.catbird.blue#push".into(),
+            push_signing_key_path: None,
+            push_signing_key_hex: None,
+        });
+        let app_state = AppState {
+            config,
+            db: pool.clone(),
+            http_client: http_client.clone(),
+            did_resolver,
+            credential_store: Arc::new(crate::access::CredentialStore::new()),
+            space_client: Arc::new(crate::space_client::SpaceClient::new()),
+            space_locks: Arc::new(crate::access::SpaceLockManager::new()),
+            member_refresh: Default::default(),
+            listing_resume: Default::default(),
+            profile_hydrator: Arc::new(crate::hydration::ProfileHydrator::new(
+                "https://public.api.bsky.app".into(),
+                http_client.clone(),
+            )),
+            oauth_service: service.clone(),
+            push_client: None,
+            story_halves: None,
+        };
+
+        let app = axum::Router::new()
+            .route("/oauth/callback", get(oauth_callback_handler))
+            .with_state(app_state);
+
+        // 1. Missing `iss` query param must redirect with a safe error and never leak untrusted params or extractor text
+        let missing_iss_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?code=untrusted-code-marker&state={state_str}"
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_iss_resp.status(),
+            axum::http::StatusCode::TEMPORARY_REDIRECT
+        );
+        let missing_iss_loc = missing_iss_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("Missing iss rejection must include Location header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let missing_iss_body = String::from_utf8(
+            to_bytes(missing_iss_resp.into_body(), 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_iss_loc,
+            format!("{CALLBACK_DEEP_LINK}?error=invalid_request")
+        );
+        assert!(missing_iss_body.is_empty());
+        assert!(!missing_iss_loc.contains("untrusted-code-marker"));
+        assert!(!missing_iss_loc.contains(&state_str));
+        assert!(!missing_iss_body.contains("missing field"));
+
+        // 2. Mismatched `iss` must redirect to access_denied and keep untrusted iss/code/state out of the response
+        let bad_iss_url = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("code", "untrusted-code-marker")
+            .append_pair("state", &state_str)
+            .append_pair("iss", "https://evil.example/untrusted-iss-marker")
+            .finish();
+        let bad_iss_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/oauth/callback?{bad_iss_url}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_iss_resp.status(),
+            axum::http::StatusCode::TEMPORARY_REDIRECT
+        );
+        let bad_iss_loc = bad_iss_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("Mismatched iss rejection must include Location header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bad_iss_body = String::from_utf8(
+            to_bytes(bad_iss_resp.into_body(), 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            bad_iss_loc,
+            format!("{CALLBACK_DEEP_LINK}?error=access_denied")
+        );
+        assert!(bad_iss_body.is_empty());
+        assert!(!bad_iss_loc.contains("evil.example"));
+        assert!(!bad_iss_loc.contains("untrusted-iss-marker"));
+        assert!(!bad_iss_loc.contains("untrusted-code-marker"));
+        assert!(!bad_iss_loc.contains("AudienceMismatch"));
+
+        // 3. Matching `iss` and matching `sub` succeeds through the HTTP handler
+        let ok_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("code", "valid-auth-code")
+            .append_pair("state", &state_str)
+            .append_pair("iss", &expected_iss)
+            .finish();
+        let ok_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/oauth/callback?{ok_query}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT);
+        let ok_loc = ok_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("Successful callback must include Location header")
+            .to_str()
+            .unwrap();
+        assert_eq!(ok_loc, CALLBACK_DEEP_LINK);
+
+        let session = service
+            .get_session(user_did)
+            .await
+            .unwrap()
+            .expect("Session must be persisted on successful HTTP callback");
+        assert_eq!(session.access_token, "handler-access-token");
+        assert!(!service.pending_states.read().contains_key(&state_str));
     }
 
     #[test]
