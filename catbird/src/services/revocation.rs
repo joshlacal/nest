@@ -25,9 +25,6 @@ pub const REVOKE_JOB_TTL_SECONDS: u64 = 7 * 24 * 3600;
 pub const MAX_REVOKE_ATTEMPTS: u32 = 8;
 const BASE_BACKOFF_SECONDS: u64 = 60;
 const MAX_BACKOFF_SECONDS: u64 = 6 * 3600;
-const RETRY_PASS_INTERVAL_SECONDS: u64 = 300;
-const MAX_JOBS_PER_PASS: usize = 500;
-const CLAIM_TTL_SECONDS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevokeOutcome {
@@ -197,6 +194,7 @@ pub fn revoke_job_key(key_prefix: &str, hmac_fingerprint: &str) -> String {
     format!("{key_prefix}revoke_job:{hmac_fingerprint}")
 }
 
+#[cfg(test)]
 fn revoke_claim_key(key_prefix: &str, job_key: &str) -> String {
     let fp = job_key.rsplit(':').next().unwrap_or_default();
     format!("{key_prefix}revoke_claim:{fp}")
@@ -314,9 +312,9 @@ pub(crate) mod tests {
         .unwrap();
         ClientSessionData {
             account_did: did.clone(),
-            session_id: sid.to_string().into(),
+            session_id: sid.to_string(),
             host_url: url::Url::parse("https://pds.example").unwrap().to_owned(),
-            authserver_url: "https://auth.example".to_string().into(),
+            authserver_url: "https://auth.example".to_string(),
             authserver_token_endpoint: "".into(),
             authserver_revocation_endpoint: None,
             scopes: petrel_oauth_scopes::ScopeSet::parse("atproto").unwrap(),
@@ -326,9 +324,9 @@ pub(crate) mod tests {
                 dpop_host_nonce: "".into(),
             },
             token_set: TokenSet {
-                iss: "https://auth.example".to_string().into(),
+                iss: "https://auth.example".to_string(),
                 sub: did,
-                aud: "https://pds.example".to_string().into(),
+                aud: "https://pds.example".to_string(),
                 scope: Some("atproto".into()),
                 refresh_token: Some("refresh-secret".into()),
                 access_token: "access-secret".into(),

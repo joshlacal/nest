@@ -19,6 +19,7 @@ pub mod oauth_callback_replay;
 pub mod oauth_upgrade;
 pub mod petrel_oauth;
 pub mod petrel_storage;
+pub mod proxy_response;
 pub mod push;
 pub(crate) mod redis_auth_store;
 pub use redis_auth_store::{fingerprint_id, SESSION_INDEX_TTL_SECONDS};
@@ -28,6 +29,7 @@ pub mod service_auth;
 pub mod session_refresh;
 pub mod spaces_probe;
 mod ssrf;
+pub mod stream_permit;
 pub mod trend_previews;
 
 pub use atproto_client::{
@@ -53,6 +55,10 @@ pub use oauth_upgrade::{
     UpgradeStartResult, ALLOWED_UPGRADE_SCOPES, DEFAULT_UPGRADE_CALLBACK_URL,
     UPGRADE_CANDIDATE_TTL_SECONDS, UPGRADE_EXCHANGE_TTL_SECONDS, UPGRADE_FLOW_TTL_SECONDS,
     UPGRADE_RECEIPT_TTL_SECONDS,
+};
+pub use proxy_response::{
+    build_filtered_proxy_response, initial_buffer_capacity, read_bounded_body,
+    read_bounded_response, ALLOWED_PROXY_RESPONSE_HEADERS, INITIAL_BUFFER_CAP,
 };
 pub use push::PushServices;
 pub use redis_auth_store::{ReconciliationOutcome, RedisAuthStore};

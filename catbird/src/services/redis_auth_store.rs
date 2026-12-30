@@ -300,8 +300,6 @@ static UPSERT_SESSION_SCRIPT: std::sync::LazyLock<redis::Script> =
     std::sync::LazyLock::new(|| redis::Script::new(LUA_UPSERT_SESSION_SCRIPT));
 static LOGOUT_RETIRE_SCRIPT: std::sync::LazyLock<redis::Script> =
     std::sync::LazyLock::new(|| redis::Script::new(LUA_LOGOUT_RETIRE_SCRIPT));
-static RESOLVE_FINGERPRINT_SCRIPT: std::sync::LazyLock<redis::Script> =
-    std::sync::LazyLock::new(|| redis::Script::new(LUA_RESOLVE_FINGERPRINT_SCRIPT));
 static INSTALL_FP_INDEX_SCRIPT: std::sync::LazyLock<redis::Script> =
     std::sync::LazyLock::new(|| redis::Script::new(LUA_INSTALL_FP_INDEX_SCRIPT));
 
@@ -1284,10 +1282,7 @@ impl RedisAuthStore {
                 let ttl_v = it.next().unwrap_or(redis::Value::Nil);
                 let get_v = it.next().unwrap_or(redis::Value::Nil);
 
-                let is_retired = match exists_v {
-                    redis::Value::Int(1) => true,
-                    _ => false,
-                };
+                let is_retired = matches!(exists_v, redis::Value::Int(1));
                 if is_retired {
                     skipped += 1;
                     continue;
@@ -1895,11 +1890,11 @@ mod tests {
 
         ClientSessionData {
             account_did: did.clone(),
-            session_id: session_id_str.to_string().into(),
+            session_id: session_id_str.to_string(),
             host_url: url::Url::parse("https://pds.example.com")
                 .unwrap()
                 .to_owned(),
-            authserver_url: "https://pds.example.com".to_string().into(),
+            authserver_url: "https://pds.example.com".to_string(),
             authserver_token_endpoint: "".into(),
             authserver_revocation_endpoint: None,
             scopes: petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic").unwrap(),
@@ -1909,9 +1904,9 @@ mod tests {
                 dpop_host_nonce: "".into(),
             },
             token_set: TokenSet {
-                iss: "https://pds.example.com".to_string().into(),
+                iss: "https://pds.example.com".to_string(),
                 sub: did,
-                aud: "https://pds.example.com".to_string().into(),
+                aud: "https://pds.example.com".to_string(),
                 scope: Some("atproto transition:generic transition:chat.bsky".into()),
                 refresh_token: Some("refresh_123".into()),
                 access_token: "access_123".into(),
@@ -2070,14 +2065,14 @@ mod tests {
         let jwk_key: jose_jwk::Key = serde_json::from_value(jwk_json).unwrap();
 
         AuthRequestData {
-            state: state_str.to_string().into(),
-            authserver_url: "https://pds.example.com".to_string().into(),
+            state: state_str.to_string(),
+            authserver_url: "https://pds.example.com".to_string(),
             account_did: Some(Did::parse("did:plc:ragtjsm2j2vknq6z").unwrap()),
             scopes: petrel_oauth_scopes::ScopeSet::parse("atproto transition:generic").unwrap(),
-            request_uri: "urn:ietf:params:oauth:request_uri:123".to_string().into(),
-            authserver_token_endpoint: "https://pds.example.com/oauth/token".to_string().into(),
+            request_uri: "urn:ietf:params:oauth:request_uri:123".to_string(),
+            authserver_token_endpoint: "https://pds.example.com/oauth/token".to_string(),
             authserver_revocation_endpoint: None,
-            pkce_verifier: "pkce_verifier_1234567890".to_string().into(),
+            pkce_verifier: "pkce_verifier_1234567890".to_string(),
             dpop_data: DpopReqData {
                 dpop_key: jwk_key,
                 dpop_authserver_nonce: None,

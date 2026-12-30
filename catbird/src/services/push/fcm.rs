@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rsa::{
     pkcs1v15::SigningKey,
@@ -15,11 +15,40 @@ use tokio::sync::Mutex;
 
 use crate::config::FcmConfig;
 
-use super::{apns::ApnsNotification, types::RegistrationRow};
+use super::{
+    apns::{
+        json_escaped_len, safe_fallback_body, truncate_body_preserving_quotes,
+        truncate_to_json_bytes, ApnsNotification, CORE_DATA_KEYS, ELLIPSIS_JSON_BYTES,
+        MIN_BODY_JSON_BYTES, MIN_LABEL_JSON_BYTES,
+    },
+    types::RegistrationRow,
+};
 
 const DEFAULT_GOOGLE_OAUTH_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const FCM_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const MAX_FCM_COLLAPSE_KEY_LEN: usize = 64;
+
+/// Maximum serialized UTF-8 byte length permitted by FCM for `message.data` payloads.
+pub const FCM_MAX_DATA_PAYLOAD_BYTES: usize = 4096;
+
+/// Optional or redundant FCM data keys that may be dropped in priority order
+/// when truncating alert copy alone is not enough to fit `FCM_MAX_DATA_PAYLOAD_BYTES`.
+const FCM_OPTIONAL_DATA_KEYS: &[&str] = &[
+    "messageText",
+    "actorLabel",
+    super::alert_image::IMAGE_URL_KEY,
+    "actorAvatarUrl",
+    "thread-id",
+    "threadRootUri",
+    "subjectUri",
+    "subject",
+    "eventPath",
+    "uri",
+    "eventCid",
+    "eventTimestamp",
+    "collapseKey",
+    "interruptionLevel",
+];
 
 #[derive(Debug, thiserror::Error)]
 #[error("FCM HTTP v1 returned HTTP {status}")]
@@ -373,6 +402,8 @@ pub fn build_social_or_chat_fcm_envelope(
         }
     }
 
+    fit_fcm_data_to_limit(&mut data, notification)?;
+
     let priority = if notification.interruption_level == Some("passive") {
         "normal"
     } else {
@@ -399,6 +430,266 @@ pub fn build_social_or_chat_fcm_envelope(
             "data": Value::Object(data),
         }
     }))
+}
+
+fn serialized_fcm_data_len(data: &Map<String, Value>) -> Result<usize> {
+    Ok(serde_json::to_vec(data)?.len())
+}
+
+fn shrink_fcm_string_field(
+    data: &mut Map<String, Value>,
+    key: &str,
+    target_json_bytes: usize,
+    preserve_quotes: bool,
+) -> bool {
+    let Some(existing) = data.get(key).and_then(Value::as_str) else {
+        return false;
+    };
+    let existing_len = json_escaped_len(existing);
+    if target_json_bytes >= existing_len {
+        return false;
+    }
+    let shrunk = if preserve_quotes {
+        truncate_body_preserving_quotes(existing, target_json_bytes)
+    } else {
+        truncate_to_json_bytes(existing, target_json_bytes)
+    };
+    if shrunk.is_empty() {
+        data.remove(key);
+    } else {
+        data.insert(key.to_string(), Value::String(shrunk));
+    }
+    true
+}
+
+fn fit_fcm_data_to_limit(
+    data: &mut Map<String, Value>,
+    notification: &ApnsNotification,
+) -> Result<()> {
+    let mut current_len = serialized_fcm_data_len(data)?;
+    if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+        return Ok(());
+    }
+
+    // Stage 1: Shrink `body` (and synced `messageText` when present) on
+    // extended grapheme cluster boundaries down to `MIN_BODY_JSON_BYTES`.
+    if let Some(body) = data.get("body").and_then(Value::as_str).map(str::to_string) {
+        let body_json_len = json_escaped_len(&body);
+        if body_json_len > MIN_BODY_JSON_BYTES {
+            let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+            let synced_message_text =
+                data.get("messageText").and_then(Value::as_str) == Some(body.as_str());
+            let copies = if synced_message_text { 2 } else { 1 };
+            let needed_per_copy = excess.div_ceil(copies);
+            let target = body_json_len
+                .saturating_sub(needed_per_copy)
+                .max(MIN_BODY_JSON_BYTES);
+            if target < body_json_len {
+                let shrunk = truncate_body_preserving_quotes(&body, target);
+                data.insert("body".to_string(), Value::String(shrunk.clone()));
+                if synced_message_text {
+                    data.insert("messageText".to_string(), Value::String(shrunk));
+                }
+                current_len = serialized_fcm_data_len(data)?;
+                if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if let Some(msg) = data
+        .get("messageText")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let msg_json_len = json_escaped_len(&msg);
+        if msg_json_len > MIN_BODY_JSON_BYTES {
+            let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+            let target = msg_json_len.saturating_sub(excess).max(MIN_BODY_JSON_BYTES);
+            if shrink_fcm_string_field(data, "messageText", target, false) {
+                current_len = serialized_fcm_data_len(data)?;
+                if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Stage 2: Shrink repeated actor labels (`actorLabel` and `title`) and
+    // oversized `subtitle` on grapheme boundaries down to `MIN_LABEL_JSON_BYTES`.
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let actor_label = data
+        .get("actorLabel")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match (title, actor_label) {
+        (Some(title), Some(label)) if label == title => {
+            let label_json_len = json_escaped_len(&label);
+            if label_json_len > MIN_LABEL_JSON_BYTES {
+                let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+                let needed_per_copy = excess.div_ceil(2);
+                let target = label_json_len
+                    .saturating_sub(needed_per_copy)
+                    .max(MIN_LABEL_JSON_BYTES);
+                if target < label_json_len {
+                    let shrunk = truncate_to_json_bytes(&label, target);
+                    data.insert("title".to_string(), Value::String(shrunk.clone()));
+                    data.insert("actorLabel".to_string(), Value::String(shrunk));
+                    current_len = serialized_fcm_data_len(data)?;
+                    if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        (title, actor_label) => {
+            if let Some(label) = actor_label {
+                let label_json_len = json_escaped_len(&label);
+                if label_json_len > MIN_LABEL_JSON_BYTES {
+                    let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+                    let target = label_json_len
+                        .saturating_sub(excess)
+                        .max(MIN_LABEL_JSON_BYTES);
+                    if shrink_fcm_string_field(data, "actorLabel", target, false) {
+                        current_len = serialized_fcm_data_len(data)?;
+                        if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if let Some(title) = title {
+                let title_json_len = json_escaped_len(&title);
+                if title_json_len > MIN_LABEL_JSON_BYTES {
+                    let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+                    let target = title_json_len
+                        .saturating_sub(excess)
+                        .max(MIN_LABEL_JSON_BYTES);
+                    if shrink_fcm_string_field(data, "title", target, false) {
+                        current_len = serialized_fcm_data_len(data)?;
+                        if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(subtitle) = data
+        .get("subtitle")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let sub_len = json_escaped_len(&subtitle);
+        if sub_len > MIN_LABEL_JSON_BYTES {
+            let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+            let target = sub_len.saturating_sub(excess).max(MIN_LABEL_JSON_BYTES);
+            if shrink_fcm_string_field(data, "subtitle", target, false) {
+                current_len = serialized_fcm_data_len(data)?;
+                if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // Stage 3: Drop optional or redundant metadata keys in priority order.
+    for key in FCM_OPTIONAL_DATA_KEYS {
+        if data.remove(*key).is_some() {
+            current_len = serialized_fcm_data_len(data)?;
+            if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                return Ok(());
+            }
+        }
+    }
+
+    // Stage 4: Shrink visible alert copy further and omit `subtitle` if needed.
+    if let Some(body) = data.get("body").and_then(Value::as_str).map(str::to_string) {
+        let body_json_len = json_escaped_len(&body);
+        if body_json_len > ELLIPSIS_JSON_BYTES {
+            let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+            let target = body_json_len
+                .saturating_sub(excess)
+                .max(ELLIPSIS_JSON_BYTES);
+            if shrink_fcm_string_field(data, "body", target, true) {
+                current_len = serialized_fcm_data_len(data)?;
+                if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if let Some(title) = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let title_json_len = json_escaped_len(&title);
+        if title_json_len > ELLIPSIS_JSON_BYTES {
+            let excess = current_len - FCM_MAX_DATA_PAYLOAD_BYTES;
+            let target = title_json_len
+                .saturating_sub(excess)
+                .max(ELLIPSIS_JSON_BYTES);
+            if shrink_fcm_string_field(data, "title", target, false) {
+                current_len = serialized_fcm_data_len(data)?;
+                if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if data.remove("subtitle").is_some() {
+        current_len = serialized_fcm_data_len(data)?;
+        if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+            return Ok(());
+        }
+    }
+
+    // Stage 5: Safe reduced payload fallback. Drop non-core metadata (including
+    // oversized extra fields and `threadId`), substitute short safe alert copy,
+    // and preserve core routing identifiers (`recipientDid`, `convoId`,
+    // `messageId`, `reason`, `type`, `actorDid`, `senderDid`, `pushDeliveryId`).
+    let non_core_keys: Vec<String> = data
+        .keys()
+        .filter(|k| {
+            !CORE_DATA_KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "title" | "body")
+        })
+        .cloned()
+        .collect();
+    for key in non_core_keys {
+        data.remove(&key);
+    }
+    data.insert("title".to_string(), Value::String("Catbird".to_string()));
+    data.insert(
+        "body".to_string(),
+        Value::String(safe_fallback_body(notification).to_string()),
+    );
+    current_len = serialized_fcm_data_len(data)?;
+    if current_len <= FCM_MAX_DATA_PAYLOAD_BYTES {
+        return Ok(());
+    }
+
+    while current_len > FCM_MAX_DATA_PAYLOAD_BYTES {
+        let Some(largest_key) = data
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "title" | "body"))
+            .max_by_key(|(k, v)| k.len() + serde_json::to_string(v).map_or(0, |s| s.len()))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        data.remove(&largest_key);
+        current_len = serialized_fcm_data_len(data)?;
+    }
+
+    ensure!(
+        current_len <= FCM_MAX_DATA_PAYLOAD_BYTES,
+        "FCM data payload exceeds {FCM_MAX_DATA_PAYLOAD_BYTES}-byte limit ({current_len} bytes)"
+    );
+    Ok(())
 }
 
 pub fn is_unregistered_fcm_error(err: &anyhow::Error) -> bool {
@@ -644,5 +935,317 @@ mod tests {
             assert!(!is_retryable_fcm_error(&err), "{status}");
             assert!(!is_unregistered_fcm_error(&err), "{status}");
         }
+    }
+
+    fn fcm_data_key_value_bytes(data: &Value) -> usize {
+        data.as_object()
+            .expect("FCM data must be a JSON object")
+            .iter()
+            .map(|(k, v)| k.len() + v.as_str().expect("FCM data value must be string").len())
+            .sum()
+    }
+
+    #[test]
+    fn family_emoji_post_and_display_name_fit_fcm_4096_byte_limit() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(family.len(), 25);
+
+        // 120 family emoji in post (3,000 bytes) + 25 in display name (625 bytes in
+        // title + 625 bytes in actorLabel = 4,250 value bytes; 4,269 key+value bytes
+        // before identifiers).
+        let body = family.repeat(120);
+        let display_name = family.repeat(25);
+        assert_eq!(body.len() + display_name.len() * 2, 4250);
+        assert_eq!(
+            "body".len()
+                + body.len()
+                + "title".len()
+                + display_name.len()
+                + "actorLabel".len()
+                + display_name.len(),
+            4269
+        );
+
+        let reg = registration();
+        let notification = ApnsNotification {
+            title: display_name.clone(),
+            subtitle: Some("Replied to you".to_string()),
+            body,
+            user_did: reg.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "reply".to_string()),
+                ("recipientDid".to_string(), reg.did.clone()),
+                ("actorDid".to_string(), "did:plc:alice123".to_string()),
+                ("actorLabel".to_string(), display_name.clone()),
+                (
+                    "eventCid".to_string(),
+                    "bafyreigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".to_string(),
+                ),
+                (
+                    "eventPath".to_string(),
+                    "app.bsky.feed.post/3k2yihcrp6f2c".to_string(),
+                ),
+                ("eventTimestamp".to_string(), "1700000000".to_string()),
+                (
+                    "subjectUri".to_string(),
+                    "at://did:plc:recipient/app.bsky.feed.post/3rootpost".to_string(),
+                ),
+                (
+                    "threadRootUri".to_string(),
+                    "at://did:plc:recipient/app.bsky.feed.post/3rootpost".to_string(),
+                ),
+                (
+                    "actorAvatarUrl".to_string(),
+                    "https://cdn.bsky.app/img/avatar/plain/did:plc:alice123/bafkreiavatar@jpeg"
+                        .to_string(),
+                ),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+            ]),
+            mutable_content: true,
+            thread_id: Some("replies:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: None,
+        };
+
+        let env = build_social_or_chat_fcm_envelope(&reg, &notification).unwrap();
+        let data = &env["message"]["data"];
+        let serialized_len = serde_json::to_vec(data).unwrap().len();
+        let kv_len = fcm_data_key_value_bytes(data);
+        assert!(
+            serialized_len <= FCM_MAX_DATA_PAYLOAD_BYTES,
+            "serialized FCM data was {serialized_len} bytes (> {FCM_MAX_DATA_PAYLOAD_BYTES})"
+        );
+        assert!(
+            kv_len <= FCM_MAX_DATA_PAYLOAD_BYTES,
+            "FCM data key+value bytes was {kv_len} (> {FCM_MAX_DATA_PAYLOAD_BYTES})"
+        );
+
+        let final_body = data["body"].as_str().unwrap();
+        assert!(final_body.ends_with(super::super::apns::ELLIPSIS));
+        let prefix = final_body
+            .strip_suffix(super::super::apns::ELLIPSIS)
+            .unwrap();
+        assert!(!prefix.is_empty());
+        assert!(
+            prefix.graphemes(true).all(|g| g == family),
+            "FCM truncation must stay on grapheme boundaries"
+        );
+        assert_eq!(data["title"], display_name);
+        assert_eq!(data["subtitle"], "Replied to you");
+        assert_eq!(data["actorLabel"], display_name);
+        assert_eq!(data["recipientDid"], reg.did);
+        assert_eq!(data["reason"], "reply");
+        assert_eq!(data["actorDid"], "did:plc:alice123");
+        assert_eq!(
+            data["pushDeliveryId"],
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+    }
+
+    #[test]
+    fn chat_copy_with_repeated_message_text_fits_fcm_4096_byte_limit() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let display_name = family.repeat(25);
+        let body = family.repeat(120);
+        let reg = registration();
+
+        let chat = ApnsNotification {
+            title: display_name.clone(),
+            subtitle: None,
+            body: body.clone(),
+            user_did: reg.did.clone(),
+            custom_data: HashMap::from([
+                ("type".to_string(), "chat_message".to_string()),
+                ("recipientDid".to_string(), reg.did.clone()),
+                ("convoId".to_string(), "convo-1".to_string()),
+                ("messageId".to_string(), "msg-1".to_string()),
+                ("senderDid".to_string(), "did:plc:robin".to_string()),
+                ("actorLabel".to_string(), display_name.clone()),
+                ("messageText".to_string(), body),
+                (
+                    "pushDeliveryId".to_string(),
+                    "16b2d004-4027-41ba-8d7b-590d619a95ba".to_string(),
+                ),
+            ]),
+            mutable_content: true,
+            thread_id: Some("chat:hash:convo-1".to_string()),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: Some("CHAT_MESSAGE"),
+        };
+
+        let env = build_social_or_chat_fcm_envelope(&reg, &chat).unwrap();
+        let data = &env["message"]["data"];
+        let serialized_len = serde_json::to_vec(data).unwrap().len();
+        let kv_len = fcm_data_key_value_bytes(data);
+        assert!(
+            serialized_len <= FCM_MAX_DATA_PAYLOAD_BYTES,
+            "serialized chat FCM data was {serialized_len} bytes"
+        );
+        assert!(kv_len <= FCM_MAX_DATA_PAYLOAD_BYTES);
+
+        assert_eq!(data["body"], data["messageText"]);
+        let final_body = data["body"].as_str().unwrap();
+        assert!(final_body.ends_with(super::super::apns::ELLIPSIS));
+        let prefix = final_body
+            .strip_suffix(super::super::apns::ELLIPSIS)
+            .unwrap();
+        assert!(!prefix.is_empty());
+        assert!(
+            prefix.graphemes(true).all(|g| g == family),
+            "chat FCM truncation must stay on grapheme boundaries"
+        );
+        assert_eq!(data["type"], "chat_message");
+        assert_eq!(data["recipientDid"], reg.did);
+        assert_eq!(data["convoId"], "convo-1");
+        assert_eq!(data["messageId"], "msg-1");
+        assert_eq!(data["senderDid"], "did:plc:robin");
+        assert_eq!(
+            data["pushDeliveryId"],
+            "16b2d004-4027-41ba-8d7b-590d619a95ba"
+        );
+    }
+
+    #[test]
+    fn json_escapes_in_fcm_copy_fit_4096_byte_limit() {
+        let body = format!("{}\"{}\\", "\x01".repeat(450), "\x02".repeat(200));
+        let display_name = format!("Alice \"{}\"", "\\\x01".repeat(80));
+        let reg = registration();
+
+        let notification = ApnsNotification {
+            title: display_name.clone(),
+            subtitle: Some("Mentioned you".to_string()),
+            body,
+            user_did: reg.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "mention".to_string()),
+                ("recipientDid".to_string(), reg.did.clone()),
+                ("actorDid".to_string(), "did:plc:alice123".to_string()),
+                ("actorLabel".to_string(), display_name),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+            ]),
+            mutable_content: true,
+            thread_id: Some("mentions:0123456789abcdef:0123456789abcdef01234567".to_string()),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: None,
+        };
+
+        let env = build_social_or_chat_fcm_envelope(&reg, &notification).unwrap();
+        let data = &env["message"]["data"];
+        let serialized_len = serde_json::to_vec(data).unwrap().len();
+        assert!(
+            serialized_len <= FCM_MAX_DATA_PAYLOAD_BYTES,
+            "serialized FCM data with JSON escapes was {serialized_len} bytes"
+        );
+        assert!(data["body"]
+            .as_str()
+            .unwrap()
+            .ends_with(super::super::apns::ELLIPSIS));
+        assert_eq!(data["recipientDid"], reg.did);
+        assert_eq!(data["reason"], "mention");
+        assert_eq!(
+            data["pushDeliveryId"],
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+    }
+
+    #[test]
+    fn staged_fallback_preserves_recipient_conversation_reason_and_delivery_id() {
+        let reg = registration();
+
+        // Social notification with oversized extra metadata and thread_id.
+        let social = ApnsNotification {
+            title: "Robin".to_string(),
+            subtitle: Some("Replied to you".to_string()),
+            body: "hello".to_string(),
+            user_did: reg.did.clone(),
+            custom_data: HashMap::from([
+                ("reason".to_string(), "reply".to_string()),
+                ("recipientDid".to_string(), reg.did.clone()),
+                ("actorDid".to_string(), "did:plc:alice123".to_string()),
+                (
+                    "pushDeliveryId".to_string(),
+                    "ca896c16-a404-47b0-842c-90fb5aefc5ce".to_string(),
+                ),
+                ("oversizedExtra".to_string(), "x".repeat(5000)),
+            ]),
+            mutable_content: true,
+            thread_id: Some("t".repeat(5000)),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: None,
+        };
+        let social_env = build_social_or_chat_fcm_envelope(&reg, &social).unwrap();
+        let social_data = &social_env["message"]["data"];
+        assert!(serde_json::to_vec(social_data).unwrap().len() <= FCM_MAX_DATA_PAYLOAD_BYTES);
+        assert!(fcm_data_key_value_bytes(social_data) <= FCM_MAX_DATA_PAYLOAD_BYTES);
+        assert_eq!(social_data["title"], "Catbird");
+        assert_eq!(social_data["body"], "Replied to you");
+        assert!(social_data.get("subtitle").is_none());
+        assert!(social_data.get("oversizedExtra").is_none());
+        assert!(social_data.get("threadId").is_none());
+        assert_eq!(social_data["recipientDid"], reg.did);
+        assert_eq!(social_data["reason"], "reply");
+        assert_eq!(social_data["actorDid"], "did:plc:alice123");
+        assert_eq!(
+            social_data["pushDeliveryId"],
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+
+        // Chat notification with oversized extra metadata and thread_id.
+        let chat = ApnsNotification {
+            title: "Robin".to_string(),
+            subtitle: None,
+            body: "hey there".to_string(),
+            user_did: reg.did.clone(),
+            custom_data: HashMap::from([
+                ("type".to_string(), "chat_message".to_string()),
+                ("reason".to_string(), "chat_message".to_string()),
+                ("recipientDid".to_string(), reg.did.clone()),
+                ("convoId".to_string(), "convo-42".to_string()),
+                ("messageId".to_string(), "msg-99".to_string()),
+                ("senderDid".to_string(), "did:plc:robin".to_string()),
+                ("messageText".to_string(), "hey there".to_string()),
+                (
+                    "pushDeliveryId".to_string(),
+                    "16b2d004-4027-41ba-8d7b-590d619a95ba".to_string(),
+                ),
+                ("oversizedExtra".to_string(), "y".repeat(5000)),
+            ]),
+            mutable_content: true,
+            thread_id: Some("chat-thread-".to_string() + &"z".repeat(5000)),
+            interruption_level: Some("active"),
+            collapse_id: None,
+            category: Some("CHAT_MESSAGE"),
+        };
+        let chat_env = build_social_or_chat_fcm_envelope(&reg, &chat).unwrap();
+        let chat_data = &chat_env["message"]["data"];
+        assert!(serde_json::to_vec(chat_data).unwrap().len() <= FCM_MAX_DATA_PAYLOAD_BYTES);
+        assert!(fcm_data_key_value_bytes(chat_data) <= FCM_MAX_DATA_PAYLOAD_BYTES);
+        assert_eq!(chat_data["title"], "Catbird");
+        assert_eq!(chat_data["body"], "New message");
+        assert!(chat_data.get("oversizedExtra").is_none());
+        assert!(chat_data.get("threadId").is_none());
+        assert_eq!(chat_data["recipientDid"], reg.did);
+        assert_eq!(chat_data["convoId"], "convo-42");
+        assert_eq!(chat_data["messageId"], "msg-99");
+        assert_eq!(chat_data["reason"], "chat_message");
+        assert_eq!(chat_data["type"], "chat_message");
+        assert_eq!(
+            chat_data["pushDeliveryId"],
+            "16b2d004-4027-41ba-8d7b-590d619a95ba"
+        );
     }
 }
