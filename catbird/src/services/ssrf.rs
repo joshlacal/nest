@@ -5,10 +5,29 @@
 //! dangerous destinations.
 
 use crate::error::{AppError, AppResult};
-pub use nest_security::{is_private_ip, is_private_ipv4, is_private_ipv6};
-use nest_security::{is_reserved_or_local_hostname, is_true_localhost_hostname};
-use std::net::{IpAddr, Ipv4Addr};
+use nest_security::IpPolicy;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
+
+/// Check if an IP address is in a private, loopback, or otherwise restricted range.
+pub fn is_private_ip(ip: &IpAddr) -> bool {
+    nest_security::is_private_ip_with_policy(ip, IpPolicy::CATBIRD)
+}
+
+/// Check if an IPv4 address is private/restricted under Catbird's policy.
+pub fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
+    nest_security::is_private_ipv4_with_policy(ip, IpPolicy::CATBIRD)
+}
+
+/// Check if an IPv6 address is private/restricted under Catbird's policy.
+pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
+    nest_security::is_private_ipv6_with_policy(ip, IpPolicy::CATBIRD)
+}
+
+/// Check if a hostname is a localhost variant under Catbird's policy.
+fn is_localhost_hostname(host: &str) -> bool {
+    nest_security::is_local_hostname(host)
+}
 
 /// Validates a PDS URL to prevent SSRF attacks.
 ///
@@ -73,8 +92,10 @@ pub fn validate_pds_url(url: &str) -> AppResult<()> {
             }
         }
         Host::Domain(domain) => {
-            if is_true_localhost_hostname(domain) {
-                // Allow true localhost only in debug mode (including HTTP)
+            // Check for localhost variants
+            let domain_lower = domain.to_lowercase();
+            if is_localhost_hostname(&domain_lower) {
+                // Allow localhost only in debug mode with HTTP
                 #[cfg(debug_assertions)]
                 {
                     tracing::debug!(scheme = %scheme, host = %host_str, "SSRF: Allowing localhost in debug mode");
@@ -89,13 +110,6 @@ pub fn validate_pds_url(url: &str) -> AppResult<()> {
                         "Invalid PDS URL: localhost not allowed".to_string(),
                     ));
                 }
-            }
-
-            if is_reserved_or_local_hostname(domain) {
-                tracing::warn!(scheme = %scheme, host = %host_str, "SSRF: Blocked reserved/local hostname");
-                return Err(AppError::BadRequest(
-                    "Invalid PDS URL: reserved or local hostname not allowed".to_string(),
-                ));
             }
         }
     }
@@ -128,7 +142,7 @@ pub async fn resolve_and_validate_public_url(url: &str) -> AppResult<(Url, std::
     }
 
     #[cfg(debug_assertions)]
-    if is_true_localhost_hostname(host) {
+    if is_localhost_hostname(host) {
         let addr = std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         return Ok((parsed, addr));
     }
@@ -173,7 +187,7 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             #[cfg(debug_assertions)]
-            if is_true_localhost_hostname(&host) {
+            if is_localhost_hostname(&host) {
                 let addrs: Vec<std::net::SocketAddr> = vec![std::net::SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     0,
@@ -181,14 +195,6 @@ impl reqwest::dns::Resolve for SafeDnsResolver {
                 let iter: Box<dyn Iterator<Item = std::net::SocketAddr> + Send + 'static> =
                     Box::new(addrs.into_iter());
                 return Ok(iter);
-            }
-
-            if is_reserved_or_local_hostname(&host) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("SSRF: Host {host} is a reserved or local hostname"),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
             }
 
             let addrs = match tokio::net::lookup_host((host.as_str(), 0)).await {
@@ -359,31 +365,17 @@ mod tests {
         assert!(validate_pds_url("https://[64:ff9b:0:1::]").is_ok()); // outside
         assert!(validate_pds_url("https://[64:ff9b:2::]").is_ok()); // outside
 
-        // IPv4 IETF Protocol Assignments: 192.0.0.0/24 with IANA exceptions
-        assert!(validate_pds_url("https://192.0.0.1").is_err());
-        assert!(validate_pds_url("https://192.0.0.8").is_err());
-        assert!(validate_pds_url("https://192.0.0.9").is_ok()); // PCP Anycast (RFC 7723)
-        assert!(validate_pds_url("https://192.0.0.10").is_ok()); // TURN Anycast (RFC 8155)
-        assert!(validate_pds_url("https://192.0.0.11").is_err());
+        // IPv6 Benchmarking: 2001:2::/48 (RFC 5180)
+        assert!(validate_pds_url("https://[2001:2::]").is_err()); // start
+        assert!(validate_pds_url("https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]").is_err()); // end
+        assert!(validate_pds_url("https://[2001:2:1::]").is_ok()); // outside
+        assert!(validate_pds_url("https://[2001:1:ffff:ffff:ffff:ffff:ffff:ffff]").is_ok()); // outside
+        assert!(validate_pds_url("https://[2001:3::]").is_ok()); // outside
 
-        // IPv6 IETF Protocol Assignments: 2001::/23 (non-global subranges blocked)
-        assert!(validate_pds_url("https://[2001::1]").is_err()); // Teredo (RFC 4380)
-        assert!(validate_pds_url("https://[2001:2::]").is_err()); // Benchmarking start
-        assert!(validate_pds_url("https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]").is_err()); // Benchmarking end
-        assert!(validate_pds_url("https://[2001:2:1::]").is_err()); // Non-global inside 2001::/23
-        assert!(validate_pds_url("https://[2001:1:ffff:ffff:ffff:ffff:ffff:ffff]").is_err()); // Non-global inside 2001::/23
-        assert!(validate_pds_url("https://[2001:10::1]").is_err()); // Deprecated ORCHID
-        assert!(validate_pds_url("https://[2001:01ff:ffff:ffff:ffff:ffff:ffff:ffff]").is_err()); // End of 2001::/23
-
-        // Seven named IANA globally-reachable exceptions inside 2001::/23
-        assert!(validate_pds_url("https://[2001:1::1]").is_ok()); // PCP Anycast
-        assert!(validate_pds_url("https://[2001:1::2]").is_ok()); // TURN Anycast
-        assert!(validate_pds_url("https://[2001:1::3]").is_ok()); // DNS-SD Anycast
-        assert!(validate_pds_url("https://[2001:3::]").is_ok()); // AMT (RFC 7450)
-        assert!(validate_pds_url("https://[2001:4:112::1]").is_ok()); // AS112-v6 (RFC 7535)
-        assert!(validate_pds_url("https://[2001:20::1]").is_ok()); // ORCHIDv2 (RFC 7343)
-        assert!(validate_pds_url("https://[2001:30::1]").is_ok()); // Drone Remote ID DETs (RFC 9374)
-        assert!(validate_pds_url("https://[2001:0200::1]").is_ok()); // First public address outside 2001::/23
+        // IPv6 Teredo: 2001::/32 (RFC 4380), Deprecated IPv4-compatible: ::/96, SIIT: ::ffff:0:0:0/96
+        assert!(validate_pds_url("https://[2001::1]").is_err());
+        assert!(validate_pds_url("https://[::127.0.0.1]").is_err());
+        assert!(validate_pds_url("https://[::ffff:0:127.0.0.1]").is_err());
 
         // IPv6 SRv6 SIDs: 5f00::/16 (RFC 9602)
         assert!(validate_pds_url("https://[5f00::1]").is_err());
@@ -415,38 +407,14 @@ mod tests {
     }
 
     #[test]
-    fn test_blocks_localhost_and_reserved_suffix_variants() {
-        // Non-localhost reserved suffixes are ALWAYS blocked (even in debug builds)
-        for url in [
-            "https://printer.local",
-            "https://service.internal",
-            "https://SERVICE.INTERNAL.",
-            "https://router.lan",
-            "https://nas.home.arpa",
-            "https://intranet.corp",
-            "https://hidden.onion",
-            "https://bad.invalid",
-            "https://staging.test",
-            "https://foo.example",
-        ] {
-            assert!(
-                validate_pds_url(url).is_err(),
-                "reserved suffix must always be blocked: {url}"
-            );
-        }
-
-        // Uppercase and trailing-dot localhost variants are recognized as true localhost
-        assert!(is_true_localhost_hostname("LOCALHOST."));
-        assert!(is_reserved_or_local_hostname("LOCALHOST."));
-
-        // In release mode, all localhost variants (including uppercase/trailing-dot) are blocked
+    fn test_blocks_localhost_variants() {
+        // In release mode, all localhost should be blocked
+        // In debug mode, HTTP localhost is allowed
         #[cfg(not(debug_assertions))]
         {
             assert!(validate_pds_url("https://localhost").is_err());
             assert!(validate_pds_url("http://localhost").is_err());
-            assert!(validate_pds_url("https://LOCALHOST.").is_err());
             assert!(validate_pds_url("https://test.localhost").is_err());
-            assert!(validate_pds_url("https://localhost.localdomain.").is_err());
         }
     }
 

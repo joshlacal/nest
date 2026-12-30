@@ -73,6 +73,7 @@ check_release_workflow() {
 printf 'Checking Rust toolchain parity (rust-toolchain.toml channel = %s)\n' "$expected"
 check_cargo_rust_version catbird/Cargo.toml
 check_cargo_rust_version circle-appview/Cargo.toml
+check_cargo_rust_version nest-security/Cargo.toml
 check_release_workflow .github/workflows/release-binaries.yml
 check_dockerfile catbird/Dockerfile
 check_dockerfile circle-appview/Dockerfile

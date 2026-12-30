@@ -1,8 +1,8 @@
 //! Per-origin DPoP nonce cache (RFC 9449 §8).
 //!
-//! Caches the most recently observed `DPoP-Nonce` per RFC 6454 tuple origin
-//! (`scheme://host[:port]`) with bounded capacity and single-entry eviction on
-//! overflow.
+//! Caches the most recently observed `DPoP-Nonce` per resource-server origin
+//! with configurable capacity, empty-nonce handling, and overflow eviction
+//! policy via [`DpopNonceCachePolicy`].
 //!
 //! Locking backend selection:
 //! - `feature = "shuttle"`: `shuttle::sync::Mutex<HashMap<String, String>>`
@@ -13,24 +13,65 @@
 //! - Default (neither feature enabled):
 //!   `std::sync::Mutex<HashMap<String, String>>`.
 
-/// Default maximum number of distinct origins tracked at once.
+/// Default maximum number of distinct origins tracked at once (`catbird`).
 pub const DEFAULT_MAX_ORIGINS: usize = 4096;
+
+/// Eviction strategy when inserting a new origin into a full [`DpopNonceCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    /// Evict a single existing entry before inserting the new origin (`catbird` behavior).
+    SingleEntry,
+    /// Clear all existing entries before inserting the new origin (`circle-appview` behavior).
+    ClearAll,
+}
+
+/// Behavior policy for [`DpopNonceCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpopNonceCachePolicy {
+    /// Maximum number of distinct origins tracked at once (minimum 1).
+    pub max_entries: usize,
+    /// Whether empty nonce strings are ignored by [`DpopNonceCache::set`].
+    pub ignore_empty_nonce: bool,
+    /// Eviction strategy when inserting a new origin at capacity.
+    pub eviction: EvictionPolicy,
+}
+
+impl DpopNonceCachePolicy {
+    /// Existing `catbird` policy: 4096 origins, ignores empty nonces,
+    /// single-entry eviction on overflow.
+    pub const CATBIRD: Self = Self {
+        max_entries: DEFAULT_MAX_ORIGINS,
+        ignore_empty_nonce: true,
+        eviction: EvictionPolicy::SingleEntry,
+    };
+
+    /// Existing `circle-appview` policy: 1024 origins, stores nonces as given,
+    /// clears map on overflow.
+    pub const CIRCLE_APPVIEW: Self = Self {
+        max_entries: 1024,
+        ignore_empty_nonce: false,
+        eviction: EvictionPolicy::ClearAll,
+    };
+}
 
 #[cfg(all(feature = "dashmap", not(feature = "shuttle")))]
 mod backend {
+    use super::EvictionPolicy;
     use dashmap::DashMap;
 
     #[derive(Debug)]
     pub(super) struct Storage {
         entries: DashMap<String, String>,
         max_entries: usize,
+        eviction: EvictionPolicy,
     }
 
     impl Storage {
-        pub(super) fn with_capacity(max_entries: usize) -> Self {
+        pub(super) fn new(max_entries: usize, eviction: EvictionPolicy) -> Self {
             Self {
                 entries: DashMap::new(),
                 max_entries: max_entries.max(1),
+                eviction,
             }
         }
 
@@ -40,14 +81,21 @@ mod backend {
 
         pub(super) fn set(&self, origin: String, nonce: String) {
             if !self.entries.contains_key(&origin) && self.entries.len() >= self.max_entries {
-                // Bind the victim key before calling `remove`. In an `if let`,
-                // temporaries in the scrutinee live until the end of the block,
-                // so `self.entries.iter()`'s shard read guard would still be
-                // held when `remove` requests a write lock on the same shard
-                // (self-deadlock). Binding first drops the iterator here.
-                let evict_key = self.entries.iter().next().map(|e| e.key().clone());
-                if let Some(evict_key) = evict_key {
-                    self.entries.remove(&evict_key);
+                match self.eviction {
+                    EvictionPolicy::SingleEntry => {
+                        // Bind the victim key before calling `remove`. In an `if let`,
+                        // temporaries in the scrutinee live until the end of the block,
+                        // so `self.entries.iter()`'s shard read guard would still be
+                        // held when `remove` requests a write lock on the same shard
+                        // (self-deadlock). Binding first drops the iterator here.
+                        let evict_key = self.entries.iter().next().map(|e| e.key().clone());
+                        if let Some(evict_key) = evict_key {
+                            self.entries.remove(&evict_key);
+                        }
+                    }
+                    EvictionPolicy::ClearAll => {
+                        self.entries.clear();
+                    }
                 }
             }
             self.entries.insert(origin, nonce);
@@ -61,6 +109,7 @@ mod backend {
 
 #[cfg(any(feature = "shuttle", not(feature = "dashmap")))]
 mod backend {
+    use super::EvictionPolicy;
     use std::collections::HashMap;
 
     #[cfg(feature = "shuttle")]
@@ -72,13 +121,15 @@ mod backend {
     pub(super) struct Storage {
         entries: Mutex<HashMap<String, String>>,
         max_entries: usize,
+        eviction: EvictionPolicy,
     }
 
     impl Storage {
-        pub(super) fn with_capacity(max_entries: usize) -> Self {
+        pub(super) fn new(max_entries: usize, eviction: EvictionPolicy) -> Self {
             Self {
                 entries: Mutex::new(HashMap::new()),
                 max_entries: max_entries.max(1),
+                eviction,
             }
         }
 
@@ -93,8 +144,15 @@ mod backend {
         pub(super) fn set(&self, origin: String, nonce: String) {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if !entries.contains_key(&origin) && entries.len() >= self.max_entries {
-                if let Some(evict_key) = entries.keys().next().cloned() {
-                    entries.remove(&evict_key);
+                match self.eviction {
+                    EvictionPolicy::SingleEntry => {
+                        if let Some(evict_key) = entries.keys().next().cloned() {
+                            entries.remove(&evict_key);
+                        }
+                    }
+                    EvictionPolicy::ClearAll => {
+                        entries.clear();
+                    }
                 }
             }
             entries.insert(origin, nonce);
@@ -111,6 +169,7 @@ mod backend {
 #[derive(Debug)]
 pub struct DpopNonceCache {
     storage: backend::Storage,
+    ignore_empty_nonce: bool,
 }
 
 impl Default for DpopNonceCache {
@@ -120,15 +179,25 @@ impl Default for DpopNonceCache {
 }
 
 impl DpopNonceCache {
-    /// Create a cache with the default capacity ([`DEFAULT_MAX_ORIGINS`]).
+    /// Create a cache with the default (`catbird`) policy.
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_MAX_ORIGINS)
+        Self::with_policy(DpopNonceCachePolicy::CATBIRD)
     }
 
-    /// Create a cache bounded to at most `max_entries` origins (minimum 1).
+    /// Create a cache with the default (`catbird`) policy and a custom capacity
+    /// (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
+        Self::with_policy(DpopNonceCachePolicy {
+            max_entries,
+            ..DpopNonceCachePolicy::CATBIRD
+        })
+    }
+
+    /// Create a cache configured with an explicit [`DpopNonceCachePolicy`].
+    pub fn with_policy(policy: DpopNonceCachePolicy) -> Self {
         Self {
-            storage: backend::Storage::with_capacity(max_entries),
+            storage: backend::Storage::new(policy.max_entries, policy.eviction),
+            ignore_empty_nonce: policy.ignore_empty_nonce,
         }
     }
 
@@ -151,13 +220,9 @@ impl DpopNonceCache {
     }
 
     /// Record the latest nonce advertised by `origin`.
-    ///
-    /// Ignores empty nonces. Always overwrites an existing origin's nonce
-    /// (rotation), and evicts a single entry when inserting a new origin at
-    /// capacity without clearing the rest of the cache.
     pub fn set(&self, origin: impl Into<String>, nonce: impl Into<String>) {
         let nonce = nonce.into();
-        if nonce.is_empty() {
+        if self.ignore_empty_nonce && nonce.is_empty() {
             return;
         }
         self.storage.set(origin.into(), nonce);
@@ -220,23 +285,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_nonce_is_not_stored_and_does_not_overwrite() {
-        let cache = DpopNonceCache::new();
+    fn catbird_policy_ignores_empty_nonce_and_evicts_single_entry() {
+        let cache = DpopNonceCache::with_policy(DpopNonceCachePolicy {
+            max_entries: 3,
+            ..DpopNonceCachePolicy::CATBIRD
+        });
         cache.set("https://a.example.com", "");
         assert_eq!(cache.get("https://a.example.com"), None);
         assert!(cache.is_empty());
 
-        cache.set("https://a.example.com", "nonce-1");
-        cache.set("https://a.example.com", "");
-        assert_eq!(
-            cache.get("https://a.example.com").as_deref(),
-            Some("nonce-1")
-        );
-    }
-
-    #[test]
-    fn single_entry_eviction_preserves_other_entries() {
-        let cache = DpopNonceCache::with_capacity(3);
         cache.set("https://a.example.com", "n-a");
         cache.set("https://b.example.com", "n-b");
         cache.set("https://c.example.com", "n-c");
@@ -256,6 +313,24 @@ mod tests {
         .filter(|o| cache.get(o).is_some())
         .count();
         assert_eq!(surviving_old, 2);
+    }
+
+    #[test]
+    fn circle_appview_policy_clears_map_on_overflow() {
+        let cache = DpopNonceCache::with_policy(DpopNonceCachePolicy {
+            max_entries: 2,
+            ..DpopNonceCachePolicy::CIRCLE_APPVIEW
+        });
+        cache.set("https://a.example.com", "n-a");
+        cache.set("https://b.example.com", "n-b");
+        assert_eq!(cache.len(), 2);
+
+        // Adding a 3rd origin clears existing entries before inserting.
+        cache.set("https://c.example.com", "n-c");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get("https://a.example.com"), None);
+        assert_eq!(cache.get("https://b.example.com"), None);
+        assert_eq!(cache.get("https://c.example.com").as_deref(), Some("n-c"));
     }
 
     #[test]

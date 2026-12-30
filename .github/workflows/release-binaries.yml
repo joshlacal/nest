@@ -106,7 +106,7 @@ jobs:
               while IFS= read -r path; do
                 case "$path" in
                   "") ;;
-                  rust-toolchain.toml|scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|scripts/check-rust-toolchain.sh|.github/workflows/*|.github/actions/*)
+                  rust-toolchain.toml|scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|scripts/check-rust-toolchain.sh|.github/workflows/*|.github/actions/*|nest-security/*)
                     catbird=true
                     circle_appview=true
                     ;;

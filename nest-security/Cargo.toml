@@ -2,6 +2,7 @@
 name = "nest-security"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.97.1"
 description = "Shared SSRF protection and DPoP nonce cache primitives for nest services"
 license = "MIT"
 publish = false

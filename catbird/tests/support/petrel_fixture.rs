@@ -5,8 +5,8 @@ use petrel::net::{HttpTransport, SendOptions, SharedTransport, TransportError};
 use std::sync::Arc;
 use wiremock::MockServer;
 
-pub const ISSUER: &str = "https://oauth.fixture.example.com";
-pub const PLC: &str = "https://plc.fixture.example.com/";
+pub const ISSUER: &str = "https://oauth.fixture.example";
+pub const PLC: &str = "https://plc.fixture.example/";
 
 struct MockTransport {
     client: reqwest::Client,
@@ -34,7 +34,7 @@ impl HttpTransport for MockTransport {
             .map_err(|e| TransportError::InvalidRequest(e.to_string()))?;
         if !matches!(
             target.origin().ascii_serialization().as_str(),
-            ISSUER | "https://plc.fixture.example.com"
+            ISSUER | "https://plc.fixture.example"
         ) {
             return Err(TransportError::PolicyViolation(
                 "unexpected test authority".into(),

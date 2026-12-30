@@ -94,8 +94,10 @@ jobs:
           filters: |
             catbird_dockerfile:
               - 'catbird/Dockerfile'
+              - 'nest-security/**'
             circle_appview_dockerfile:
               - 'circle-appview/Dockerfile'
+              - 'nest-security/**'
 
       - name: Compute Dockerfile matrix
         id: matrix

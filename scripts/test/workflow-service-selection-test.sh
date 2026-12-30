@@ -117,6 +117,7 @@ def split_jobs(wf_text):
 
 # 1. Shared composite actions
 assert_contains(static_action, "using: composite", "nest-static-checks composite runner")
+assert_contains(static_action, "find catbird circle-appview nest-security", "static-checks nest-security rustfmt scope")
 assert_contains(static_action, 'rustfmt --edition 2021 --check "${rust_files[@]}"', "static-checks rustfmt validation")
 assert_contains(static_action, 'shellcheck "${shell_scripts[@]}"', "static-checks shellcheck validation")
 assert_contains(static_action, "run: scripts/test/workflow-service-selection-test.sh", "static-checks workflow selection test")
@@ -146,6 +147,16 @@ assert_contains(ci_jobs["static-checks"], "uses: ./.github/actions/nest-static-c
 assert_contains(ci_jobs["test"], "\n    name: ${{ matrix.service }}\n", "nest-ci unprefixed service check job name")
 assert_contains(ci_jobs["test"], "uses: ./nest/.github/actions/nest-service-test", "nest-ci shared service-test action")
 assert_not_contains(ci_jobs["test"], "\n    uses:", "reusable workflow call in nest-ci test job")
+assert_contains(
+    ci_jobs["dockerfile-changes"],
+    "catbird_dockerfile:\n              - 'catbird/Dockerfile'\n              - 'nest-security/**'",
+    "nest-ci catbird dockerfile filter includes nest-security/**",
+)
+assert_contains(
+    ci_jobs["dockerfile-changes"],
+    "circle_appview_dockerfile:\n              - 'circle-appview/Dockerfile'\n              - 'nest-security/**'",
+    "nest-ci circle-appview dockerfile filter includes nest-security/**",
+)
 
 # 3. release-binaries.yml invariants
 on_block_rel = release_wf.split("\npermissions:", 1)[0]
@@ -216,11 +227,13 @@ git -C "$git_repo" config user.email "test@example.com"
 mkdir -p \
   "$git_repo/catbird/src" \
   "$git_repo/circle-appview/src" \
+  "$git_repo/nest-security/src" \
   "$git_repo/scripts" \
   "$git_repo/.github/workflows" \
   "$git_repo/.github/actions/nest-service-test"
 printf 'fn main() {}\n' > "$git_repo/catbird/src/main.rs"
 printf 'fn main() {}\n' > "$git_repo/circle-appview/src/main.rs"
+printf 'pub fn marker() {}\n' > "$git_repo/nest-security/src/lib.rs"
 printf 'PETREL_COMMIT=abc\n' > "$git_repo/scripts/canonical-sibling-provenance.conf"
 printf '#!/usr/bin/env bash\n' > "$git_repo/scripts/check-canonical-sibling-provenance.sh"
 printf 'name: ci\n' > "$git_repo/.github/workflows/nest-ci.yml"
@@ -242,6 +255,7 @@ make_commit() {
 
 catbird_only_sha=$(make_commit "catbird-only" "catbird/src/main.rs" "// gateway-only change")
 circle_only_sha=$(make_commit "circle-only" "circle-appview/src/main.rs" "// circle-only change")
+nest_security_only_sha=$(make_commit "nest-security-only" "nest-security/src/lib.rs" "// shared security crate change")
 docs_only_sha=$(make_commit "docs-only" "README.md" "# updated docs")
 provenance_conf_sha=$(make_commit "provenance-conf" "scripts/canonical-sibling-provenance.conf" "PETREL_COMMIT=def")
 provenance_script_sha=$(make_commit "provenance-script" "scripts/check-canonical-sibling-provenance.sh" "#!/usr/bin/env bash\n# updated")
@@ -358,6 +372,7 @@ both='["catbird","circle-appview"]'
 for case_spec in \
   "pr-gateway-only:$catbird_only_sha" \
   "pr-circle-only:$circle_only_sha" \
+  "pr-nest-security-only:$nest_security_only_sha" \
   "pr-docs-only:$docs_only_sha" \
   "pr-both-services:$both_sha"; do
   name=${case_spec%%:*}
@@ -379,6 +394,8 @@ assert_main_check_names "release-binaries/push-docs-only" '[]' "false" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$docs_only_sha"
 assert_main_check_names "release-binaries/push-both-services" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$both_sha"
+assert_main_check_names "release-binaries/push-nest-security-only" "$both" "true" \
+  EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$nest_security_only_sha"
 assert_main_check_names "release-binaries/push-provenance-conf" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$provenance_conf_sha"
 assert_main_check_names "release-binaries/push-provenance-script" "$both" "true" \

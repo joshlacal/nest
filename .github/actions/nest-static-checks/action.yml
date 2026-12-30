@@ -28,9 +28,9 @@ runs:
     - name: Check Rust formatting
       shell: bash
       run: |
-        mapfile -d '' rust_files < <(find catbird circle-appview -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z)
+        mapfile -d '' rust_files < <(find catbird circle-appview nest-security -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z)
         if (( ${#rust_files[@]} == 0 )); then
-          echo "No Rust files found under catbird/ or circle-appview/" >&2
+          echo "No Rust files found under catbird/, circle-appview/, or nest-security/" >&2
           exit 1
         fi
         rustfmt --edition 2021 --check "${rust_files[@]}"

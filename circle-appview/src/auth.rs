@@ -1234,7 +1234,21 @@ fn urlencoding_decode(s: &str) -> Result<String, AuthReason> {
     String::from_utf8(bytes).map_err(|_| AuthReason::DidResolutionFailed)
 }
 
+/// Check if an IP address is in a private, loopback, or otherwise restricted range.
+pub fn is_private_ip(ip: &IpAddr) -> bool {
+    nest_security::is_private_ip_with_policy(ip, nest_security::IpPolicy::CIRCLE_APPVIEW)
+}
+
+/// Check if an IPv4 address is private/restricted under Circle AppView's policy.
+pub fn is_private_ipv4(ip: &std::net::Ipv4Addr) -> bool {
+    nest_security::is_private_ipv4_with_policy(ip, nest_security::IpPolicy::CIRCLE_APPVIEW)
+}
+
+/// Check if an IPv6 address is private/restricted under Circle AppView's policy.
+pub fn is_private_ipv6(ip: &std::net::Ipv6Addr) -> bool {
+    nest_security::is_private_ipv6_with_policy(ip, nest_security::IpPolicy::CIRCLE_APPVIEW)
+}
+
 pub use nest_security::{
-    is_loopback_or_localhost, is_private_ip, is_private_ipv4, is_private_ipv6,
-    is_reserved_or_local_hostname as is_localhost_hostname,
+    is_loopback_or_localhost, is_reserved_or_local_hostname as is_localhost_hostname,
 };
