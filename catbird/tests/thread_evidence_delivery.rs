@@ -136,6 +136,8 @@ async fn make_test_app_state(
             base_url: "http://127.0.0.1:3000".into(),
             allowed_origins: vec![],
             trusted_proxies: vec![],
+            max_active_streams: 64,
+            max_xrpc_streams: 512,
         },
         redis: catbird::config::RedisConfig {
             url: "redis://127.0.0.1:6379".into(),
@@ -198,6 +200,7 @@ async fn make_test_app_state(
         dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
         session_encryption_key: Some(cleanup_auth::KEY),
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
         session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         session_index_readiness: Arc::new(tokio::sync::Notify::new()),

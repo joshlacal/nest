@@ -680,7 +680,7 @@ mod tests {
         let claimed = queue.sql_claim_ready(1);
         let (id, token, _, _) = claimed[0];
 
-        let devices = vec!["device-token-1", "device-token-2", "device-token-3"];
+        let devices = ["device-token-1", "device-token-2", "device-token-3"];
         let mut apns_sent = Vec::new();
 
         for (idx, dev) in devices.iter().enumerate() {

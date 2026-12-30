@@ -728,7 +728,6 @@ async fn interrupted_upgrade_transfer_cannot_claim_candidate_device_cleanup_comp
         run_cleanup, CleanupEffects, CleanupTarget, Completion, CredentialRetention, LogoutRequest,
         RedisCleanupStore, WorkFailure, WorkStatus,
     };
-    use catbird::services::petrel_storage::ClientSessionData;
     use catbird::services::revocation::RevokeOutcome;
     struct Effects<'a>(&'a PushRegistry);
     #[async_trait::async_trait]
