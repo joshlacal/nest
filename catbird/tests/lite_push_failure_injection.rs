@@ -675,7 +675,7 @@ async fn queue_ack_failure_after_persisted_acceptance_restarts_without_resending
 }
 
 #[tokio::test]
-async fn chat_mute_writer_completes_during_inflight_send_and_suppresses_next_event() {
+async fn chat_mute_writer_waits_for_inflight_send_fence_before_returning() {
     let fixture = Fixture::new(1).await;
     let token = format!("{:064x}", 1);
     fixture
@@ -691,29 +691,21 @@ async fn chat_mute_writer_completes_during_inflight_send_and_suppresses_next_eve
         .unwrap();
     let scheduler =
         catbird::services::chat_poll::scheduler::ChatPollScheduler::new(fixture.pool.clone());
-    // Account lock is released before APNs network I/O, so muting completes immediately
-    // without waiting for the in-flight APNs timeout.
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        scheduler.set_convo_muted(RECIPIENT, CONVO, true),
-    )
-    .await
-    .expect("conversation mute must not block on in-flight APNs send")
-    .unwrap();
-    worker.await.unwrap().unwrap();
-    assert_eq!(fixture.fake.attempts_for(&token).await, 1);
-
-    // Subsequent queued chat message for the muted conversation is suppressed by the pre-send fence.
-    let mut second = fixture.event.clone();
-    second.message_id = "msg-after-mute".to_string();
-    second.log_rev = Some("rev-0002".to_string());
-    enqueue_push(&fixture.pool, &second, 0).await.unwrap();
-    assert_eq!(fixture.process_with_new_worker().await, 1);
-    assert_eq!(
-        fixture.fake.attempts_for(&token).await,
-        1,
-        "subsequent chat message must be suppressed after set_convo_muted"
+    let mut mute =
+        tokio::spawn(async move { scheduler.set_convo_muted(RECIPIENT, CONVO, true).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut mute)
+            .await
+            .is_err(),
+        "a conversation mute must share the account lock held through the send fence"
     );
+    worker.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), mute)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.fake.attempts_for(&token).await, 1);
 }
 
 #[tokio::test]

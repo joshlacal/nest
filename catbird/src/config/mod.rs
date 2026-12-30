@@ -356,7 +356,7 @@ pub struct PushConfig {
     /// Max queue rows to lease per poll
     #[serde(default = "default_push_queue_batch_size")]
     pub queue_batch_size: u32,
-    /// Max queue rows processed concurrently per batch (default: 8)
+    /// Max queue rows processed concurrently per batch (default: 4, keeping headroom in the 16-connection push_db pool while fence transactions span provider I/O)
     #[serde(default = "default_push_worker_concurrency")]
     pub worker_concurrency: usize,
     /// Max active devices per account (default: 10)
@@ -545,7 +545,7 @@ fn default_push_queue_batch_size() -> u32 {
 }
 
 fn default_push_worker_concurrency() -> usize {
-    8
+    4
 }
 
 fn default_max_active_devices_per_account() -> i64 {

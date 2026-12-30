@@ -351,81 +351,6 @@ impl PushQueue {
         Ok(row.is_some())
     }
 
-    /// Record durable delivery intent on an existing Postgres transaction before
-    /// crossing the APNs/FCM boundary. Caller must commit the transaction before
-    /// starting network I/O so an intent without a recorded response on restart
-    /// is visible as `attempting` and quarantined as `held`.
-    pub async fn begin_device_attempt_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, Postgres>,
-        row: &QueueRow,
-        device: &RegistrationRow,
-        lease_token: uuid::Uuid,
-    ) -> Result<DeviceAttempt> {
-        let event_key = sqlx::query_scalar::<_, String>(
-            "SELECT dedupe_key FROM push_event_queue WHERE id=$1 AND lease_token=$2 AND leased_until >= NOW() AND delivery_hold_reason IS NULL",
-        )
-        .bind(row.id)
-        .bind(lease_token)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some(event_key) = event_key else {
-            return Ok(DeviceAttempt::LeaseLost);
-        };
-        sqlx::query("INSERT INTO push_event_receipts(dedupe_key,recipient_did,auth_generation) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(&event_key)
-            .bind(&row.recipient_did)
-            .bind(row.auth_generation)
-            .execute(&mut **tx)
-            .await?;
-        let event_state = sqlx::query_scalar::<_, String>(
-            "SELECT state FROM push_event_receipts WHERE dedupe_key=$1 FOR UPDATE",
-        )
-        .bind(&event_key)
-        .fetch_one(&mut **tx)
-        .await?;
-        if event_state == "completed" {
-            return Ok(DeviceAttempt::AlreadyFinished);
-        }
-        if event_state == "held" {
-            return Ok(DeviceAttempt::Held);
-        }
-        let prior = sqlx::query("SELECT state, attempts, delivery_id FROM push_device_deliveries WHERE dedupe_key=$1 AND device_id=$2 FOR UPDATE")
-            .bind(&event_key)
-            .bind(device.id)
-            .fetch_optional(&mut **tx)
-            .await?;
-        let outcome = if let Some(prior) = prior {
-            let status: String = prior.try_get("state")?;
-            let attempts: i32 = prior.try_get("attempts")?;
-            if status == "accepted" || status == "invalid" {
-                DeviceAttempt::AlreadyFinished
-            } else if status == "retry" && attempts < 5 {
-                sqlx::query("UPDATE push_device_deliveries SET state='attempting', attempts=attempts+1, updated_at=NOW() WHERE dedupe_key=$1 AND device_id=$2")
-                    .bind(&event_key)
-                    .bind(device.id)
-                    .execute(&mut **tx)
-                    .await?;
-                DeviceAttempt::Send(prior.try_get("delivery_id")?)
-            } else {
-                sqlx::query("UPDATE push_device_deliveries SET state='held', last_error=CASE WHEN state='attempting' THEN 'ambiguous_process_interruption' WHEN state='retry' THEN 'retry_limit' ELSE last_error END, updated_at=NOW() WHERE dedupe_key=$1 AND device_id=$2")
-                    .bind(&event_key)
-                    .bind(device.id)
-                    .execute(&mut **tx)
-                    .await?;
-                DeviceAttempt::Held
-            }
-        } else {
-            let delivery_id = sqlx::query_scalar::<_, uuid::Uuid>("INSERT INTO push_device_deliveries(dedupe_key,device_id,state) VALUES($1,$2,'attempting') RETURNING delivery_id")
-                .bind(&event_key)
-                .bind(device.id)
-                .fetch_one(&mut **tx)
-                .await?;
-            DeviceAttempt::Send(delivery_id)
-        };
-        Ok(outcome)
-    }
-
     /// Commit an intent before crossing the APNs boundary. An intent without a
     /// recorded response on restart is ambiguous, and is held for inspection.
     pub async fn begin_device_attempt(
@@ -435,9 +360,48 @@ impl PushQueue {
         lease_token: uuid::Uuid,
     ) -> Result<DeviceAttempt> {
         let mut tx = self.db_pool.begin().await?;
-        let outcome = self
-            .begin_device_attempt_tx(&mut tx, row, device, lease_token)
-            .await?;
+        let event_key = sqlx::query_scalar::<_, String>(
+            "SELECT dedupe_key FROM push_event_queue WHERE id=$1 AND lease_token=$2 AND leased_until >= NOW() AND delivery_hold_reason IS NULL",
+        ).bind(row.id).bind(lease_token).fetch_optional(&mut *tx).await?;
+        let Some(event_key) = event_key else {
+            return Ok(DeviceAttempt::LeaseLost);
+        };
+        sqlx::query("INSERT INTO push_event_receipts(dedupe_key,recipient_did,auth_generation) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(&event_key).bind(&row.recipient_did).bind(row.auth_generation)
+            .execute(&mut *tx).await?;
+        let event_state = sqlx::query_scalar::<_, String>(
+            "SELECT state FROM push_event_receipts WHERE dedupe_key=$1 FOR UPDATE",
+        )
+        .bind(&event_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if event_state == "completed" {
+            return Ok(DeviceAttempt::AlreadyFinished);
+        }
+        if event_state == "held" {
+            return Ok(DeviceAttempt::Held);
+        }
+        let prior = sqlx::query("SELECT state, attempts, delivery_id FROM push_device_deliveries WHERE dedupe_key=$1 AND device_id=$2 FOR UPDATE")
+            .bind(&event_key).bind(device.id).fetch_optional(&mut *tx).await?;
+        let outcome = if let Some(prior) = prior {
+            let status: String = prior.try_get("state")?;
+            let attempts: i32 = prior.try_get("attempts")?;
+            if status == "accepted" || status == "invalid" {
+                DeviceAttempt::AlreadyFinished
+            } else if status == "retry" && attempts < 5 {
+                sqlx::query("UPDATE push_device_deliveries SET state='attempting', attempts=attempts+1, updated_at=NOW() WHERE dedupe_key=$1 AND device_id=$2")
+                    .bind(&event_key).bind(device.id).execute(&mut *tx).await?;
+                DeviceAttempt::Send(prior.try_get("delivery_id")?)
+            } else {
+                sqlx::query("UPDATE push_device_deliveries SET state='held', last_error=CASE WHEN state='attempting' THEN 'ambiguous_process_interruption' WHEN state='retry' THEN 'retry_limit' ELSE last_error END, updated_at=NOW() WHERE dedupe_key=$1 AND device_id=$2")
+                    .bind(&event_key).bind(device.id).execute(&mut *tx).await?;
+                DeviceAttempt::Held
+            }
+        } else {
+            let delivery_id = sqlx::query_scalar::<_, uuid::Uuid>("INSERT INTO push_device_deliveries(dedupe_key,device_id,state) VALUES($1,$2,'attempting') RETURNING delivery_id")
+                .bind(&event_key).bind(device.id).fetch_one(&mut *tx).await?;
+            DeviceAttempt::Send(delivery_id)
+        };
         tx.commit().await?;
         Ok(outcome)
     }

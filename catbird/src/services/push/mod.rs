@@ -965,37 +965,8 @@ impl PushServices {
                 let mut cached_rollup: Option<Option<rollup::RollupSummary>> = None;
 
                 for (registration, mut notification) in deliveries {
-                    let is_fcm_platform = matches!(
-                        registration.platform.to_ascii_lowercase().as_str(),
-                        "android" | "fcm"
-                    );
-                    let (apns_sender, fcm_sender) = if is_fcm_platform {
-                        let Some(fcm) = self.fcm.clone() else {
-                            tracing::debug!(
-                                did = %registration.did,
-                                device_id = %registration.id,
-                                platform = %registration.platform,
-                                "Skipping FCM device because FCM is not configured"
-                            );
-                            continue;
-                        };
-                        (None, Some(fcm))
-                    } else {
-                        let Some(apns) = self.apns.clone() else {
-                            tracing::debug!(
-                                did = %registration.did,
-                                device_id = %registration.id,
-                                platform = %registration.platform,
-                                "Skipping APNs device because APNs is not configured"
-                            );
-                            continue;
-                        };
-                        (Some(apns), None)
-                    };
-
-                    // Phase 1: Run pre-send fence, durable delivery intent, and optional
-                    // rollup inside a single short Postgres transaction, then commit and
-                    // release both the DB connection and advisory locks before network I/O.
+                    // Enforce final pre-send security fence inside a serialized transaction
+                    // holding account + device advisory locks through provider delivery.
                     let mut tx = match self.queue.pool().begin().await {
                         Ok(t) => t,
                         Err(err) => {
@@ -1038,7 +1009,53 @@ impl PushServices {
                     };
 
                     match fence_outcome {
-                        PreSendFenceOutcome::Authorized => {}
+                        PreSendFenceOutcome::Authorized => {
+                            if rollup::is_rollup_eligible(&row.notification_type) {
+                                if let (Some(collapse_key), Some(_subject_uri)) = (
+                                    notification.collapse_id.as_deref(),
+                                    row.subject_uri.as_deref(),
+                                ) {
+                                    let summary = match &cached_rollup {
+                                        Some(cached) => cached.clone(),
+                                        None => {
+                                            let actor_label = notification
+                                                .custom_data
+                                                .get("actorLabel")
+                                                .map(String::as_str)
+                                                .unwrap_or("Someone");
+                                            match rollup::record_and_summarize_tx(
+                                                &mut tx,
+                                                &row,
+                                                collapse_key,
+                                                actor_label,
+                                                time::OffsetDateTime::now_utc(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(res) => {
+                                                    cached_rollup = Some(res.clone());
+                                                    res
+                                                }
+                                                Err(err) => {
+                                                    let _ = tx.rollback().await;
+                                                    transient_error = Some(err);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if let Some(summary) = summary {
+                                        let has_subject_text = notification.subtitle.is_some();
+                                        decision::apply_rollup_title(
+                                            &mut notification,
+                                            &row.notification_type,
+                                            &summary,
+                                            has_subject_text,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         PreSendFenceOutcome::Revoked => {
                             let _ = tx.commit().await;
                             tracing::info!(
@@ -1093,9 +1110,41 @@ impl PushServices {
                         }
                     }
 
+                    let is_fcm_platform = matches!(
+                        registration.platform.to_ascii_lowercase().as_str(),
+                        "android" | "fcm"
+                    );
+                    let (apns_sender, fcm_sender) = if is_fcm_platform {
+                        let Some(fcm) = self.fcm.clone() else {
+                            let _ = tx.commit().await;
+                            tracing::debug!(
+                                did = %registration.did,
+                                device_id = %registration.id,
+                                platform = %registration.platform,
+                                "Skipping FCM device because FCM is not configured"
+                            );
+                            continue;
+                        };
+                        (None, Some(fcm))
+                    } else {
+                        let Some(apns) = self.apns.clone() else {
+                            let _ = tx.commit().await;
+                            tracing::debug!(
+                                did = %registration.did,
+                                device_id = %registration.id,
+                                platform = %registration.platform,
+                                "Skipping APNs device because APNs is not configured"
+                            );
+                            continue;
+                        };
+                        (Some(apns), None)
+                    };
+
+                    // Durable intent commits independently while this transaction
+                    // keeps the account/device revocation lock through the send.
                     let delivery_id = match self
                         .queue
-                        .begin_device_attempt_tx(&mut tx, &row, &registration, lease_token)
+                        .begin_device_attempt(&row, &registration, lease_token)
                         .await
                     {
                         Ok(DeviceAttempt::Send(id)) => id,
@@ -1104,85 +1153,25 @@ impl PushServices {
                             continue;
                         }
                         Ok(DeviceAttempt::Held) => {
-                            if let Err(err) = tx.commit().await {
-                                transient_error = Some(err.into());
-                                break;
-                            }
                             has_held_delivery = true;
+                            let _ = tx.commit().await;
                             continue;
                         }
                         Ok(DeviceAttempt::LeaseLost) => {
-                            let _ = tx.rollback().await;
                             is_lease_lost = true;
+                            let _ = tx.commit().await;
                             break;
                         }
                         Err(err) => {
-                            let _ = tx.rollback().await;
                             transient_error = Some(err);
+                            let _ = tx.rollback().await;
                             break;
                         }
                     };
-
-                    if rollup::is_rollup_eligible(&row.notification_type) {
-                        if let (Some(collapse_key), Some(_subject_uri)) = (
-                            notification.collapse_id.as_deref(),
-                            row.subject_uri.as_deref(),
-                        ) {
-                            let summary = match &cached_rollup {
-                                Some(cached) => cached.clone(),
-                                None => {
-                                    let actor_label = notification
-                                        .custom_data
-                                        .get("actorLabel")
-                                        .map(String::as_str)
-                                        .unwrap_or("Someone");
-                                    match rollup::record_and_summarize_tx(
-                                        &mut tx,
-                                        &row,
-                                        collapse_key,
-                                        actor_label,
-                                        time::OffsetDateTime::now_utc(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(res) => {
-                                            cached_rollup = Some(res.clone());
-                                            res
-                                        }
-                                        Err(err) => {
-                                            let _ = tx.rollback().await;
-                                            transient_error = Some(err);
-                                            break;
-                                        }
-                                    }
-                                }
-                            };
-                            if let Some(summary) = summary {
-                                let has_subject_text = notification.subtitle.is_some();
-                                decision::apply_rollup_title(
-                                    &mut notification,
-                                    &row.notification_type,
-                                    &summary,
-                                    has_subject_text,
-                                );
-                            }
-                        }
-                    }
-
-                    // Commit the pre-send fence, durable `attempting` intent, and rollup
-                    // BEFORE starting APNs/FCM network I/O. This releases the `push_db`
-                    // connection and both `pg_advisory_xact_lock` locks immediately.
-                    if let Err(err) = tx.commit().await {
-                        transient_error = Some(err.into());
-                        break;
-                    }
-
                     notification
                         .custom_data
                         .insert("pushDeliveryId".to_string(), delivery_id.to_string());
 
-                    // Phase 2 & 3: Perform network I/O with zero DB connections or advisory
-                    // locks held, then persist the delivery outcome in a separate short write.
                     if let Some(fcm) = fcm_sender {
                         let send_fut = fcm.send(&registration, &notification);
                         let send_res = match tokio::time::timeout(send_timeout, send_fut).await {
@@ -1195,6 +1184,7 @@ impl PushServices {
                                         Some("ambiguous_fcm_timeout"),
                                     )
                                     .await?;
+                                let _ = tx.commit().await;
                                 tracing::warn!(id = row.id, %delivery_id, "FCM acceptance unknown after timeout; holding device delivery");
                                 has_held_delivery = true;
                                 continue;
@@ -1213,6 +1203,7 @@ impl PushServices {
                         self.queue
                             .record_device_outcome(delivery_id, delivery_state, reason)
                             .await?;
+                        let _ = tx.commit().await;
 
                         match send_res {
                             Ok(()) => {}
@@ -1266,6 +1257,7 @@ impl PushServices {
                                         Some("ambiguous_apns_timeout"),
                                     )
                                     .await?;
+                                let _ = tx.commit().await;
                                 tracing::warn!(id = row.id, %delivery_id, "APNs acceptance unknown after timeout; holding device delivery");
                                 has_held_delivery = true;
                                 continue;
@@ -1286,6 +1278,7 @@ impl PushServices {
                         self.queue
                             .record_device_outcome(delivery_id, delivery_state, reason)
                             .await?;
+                        let _ = tx.commit().await;
 
                         match send_res {
                             Ok(delivered_env) => {

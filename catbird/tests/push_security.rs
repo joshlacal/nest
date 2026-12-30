@@ -820,8 +820,7 @@ async fn test_mid_send_auth_revocation_serialization_barrier() {
     .await
     .unwrap();
 
-    // Set up barriers in fake APNs to pause send while verifying the advisory
-    // lock and DB connection were already released before network I/O.
+    // Set up barriers in fake APNs so send holds transaction and advisory lock
     let enter_barrier = Arc::new(Barrier::new(2));
     let exit_barrier = Arc::new(Barrier::new(2));
     let mut apns_barrier =
@@ -853,15 +852,17 @@ async fn test_mid_send_auth_revocation_serialization_barrier() {
         }
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), mutator_handle)
-        .await
-        .expect("mark_auth_revoked must complete without waiting on in-flight APNs send")
-        .unwrap();
-    assert!(mutator_done.load(Ordering::SeqCst));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !mutator_done.load(Ordering::SeqCst),
+        "mark_auth_revoked must be blocked by advisory lock while APNs send is in flight"
+    );
 
     wait_for_test_barrier(&exit_barrier).await;
     worker_handle.await.unwrap().unwrap();
-    // First notification (authorized at dispatch) was delivered
+    mutator_handle.await.unwrap();
+    assert!(mutator_done.load(Ordering::SeqCst));
+    // First notification was delivered
     assert_eq!(fake_apns.sends.lock().await.len(), 1);
 
     // Enqueue second push event for same recipient
@@ -1026,14 +1027,16 @@ async fn test_mid_send_activity_unsubscribe_serialization_barrier() {
         }
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), mutator_handle)
-        .await
-        .expect("unsubscribe must complete without waiting on in-flight APNs send")
-        .unwrap();
-    assert!(mutator_done.load(Ordering::SeqCst));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !mutator_done.load(Ordering::SeqCst),
+        "Unsubscribe must be blocked by advisory lock during APNs send"
+    );
 
     wait_for_test_barrier(&exit_barrier).await;
     worker_handle.await.unwrap().unwrap();
+    mutator_handle.await.unwrap();
+    assert!(mutator_done.load(Ordering::SeqCst));
 
     assert_eq!(fake_apns.sends.lock().await.len(), 1);
 
@@ -1161,14 +1164,16 @@ async fn test_mid_send_thread_mute_serialization_barrier() {
         }
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), mutator_handle)
-        .await
-        .expect("mute_thread must complete without waiting on in-flight APNs send")
-        .unwrap();
-    assert!(mutator_done.load(Ordering::SeqCst));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !mutator_done.load(Ordering::SeqCst),
+        "mute_thread must be blocked by advisory lock during APNs send"
+    );
 
     wait_for_test_barrier(&exit_barrier).await;
     worker_handle.await.unwrap().unwrap();
+    mutator_handle.await.unwrap();
+    assert!(mutator_done.load(Ordering::SeqCst));
 
     assert_eq!(fake_apns.sends.lock().await.len(), 1);
 
@@ -3206,139 +3211,6 @@ async fn reset_chat_uses_complete_empty_snapshot_and_prime_then_independent_push
     provider.verify().await;
 }
 
-/// Verifies that a single device delivery checks out at most one `push_db`
-/// connection at any instant and holds zero connections and zero advisory locks
-/// while awaiting APNs network I/O.
-#[tokio::test]
-async fn test_single_connection_pool_and_zero_locks_held_during_apns_await() {
-    let test_db = TestDb::new().await;
-    test_db.run_hardening_migration().await;
-    let auth_store = test_db.auth_store.clone();
-
-    let base_url = cleanup_auth::disposable_url("DATABASE_URL", "postgres", 5432);
-    let mut test_url = url::Url::parse(&base_url).unwrap();
-    test_url.set_path(&test_db.db_name);
-
-    // A 1-connection pool guarantees that checking out a second connection
-    // while holding an outer transaction would deadlock and hit acquire_timeout.
-    let single_conn_pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(std::time::Duration::from_secs(2))
-        .connect(test_url.as_str())
-        .await
-        .expect("single-connection pool");
-
-    let enter_barrier = Arc::new(Barrier::new(2));
-    let exit_barrier = Arc::new(Barrier::new(2));
-    let fake_apns = Arc::new(ObservingFakeApns::with_barriers(
-        enter_barrier.clone(),
-        exit_barrier.clone(),
-    ));
-
-    let services = Arc::new(
-        make_services(single_conn_pool.clone(), auth_store.clone())
-            .with_apns_sender(fake_apns.clone()),
-    );
-    let state = make_test_app_state(
-        single_conn_pool.clone(),
-        services.clone(),
-        auth_store.clone(),
-    )
-    .await;
-
-    let recipient_did = "did:plc:single_conn_user";
-    let token = "1111222233334444555566667777888811112222333344445555666677778888";
-    let session = make_session(&auth_store, recipient_did).await;
-    let reg_input = RegisterPushInput {
-        service_did: "did:web:push.catbird.blue".to_string(),
-        token: token.to_string(),
-        platform: "ios".to_string(),
-        app_id: "blue.catbird".to_string(),
-        age_restricted: Some(false),
-    };
-    register(&services, &auth_store, &session, &reg_input)
-        .await
-        .unwrap();
-
-    sqlx::query(
-        r#"
-        INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
-        VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
-        "#,
-    )
-    .bind(recipient_did)
-    .execute(&single_conn_pool)
-    .await
-    .unwrap();
-
-    sqlx::query(
-        r#"
-        INSERT INTO push_event_queue (
-            recipient_did, actor_did, notification_type, event_cid, event_path,
-            event_record_json, event_timestamp, dedupe_key, available_at, auth_generation
-        )
-        VALUES ($1, 'did:plc:actor', 'like', 'bafy-single-1', 'app.bsky.feed.like/s1',
-                '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, 'dedupe-single-1', NOW(),
-                (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
-        "#,
-    )
-    .bind(recipient_did)
-    .execute(&single_conn_pool)
-    .await
-    .unwrap();
-
-    let worker_handle = tokio::spawn({
-        let s = services.clone();
-        let st = state.clone();
-        async move { s.process_queue_batch(&st).await }
-    });
-
-    // Pause right inside APNs send.
-    wait_for_test_barrier(&enter_barrier).await;
-
-    // Acquire the ONLY connection in the pool AND the account+device advisory
-    // locks while the APNs call is in flight. Both must succeed immediately.
-    let mut tx = tokio::time::timeout(std::time::Duration::from_secs(2), single_conn_pool.begin())
-        .await
-        .expect("pool must have zero connections held during APNs await")
-        .unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        catbird::services::push::lock::acquire_account_and_device_lock(
-            &mut tx,
-            recipient_did,
-            token,
-        ),
-    )
-    .await
-    .expect("advisory locks must not be held during APNs await")
-    .unwrap();
-
-    // Verify `attempting` intent is already durably committed before APNs returns.
-    let state_in_flight: String = sqlx::query_scalar(
-        "SELECT state FROM push_device_deliveries WHERE dedupe_key = 'dedupe-single-1'",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    assert_eq!(state_in_flight, "attempting");
-    tx.commit().await.unwrap();
-
-    // Release APNs send and verify clean completion.
-    wait_for_test_barrier(&exit_barrier).await;
-    let processed = worker_handle.await.unwrap().unwrap();
-    assert_eq!(processed, 1);
-    assert_eq!(fake_apns.sends.lock().await.len(), 1);
-
-    let final_state: String = sqlx::query_scalar(
-        "SELECT state FROM push_device_deliveries WHERE dedupe_key = 'dedupe-single-1'",
-    )
-    .fetch_one(&single_conn_pool)
-    .await
-    .unwrap();
-    assert_eq!(final_state, "accepted");
-}
-
 /// Verifies that a stalled APNs call on one row does not block other rows in
 /// the same claimed batch from completing concurrently.
 #[tokio::test]
@@ -3671,11 +3543,12 @@ async fn test_simulated_crash_during_apns_await_holds_delivery_without_duplicate
     assert_eq!(state_after_recovery, "held");
 }
 
-/// Load test verifying that `worker_concurrency = 8` on a 16-connection `push_db`
-/// pool processes a full 32-row batch with simulated APNs latency and zero
-/// pool-acquisition timeouts or deadlocks.
+/// Load test verifying that the default bounded worker (`worker_concurrency = 4`)
+/// on a 16-connection `push_db` pool processes a full 32-row batch with simulated
+/// APNs latency and zero pool-acquisition timeouts or deadlocks while fence
+/// transactions remain held across provider I/O.
 #[tokio::test]
-async fn test_worker_concurrency_8_with_16_connection_pool_no_starvation() {
+async fn test_bounded_worker_concurrency_with_16_connection_pool_no_starvation() {
     let test_db = TestDb::new().await;
     test_db.run_hardening_migration().await;
     let auth_store = test_db.auth_store.clone();
@@ -3698,7 +3571,7 @@ async fn test_worker_concurrency_8_with_16_connection_pool_no_starvation() {
     let config = PushConfig {
         service_did: Some("did:web:push.catbird.blue".to_string()),
         queue_batch_size: 32,
-        worker_concurrency: 8,
+        worker_concurrency: 4,
         ..Default::default()
     };
 
