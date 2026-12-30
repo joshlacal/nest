@@ -15,6 +15,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 nest_ci="$repo/.github/workflows/nest-ci.yml"
 release_wf="$repo/.github/workflows/release-binaries.yml"
+intel_e2e_wf="$repo/.github/workflows/catbird-intel-e2e.yml"
 service_test_action="$repo/.github/actions/nest-service-test/action.yml"
 static_checks_action="$repo/.github/actions/nest-static-checks/action.yml"
 
@@ -24,7 +25,7 @@ trap 'rm -rf "$fixture"' EXIT
 # Validate YAML syntax when ruby is available (standard library on ubuntu-latest/macOS).
 if command -v ruby >/dev/null 2>&1; then
   ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }' \
-    "$nest_ci" "$release_wf" "$service_test_action" "$static_checks_action"
+    "$nest_ci" "$release_wf" "$intel_e2e_wf" "$service_test_action" "$static_checks_action"
 fi
 
 # Extract a step's `run: |` block scalar from a workflow file without third-party YAML deps.
@@ -78,14 +79,15 @@ PY
 
 # Verify structural workflow invariants (triggers, exact unprefixed check job names,
 # shared composite actions, permission boundaries, and publish gating).
-python3 - "$nest_ci" "$release_wf" "$service_test_action" "$static_checks_action" <<'PY'
+python3 - "$nest_ci" "$release_wf" "$intel_e2e_wf" "$service_test_action" "$static_checks_action" <<'PY'
 import re
 import sys
 
 nest_ci = open(sys.argv[1], encoding="utf-8").read()
 release_wf = open(sys.argv[2], encoding="utf-8").read()
-service_action = open(sys.argv[3], encoding="utf-8").read()
-static_action = open(sys.argv[4], encoding="utf-8").read()
+intel_e2e_wf = open(sys.argv[3], encoding="utf-8").read()
+service_action = open(sys.argv[4], encoding="utf-8").read()
+static_action = open(sys.argv[5], encoding="utf-8").read()
 
 def assert_contains(text, needle, label):
     if needle not in text:
@@ -199,12 +201,44 @@ assert_contains(
 assert_contains(rel_jobs["publish"], "packages: write", "publish packages: write permission")
 assert_contains(rel_jobs["publish"], "id-token: write", "publish id-token: write permission")
 assert_contains(rel_jobs["publish"], "attestations: write", "publish attestations: write permission")
+
+# 4. catbird-intel-e2e.yml invariants (gated mandatory private Intel E2E workflow)
+on_block_intel = intel_e2e_wf.split("\npermissions:", 1)[0]
+assert_contains(on_block_intel, "\n  pull_request:", "catbird-intel-e2e pull_request trigger")
+assert_contains(on_block_intel, "\n  push:\n    branches: [main]", "catbird-intel-e2e main push trigger")
+assert_contains(on_block_intel, "\n  workflow_dispatch:", "catbird-intel-e2e workflow_dispatch trigger")
+assert_contains(intel_e2e_wf, "\npermissions:\n  contents: read\n", "catbird-intel-e2e read-only permissions")
+assert_contains(intel_e2e_wf, 'CATBIRD_REQUIRE_INTEL_E2E: "1"', "catbird-intel-e2e mandatory strict E2E env")
+
+intel_jobs = split_jobs(intel_e2e_wf)
+assert_contains(
+    intel_jobs["intel-e2e"],
+    "vars.CATBIRD_INTEL_E2E_ENABLED == 'true'",
+    "catbird-intel-e2e provisioned variable gate",
+)
+assert_contains(
+    intel_jobs["intel-e2e"],
+    "github.event.pull_request.head.repo.full_name == github.repository",
+    "catbird-intel-e2e same-repo PR guard",
+)
+assert_contains(
+    intel_jobs["intel-e2e"],
+    "persist-credentials: false",
+    "catbird-intel-e2e checkout persist-credentials: false",
+)
+assert_contains(
+    intel_jobs["intel-e2e"],
+    "run: cargo test --locked --test intel_xrpc_proxy_tests intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel -- --exact",
+    "catbird-intel-e2e exact live E2E test invocation",
+)
 PY
 
 resolve_script="$fixture/resolve-services.sh"
 detect_script="$fixture/detect-affected-services.sh"
+intel_token_script="$fixture/require-intel-token.sh"
 extract_step_run "$nest_ci" "Resolve services" "$resolve_script"
 extract_step_run "$release_wf" "Detect affected services" "$detect_script"
+extract_step_run "$intel_e2e_wf" "Require catbird-intel access token" "$intel_token_script"
 
 # Build a temporary Git repo with isolated commits for every change shape.
 git_repo="$fixture/repo"
@@ -419,5 +453,15 @@ assert_main_check_names "release-binaries/dispatch-catbird-checks" '["catbird"]'
   EVENT_NAME=workflow_dispatch INPUT_SERVICES="catbird"
 assert_main_check_names "release-binaries/dispatch-circle-checks" '["circle-appview"]' "true" \
   EVENT_NAME=workflow_dispatch INPUT_SERVICES="circle-appview"
+
+# 4. catbird-intel-e2e.yml token gate MUST fail closed when unset and pass when set.
+summary_file="$fixture/intel_step_summary"
+: > "$summary_file"
+if env -i PATH="$PATH" GITHUB_STEP_SUMMARY="$summary_file" CATBIRD_INTEL_READ_TOKEN="" sh "$intel_token_script" >/dev/null 2>&1; then
+  printf 'FAIL [catbird-intel-e2e/missing-token]: expected non-zero exit when CATBIRD_INTEL_READ_TOKEN is unset\n' >&2
+  exit 1
+fi
+grep -q "failed closed" "$summary_file"
+env -i PATH="$PATH" GITHUB_STEP_SUMMARY="$summary_file" CATBIRD_INTEL_READ_TOKEN="dummy-token" sh "$intel_token_script"
 
 printf 'workflow service selection and exact main check name tests passed\n'
