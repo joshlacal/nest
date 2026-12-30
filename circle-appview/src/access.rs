@@ -641,8 +641,9 @@ async fn ensure_active_accounts_owned(
 
     if let Some(relay) = &state.config.identity_relay_url {
         if !crate::identity_events::is_healthy(&state.db, relay.as_str()).await? {
-            return Err(AppError::UnsupportedPds(
-                "Account lifecycle synchronization is not ready".into(),
+            return Err(AppError::service_unavailable(
+                "Account lifecycle synchronization is not ready",
+                crate::error::DEFAULT_RETRY_AFTER_SECS,
             ));
         }
     }
@@ -989,7 +990,7 @@ async fn verify_members_access_owned(
 
 /// Batched equivalent of [`check_member_access`]: verifies `user_did` has read
 /// access to every distinct Space in `space_uris` with identical fail-closed
-/// error mapping (`NotFound`, `AccessRemoved`, `Forbidden`, `UnsupportedPds`).
+/// error mapping (`NotFound`, `AccessRemoved`, `Forbidden`, `ServiceUnavailable`).
 pub fn check_members_access<'a, I>(
     state: &'a AppState,
     space_uris: I,

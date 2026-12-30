@@ -1,5 +1,6 @@
 mod support;
 
+use axum::http::{header::RETRY_AFTER, StatusCode};
 use axum::response::IntoResponse;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -8,7 +9,7 @@ use circle_appview::{
     access::{self, ActiveSpaceCredential},
     auth::{DidDocument, DidResolver, DidService, PublicKeyJwk, VerificationMethod},
     config::{AppState, Config},
-    error::AppError,
+    error::{AppError, DEFAULT_RETRY_AFTER_SECS},
     feed, notifications,
     space_client::{
         MockSpaceHostTransport, SpaceAppAccess, SpaceClient, SpaceClientDeps, SpaceConfig,
@@ -236,10 +237,15 @@ async fn seed_circle(
     (space_uri, tid)
 }
 
-fn error_signature(res: Result<(), AppError>) -> Result<(), (u16, String)> {
+fn error_signature(res: Result<(), AppError>) -> Result<(), (u16, Option<String>)> {
     res.map_err(|err| {
         let resp = err.into_response();
-        (resp.status().as_u16(), format!("{:?}", resp.status()))
+        let retry_after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        (resp.status().as_u16(), retry_after)
     })
 }
 
@@ -250,6 +256,8 @@ fn error_variant_name(res: &Result<(), AppError>) -> &'static str {
         Err(AppError::Forbidden(_)) => "Forbidden",
         Err(AppError::NotFound(_)) => "NotFound",
         Err(AppError::UnsupportedPds(_)) => "UnsupportedPds",
+        Err(AppError::ServiceUnavailable { .. }) => "ServiceUnavailable",
+        Err(AppError::UpstreamUnavailable(_)) => "UpstreamUnavailable",
         Err(AppError::Unauthorized(_)) => "Unauthorized",
         Err(AppError::InvalidRequest(_)) => "InvalidRequest",
         Err(AppError::Conflict(_)) => "Conflict",
@@ -399,7 +407,7 @@ async fn batched_access_parity_with_single_space_check(pool: PgPool) {
     assert_eq!(error_variant_name(&single), "Forbidden");
     assert_eq!(error_variant_name(&batched), "Forbidden");
 
-    // Clean label and test unhealthy relay -> UnsupportedPds
+    // Clean label and test unhealthy relay -> 503 ServiceUnavailable with DEFAULT_RETRY_AFTER_SECS
     sqlx::query("DELETE FROM moderation_account_labels WHERE did = $1")
         .bind(VIEWER_DID)
         .execute(&f.pool)
@@ -412,9 +420,14 @@ async fn batched_access_parity_with_single_space_check(pool: PgPool) {
         .unwrap();
     let single = access::check_member_access(&f.state, &space_ok, VIEWER_DID).await;
     let batched = access::check_members_access(&f.state, [space_ok.as_str()], VIEWER_DID).await;
-    assert_eq!(error_variant_name(&single), "UnsupportedPds");
-    assert_eq!(error_variant_name(&batched), "UnsupportedPds");
-    assert_eq!(error_signature(single), error_signature(batched));
+    assert_eq!(error_variant_name(&single), "ServiceUnavailable");
+    assert_eq!(error_variant_name(&batched), "ServiceUnavailable");
+    let expected_sig = Err((
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        Some(DEFAULT_RETRY_AFTER_SECS.to_string()),
+    ));
+    assert_eq!(error_signature(single), expected_sig);
+    assert_eq!(error_signature(batched), expected_sig);
 }
 
 #[sqlx::test(migrations = "./migrations")]
