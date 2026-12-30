@@ -279,6 +279,8 @@ circle_only_sha=$(make_commit "circle-only" "circle-appview/src/main.rs" "// cir
 docs_only_sha=$(make_commit "docs-only" "README.md" "# updated docs")
 provenance_conf_sha=$(make_commit "provenance-conf" "scripts/canonical-sibling-provenance.conf" "PETREL_COMMIT=def")
 provenance_script_sha=$(make_commit "provenance-script" "scripts/check-canonical-sibling-provenance.sh" "#!/usr/bin/env bash\n# updated")
+toolchain_toml_sha=$(make_commit "toolchain-toml" "rust-toolchain.toml" '[toolchain]\nchannel = "1.97.1"')
+toolchain_script_sha=$(make_commit "toolchain-script" "scripts/check-rust-toolchain.sh" "#!/usr/bin/env bash\n# updated")
 workflow_sha=$(make_commit "workflow-change" ".github/workflows/nest-ci.yml" "name: ci-updated")
 action_sha=$(make_commit "action-change" ".github/actions/nest-service-test/action.yml" "name: test-updated")
 
@@ -415,6 +417,10 @@ assert_main_check_names "release-binaries/push-provenance-conf" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$provenance_conf_sha"
 assert_main_check_names "release-binaries/push-provenance-script" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$provenance_script_sha"
+assert_main_check_names "release-binaries/push-toolchain-toml" "$both" "true" \
+  EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$toolchain_toml_sha"
+assert_main_check_names "release-binaries/push-toolchain-script" "$both" "true" \
+  EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$toolchain_script_sha"
 assert_main_check_names "release-binaries/push-workflow-change" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$workflow_sha"
 assert_main_check_names "release-binaries/push-action-change" "$both" "true" \
