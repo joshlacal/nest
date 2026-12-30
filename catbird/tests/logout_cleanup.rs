@@ -1,7 +1,6 @@
 //! Synthetic contract tests for the real cleanup coordinator. These do not
 //! exercise the production HTTP/SQL/Redis adapters or contact an OAuth provider.
 use async_trait::async_trait;
-use catbird::services::petrel_storage::ClientSessionData;
 use catbird::services::{
     logout_cleanup::*, push::registry::session_fingerprint, revocation::RevokeOutcome,
 };
@@ -35,8 +34,10 @@ struct Fake {
 }
 impl Fake {
     fn new(bearers: &[&str]) -> Self {
-        let mut state = State::default();
-        state.live = bearers.iter().map(|id| id.to_string()).collect();
+        let state = State {
+            live: bearers.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        };
         Self {
             state: Arc::new(Mutex::new(state)),
         }
