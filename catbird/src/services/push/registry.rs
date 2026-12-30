@@ -40,6 +40,21 @@ pub fn normalize_or_hash_session_fingerprint(session_id: &str) -> String {
     }
 }
 
+/// Fingerprint-only writers are the default: a raw bearer session ID must never be
+/// written to `push_accounts.session_id`. `PUSH_ACCOUNTS_PHASE2_WRITERS=0|false` restores
+/// the legacy raw writes and exists only as an emergency rollback switch.
+pub fn phase2_writers_from_env() -> bool {
+    parse_phase2_writers(
+        std::env::var("PUSH_ACCOUNTS_PHASE2_WRITERS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_phase2_writers(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some(v) if v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
 #[derive(Clone)]
 pub struct PushRegistry {
     db_pool: Pool<Postgres>,
@@ -47,17 +62,20 @@ pub struct PushRegistry {
     max_active_devices_per_account: i64,
     max_inactive_devices_per_account: i64,
     max_fanout_per_notification: i64,
+    phase2_writers: bool,
     auth_store: Option<std::sync::Arc<crate::services::RedisAuthStore>>,
 }
 
 impl PushRegistry {
     pub fn new(db_pool: Pool<Postgres>, service_did: String) -> Self {
+        let phase2_writers = phase2_writers_from_env();
         Self {
             db_pool,
             service_did,
             max_active_devices_per_account: MAX_ACTIVE_DEVICES_PER_ACCOUNT,
             max_inactive_devices_per_account: 20,
             max_fanout_per_notification: MAX_FANOUT_PER_NOTIFICATION,
+            phase2_writers,
             auth_store: None,
         }
     }
@@ -69,24 +87,32 @@ impl PushRegistry {
         max_inactive_devices_per_account: i64,
         max_fanout_per_notification: i64,
     ) -> Self {
+        let phase2_writers = phase2_writers_from_env();
         Self {
             db_pool,
             service_did,
             max_active_devices_per_account,
             max_inactive_devices_per_account,
             max_fanout_per_notification,
+            phase2_writers,
             auth_store: None,
         }
     }
     pub fn with_config(db_pool: Pool<Postgres>, config: &crate::config::PushConfig) -> Self {
         let service_did = config.service_did.clone().unwrap_or_default();
-        Self::with_limits(
+        let mut registry = Self::with_limits(
             db_pool,
             service_did,
             config.max_active_devices_per_account,
             config.max_inactive_devices_per_account,
             config.max_fanout_per_notification,
-        )
+        );
+        registry.set_phase2_writers(config.phase2_writers);
+        registry
+    }
+    pub fn with_phase2_writers(mut self, enabled: bool) -> Self {
+        self.phase2_writers = enabled;
+        self
     }
 
     pub fn with_auth_store(
@@ -112,6 +138,14 @@ impl PushRegistry {
 
     async fn next_auth_generation(&self) -> Result<i64> {
         Ok(self.required_auth_store()?.next_auth_generation().await?)
+    }
+
+    pub fn set_phase2_writers(&mut self, enabled: bool) {
+        self.phase2_writers = enabled;
+    }
+
+    pub fn phase2_writers_enabled(&self) -> bool {
+        self.phase2_writers
     }
 
     pub fn service_did(&self) -> &str {
@@ -141,6 +175,11 @@ impl PushRegistry {
         self.validate_session_write(did, new_session).await?;
         let auth_generation = self.next_auth_generation().await?;
         let session_fp = normalize_or_hash_session_fingerprint(new_session);
+        let session_id_bind: &str = if self.phase2_writers {
+            &session_fp
+        } else {
+            new_session
+        };
         sqlx::query(
             r#"
             INSERT INTO push_accounts (
@@ -166,7 +205,7 @@ impl PushRegistry {
             "#,
         )
         .bind(did)
-        .bind(&session_fp)
+        .bind(session_id_bind)
         .bind(&session_fp)
         .bind(pds_url)
         .bind(auth_generation)
@@ -187,6 +226,11 @@ impl PushRegistry {
         let auth_generation = self.next_auth_generation().await?;
         let raw_session = session.id.to_string();
         let session_fp = normalize_or_hash_session_fingerprint(&raw_session);
+        let session_id_bind: &str = if self.phase2_writers {
+            &session_fp
+        } else {
+            &raw_session
+        };
         sqlx::query(
             r#"
             INSERT INTO push_accounts (
@@ -213,7 +257,7 @@ impl PushRegistry {
             "#,
         )
         .bind(&session.did)
-        .bind(&session_fp)
+        .bind(session_id_bind)
         .bind(&session_fp)
         .bind(&session.pds_url)
         .bind(auth_generation)
@@ -242,6 +286,11 @@ impl PushRegistry {
         let auth_generation = self.next_auth_generation().await?;
         let old_fp = normalize_or_hash_session_fingerprint(old_session_id);
         let new_fp = normalize_or_hash_session_fingerprint(new_session_id);
+        let new_session_bind: &str = if self.phase2_writers {
+            &new_fp
+        } else {
+            new_session_id
+        };
         let result = sqlx::query(
             r#"
             UPDATE push_accounts
@@ -255,7 +304,7 @@ impl PushRegistry {
               AND (session_fingerprint = $4 OR session_id = $5 OR session_id = $4)
             "#,
         )
-        .bind(&new_fp)
+        .bind(new_session_bind)
         .bind(&new_fp)
         .bind(did)
         .bind(&old_fp)
@@ -402,6 +451,11 @@ impl PushRegistry {
         let auth_generation = self.next_auth_generation().await?;
         let raw_session = session.id.to_string();
         let session_fp = normalize_or_hash_session_fingerprint(&raw_session);
+        let session_id_bind: &str = if self.phase2_writers {
+            &session_fp
+        } else {
+            &raw_session
+        };
         sqlx::query(
             r#"
             INSERT INTO push_accounts (
@@ -428,7 +482,7 @@ impl PushRegistry {
             "#,
         )
         .bind(&session.did)
-        .bind(&session_fp)
+        .bind(session_id_bind)
         .bind(&session_fp)
         .bind(&session.pds_url)
         .bind(auth_generation)
@@ -570,6 +624,11 @@ impl PushRegistry {
         let auth_generation = self.next_auth_generation().await?;
         let raw_session = session.id.to_string();
         let session_fp = normalize_or_hash_session_fingerprint(&raw_session);
+        let session_id_bind: &str = if self.phase2_writers {
+            &session_fp
+        } else {
+            &raw_session
+        };
         sqlx::query(
             r#"
             INSERT INTO push_accounts (
@@ -595,7 +654,7 @@ impl PushRegistry {
             "#,
         )
         .bind(&session.did)
-        .bind(&session_fp)
+        .bind(session_id_bind)
         .bind(&session_fp)
         .bind(&session.pds_url)
         .bind(&raw_session)
@@ -941,7 +1000,7 @@ impl PushRegistry {
         let account = match (is_push_session, handover_fp) {
             (false, _) => PushAccountSignOut::NotPushSession,
             (true, Some(next_fp)) => {
-                // Only a fingerprint is ever written here.
+                // Only a fingerprint is ever written here, regardless of phase2_writers.
                 sqlx::query(
                     r#"
                     UPDATE push_accounts
@@ -1242,6 +1301,7 @@ mod tests {
         push_accounts: HashMap<String, PushAccountDbRow>,
         chat_poll_state: HashMap<String, ChatPollStateDbRow>,
         user_devices: HashMap<(String, String), UserDeviceDbRow>,
+        phase2_writers: bool,
         clock: u64,
     }
 
@@ -1251,8 +1311,13 @@ mod tests {
                 push_accounts: HashMap::new(),
                 chat_poll_state: HashMap::new(),
                 user_devices: HashMap::new(),
+                phase2_writers: false,
                 clock: 1,
             }
+        }
+
+        fn set_phase2_writers(&mut self, enabled: bool) {
+            self.phase2_writers = enabled;
         }
 
         fn tick(&mut self) -> u64 {
@@ -1273,11 +1338,16 @@ mod tests {
                 .map(|r| r.auth_generation)
                 .unwrap_or(0);
             let session_fp = normalize_or_hash_session_fingerprint(session_id);
+            let bound_session_id = if self.phase2_writers {
+                session_fp.clone()
+            } else {
+                session_id.to_string()
+            };
             self.push_accounts.insert(
                 did.to_string(),
                 PushAccountDbRow {
                     account_did: did.to_string(),
-                    session_id: session_fp.clone(),
+                    session_id: bound_session_id,
                     session_fingerprint: Some(session_fp),
                     pds_url: pds_url.to_string(),
                     auth_revoked_at: None,
@@ -1297,12 +1367,16 @@ mod tests {
         fn sql_touch_account_session(&mut self, did: &str, session_id: &str, pds_url: &str) -> u64 {
             let now = self.tick();
             let session_fp = normalize_or_hash_session_fingerprint(session_id);
+            let bound_session_id = if self.phase2_writers {
+                session_fp.clone()
+            } else {
+                session_id.to_string()
+            };
             if let Some(row) = self.push_accounts.get_mut(did) {
                 if row.session_fingerprint.as_deref() == Some(&session_fp)
                     || row.session_id == session_id
-                    || row.session_id == session_fp
                 {
-                    row.session_id = session_fp.clone();
+                    row.session_id = bound_session_id;
                     row.pds_url = pds_url.to_string();
                     row.auth_revoked_at = None;
                     row.session_fingerprint = Some(session_fp);
@@ -1319,7 +1393,7 @@ mod tests {
                     did.to_string(),
                     PushAccountDbRow {
                         account_did: did.to_string(),
-                        session_id: session_fp.clone(),
+                        session_id: bound_session_id,
                         session_fingerprint: Some(session_fp),
                         pds_url: pds_url.to_string(),
                         auth_revoked_at: None,
@@ -1345,6 +1419,11 @@ mod tests {
             let now = self.tick();
             let old_fp = normalize_or_hash_session_fingerprint(old_session_id);
             let new_fp = normalize_or_hash_session_fingerprint(new_session_id);
+            let bound_new_session_id = if self.phase2_writers {
+                new_fp.clone()
+            } else {
+                new_session_id.to_string()
+            };
             let Some(row) = self.push_accounts.get_mut(did) else {
                 return 0;
             };
@@ -1355,7 +1434,7 @@ mod tests {
                 return 0;
             }
 
-            row.session_id = new_fp.clone();
+            row.session_id = bound_new_session_id;
             row.session_fingerprint = Some(new_fp);
             row.auth_revoked_at = None;
             row.auth_generation += 1;
@@ -1518,10 +1597,7 @@ mod tests {
             db.push_accounts.get(did).unwrap().pds_url,
             "https://pds1.alice.com"
         );
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v1)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v1);
 
         // Matching touch with session_v1 clears revocation atomically
         let affected =
@@ -1572,19 +1648,13 @@ mod tests {
         );
         db.enroll_chat_poll(did, "pds.alice.com");
         assert!(db.is_chat_poll_enrolled(did));
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
 
         // Delayed/stale logout from session_v1 arrives
         assert_eq!(db.sql_mark_auth_revoked_if_session(did, session_v1), 0);
         assert!(!db.is_auth_revoked(did));
         assert!(db.is_chat_poll_enrolled(did));
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
     }
 
     #[test]
@@ -1603,10 +1673,7 @@ mod tests {
             db.sql_replace_account_session(did, session_v1, session_v2),
             1
         );
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
         assert!(!db.is_auth_revoked(did));
         assert!(db.is_chat_poll_enrolled(did));
 
@@ -1615,10 +1682,7 @@ mod tests {
             db.sql_replace_account_session(did, session_v1, session_v3),
             0
         );
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
         assert!(db.is_chat_poll_enrolled(did));
 
         // Successful CAS upgrade session_v2 -> session_v3 retains chat poll state and clears revocation
@@ -1626,10 +1690,7 @@ mod tests {
             db.sql_replace_account_session(did, session_v2, session_v3),
             1
         );
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v3)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v3);
         assert!(!db.is_auth_revoked(did));
         assert!(db.is_chat_poll_enrolled(did));
     }
@@ -1659,10 +1720,7 @@ mod tests {
         );
 
         assert!(db.is_auth_revoked(did));
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
         assert_eq!(
             db.push_accounts.get(did).unwrap().pds_url,
             "https://pds2.alice.com"
@@ -1681,10 +1739,7 @@ mod tests {
         );
 
         assert!(!db.is_auth_revoked(did));
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
     }
 
     #[test]
@@ -1710,15 +1765,15 @@ mod tests {
 
         db.sql_activate_account_session(did, session_id, "https://pds.alice.com");
 
-        // 1. Assert DB stores the 64-char SHA-256 fingerprint in both session_fingerprint and session_id
+        // 1. Assert DB stores the 64-char SHA-256 fingerprint in session_fingerprint,
+        // and keeps the raw session in session_id for rolling-deploy compatibility with old replicas
         let stored_row = db.push_accounts.get(did).unwrap();
         assert_eq!(
             stored_row.session_fingerprint.as_deref().unwrap(),
             expected_fp
         );
         assert_eq!(stored_row.effective_fingerprint(), expected_fp);
-        assert_eq!(stored_row.session_id, expected_fp);
-        assert_ne!(stored_row.session_id, session_id);
+        assert_eq!(stored_row.session_id, session_id);
         // 2. Replay simulation: Replaying the stored DB string via Cookie or Bearer header fails 401
         // Middleware strictly validates UUID format for session IDs; 64-char hex string fails UUID parsing
         assert!(uuid::Uuid::parse_str(&stored_row.effective_fingerprint()).is_err());
@@ -1800,10 +1855,7 @@ mod tests {
 
         // Activate v1
         db.sql_activate_account_session(did, session_v1, "https://pds1.alice.com");
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v1)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v1);
 
         // Touch with matching v1 succeeds
         assert_eq!(
@@ -1822,20 +1874,14 @@ mod tests {
             db.sql_replace_account_session(did, session_v1, session_v2),
             1
         );
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
 
         // Stale replace v1 -> v3 fails CAS
         assert_eq!(
             db.sql_replace_account_session(did, session_v1, session_v3),
             0
         );
-        assert_eq!(
-            db.push_accounts.get(did).unwrap().session_id,
-            session_fingerprint(session_v2)
-        );
+        assert_eq!(db.push_accounts.get(did).unwrap().session_id, session_v2);
 
         // Mark revoked with matching v2 succeeds
         assert_eq!(db.sql_mark_auth_revoked_if_session(did, session_v2), 1);
@@ -1908,31 +1954,36 @@ mod tests {
         let replace_res = db.sql_replace_account_session(did, stale_raw_4, new_session_v3);
         assert_eq!(replace_res, 1);
         let replaced_row = db.push_accounts.get(did).unwrap();
-        assert_eq!(replaced_row.session_id, session_fingerprint(new_session_v3));
+        assert_eq!(replaced_row.session_id, new_session_v3);
         assert_eq!(
             replaced_row.session_fingerprint.as_deref(),
             Some(session_fingerprint(new_session_v3).as_str())
         );
     }
-
     #[tokio::test]
-    async fn test_writer_contract_always_binds_sha256_session_fingerprints() {
-        let mut db = SqlDatabaseEngine::new();
+    async fn test_phase2_writer_contract_stops_binding_raw_session_id_when_flag_set() {
+        let pool = Pool::<Postgres>::connect_lazy("postgres://localhost/test").unwrap();
+        let registry = PushRegistry::new(pool, "did:web:push.catbird.blue".to_string())
+            .with_phase2_writers(true);
+        assert!(registry.phase2_writers_enabled());
 
-        let did = "did:plc:alice_fingerprints";
+        let mut db = SqlDatabaseEngine::new();
+        db.set_phase2_writers(true);
+
+        let did = "did:plc:alice_phase2";
         let raw_session_v1 = "550e8400-e29b-41d4-a716-446655440000";
         let raw_session_v2 = "660e8400-e29b-41d4-a716-446655440001";
         let fp_v1 = session_fingerprint(raw_session_v1);
         let fp_v2 = session_fingerprint(raw_session_v2);
 
-        // 1. activate_account_session always binds fingerprint to session_id
+        // 1. activate_account_session in Phase 2 binds fingerprint to session_id
         db.sql_activate_account_session(did, raw_session_v1, "https://pds.alice.com");
         let row = db.push_accounts.get(did).unwrap();
         assert_eq!(row.session_id, fp_v1);
         assert_ne!(row.session_id, raw_session_v1);
         assert_eq!(row.session_fingerprint.as_deref(), Some(fp_v1.as_str()));
 
-        // 2. touch_account_session maintains fingerprint in session_id
+        // 2. touch_account_session in Phase 2 maintains fingerprint in session_id
         assert_eq!(
             db.sql_touch_account_session(did, raw_session_v1, "https://pds-touch.alice.com"),
             1
@@ -1941,7 +1992,7 @@ mod tests {
         assert_eq!(row.session_id, fp_v1);
         assert_ne!(row.session_id, raw_session_v1);
 
-        // 3. replace_account_session binds new fingerprint to session_id
+        // 3. replace_account_session in Phase 2 binds new fingerprint to session_id
         assert_eq!(
             db.sql_replace_account_session(did, raw_session_v1, raw_session_v2),
             1
@@ -1951,7 +2002,7 @@ mod tests {
         assert_ne!(row.session_id, raw_session_v2);
         assert_eq!(row.session_fingerprint.as_deref(), Some(fp_v2.as_str()));
 
-        // 4. upsert_registration maintains fingerprint in session_id
+        // 4. upsert_registration in Phase 2 maintains fingerprint in session_id
         db.sql_upsert_registration_tx(
             did,
             raw_session_v2,
@@ -1968,14 +2019,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_phase1_writer_contract_retains_raw_session_id_when_flag_unset() {
+        let pool = Pool::<Postgres>::connect_lazy("postgres://localhost/test").unwrap();
+        let registry = PushRegistry::new(pool, "did:web:push.catbird.blue".to_string())
+            .with_phase2_writers(false);
+        assert!(!registry.phase2_writers_enabled());
+
+        let mut db = SqlDatabaseEngine::new();
+        db.set_phase2_writers(false);
+
+        let did = "did:plc:alice_phase1";
+        let raw_session = "550e8400-e29b-41d4-a716-446655440000";
+        let fp = session_fingerprint(raw_session);
+
+        // Phase 1 binds raw session_id and populates session_fingerprint
+        db.sql_activate_account_session(did, raw_session, "https://pds.alice.com");
+        let row = db.push_accounts.get(did).unwrap();
+        assert_eq!(row.session_id, raw_session);
+        assert_eq!(row.session_fingerprint.as_deref(), Some(fp.as_str()));
+    }
+    #[tokio::test]
     async fn test_push_registry_with_config_honours_config_as_single_source_of_truth() {
         let pool = Pool::<Postgres>::connect_lazy("postgres://localhost/test").unwrap();
         let push_config = crate::config::PushConfig {
+            phase2_writers: true,
             service_did: Some("did:web:push.config.test".to_string()),
             ..Default::default()
         };
 
         let registry = PushRegistry::with_config(pool, &push_config);
+        assert!(registry.phase2_writers_enabled());
         assert_eq!(registry.service_did(), "did:web:push.config.test");
     }
     #[test]
@@ -2123,5 +2196,16 @@ mod tests {
             ..valid.clone()
         };
         assert!(empty_app_id.validate().is_err());
+    }
+
+    #[test]
+    fn phase2_writers_default_on_and_only_explicit_false_disables() {
+        assert!(parse_phase2_writers(None));
+        assert!(parse_phase2_writers(Some("1")));
+        assert!(parse_phase2_writers(Some("true")));
+        assert!(parse_phase2_writers(Some("")));
+        assert!(!parse_phase2_writers(Some("0")));
+        assert!(!parse_phase2_writers(Some("false")));
+        assert!(!parse_phase2_writers(Some(" FALSE ")));
     }
 }

@@ -984,6 +984,31 @@ impl PushGatewayTransport for LivePushGatewayTransport {
     }
 }
 
+/// Shape of the chat wake payload handed to the push provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WakeEnvelopeMode {
+    /// Version 1: conversation id, generation, seq, epoch, wake kind and an
+    /// unsalted hash of the account DID in clear. Retained only for explicit
+    /// emergency rollback (`CATBIRD_PUSH_WAKE_ENVELOPE=clear`).
+    ClearV1,
+    /// Version 2 (default): one opaque constant-size blob (`wake_envelope`).
+    /// The provider sees no conversation, account or size information.
+    #[default]
+    SealedV2,
+}
+
+impl WakeEnvelopeMode {
+    /// Parse `CATBIRD_PUSH_WAKE_ENVELOPE`. Unset, empty, `"sealed"`, `"2"`, or
+    /// unrecognized values default to [`Self::SealedV2`]; only explicit `"clear"`
+    /// or `"1"` selects [`Self::ClearV1`].
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("clear") || v == "1" => Self::ClearV1,
+            _ => Self::SealedV2,
+        }
+    }
+}
+
 /// Decode a configured encryption key (`CATBIRD_PUSH_GATEWAY_TOKEN_KEY` or
 /// `SESSION_ENCRYPTION_KEY`) into exact 32 non-zero bytes, accepting standard
 /// base64, URL-safe base64 (padded or unpadded), or 64-character hex.
@@ -1095,6 +1120,7 @@ pub fn resolve_gateway_token_encryption_key_from_env() -> Result<[u8; 32]> {
 pub struct PushGatewayConfig {
     pub gateway_url: String,
     pub token_encryption_key: [u8; 32],
+    pub wake_envelope: WakeEnvelopeMode,
     pub per_key_burst: u32,
     pub per_key_per_minute: u32,
     pub per_ds_burst: u32,
@@ -1102,8 +1128,12 @@ pub struct PushGatewayConfig {
 }
 
 impl PushGatewayConfig {
-    pub fn from_push_and_server_config(_push: &PushConfig, base_url: &str) -> Result<Self> {
+    pub fn from_push_and_server_config(push: &PushConfig, base_url: &str) -> Result<Self> {
         let token_encryption_key = resolve_gateway_token_encryption_key_from_env()?;
+        let raw_wake_mode = std::env::var("CATBIRD_PUSH_WAKE_ENVELOPE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| push.wake_envelope.clone());
 
         let gateway_url = format!(
             "{}/xrpc/blue.catbird.push.deliver",
@@ -1112,6 +1142,7 @@ impl PushGatewayConfig {
         Ok(Self {
             gateway_url,
             token_encryption_key,
+            wake_envelope: WakeEnvelopeMode::from_env_value(Some(raw_wake_mode.as_str())),
             per_key_burst: 10,
             per_key_per_minute: 30,
             per_ds_burst: 200,
@@ -1965,20 +1996,23 @@ impl PushGatewayService {
             );
         };
 
-        let dispatched = match build_wake_dispatch(WakeDispatchInput {
-            platform,
-            app_id: row_app_id,
-            native_token,
-            account_did: &account_did,
-            push_key: req.push_key.as_str(),
-            wake_kind: req.payload.wake_kind.as_str(),
-            conversation_id: req.payload.conversation_id.as_str(),
-            generation: req.payload.generation,
-            seq: req.payload.seq,
-            epoch: req.payload.epoch,
-            ciphertext: req.payload.ciphertext.as_ref().map(|b| b.0.as_slice()),
-            utc_day: &Utc::now().format("%Y-%m-%d").to_string(),
-        }) {
+        let dispatched = match build_wake_dispatch(
+            self.config.wake_envelope,
+            WakeDispatchInput {
+                platform,
+                app_id: row_app_id,
+                native_token,
+                account_did: &account_did,
+                push_key: req.push_key.as_str(),
+                wake_kind: req.payload.wake_kind.as_str(),
+                conversation_id: req.payload.conversation_id.as_str(),
+                generation: req.payload.generation,
+                seq: req.payload.seq,
+                epoch: req.payload.epoch,
+                ciphertext: req.payload.ciphertext.as_ref().map(|b| b.0.as_slice()),
+                utc_day: &Utc::now().format("%Y-%m-%d").to_string(),
+            },
+        ) {
             Ok(dispatched) => dispatched,
             Err(error) => {
                 tracing::error!(error = %error, "Failed to build chat wake envelope");
@@ -2336,21 +2370,65 @@ pub struct WakeDispatchInput<'a> {
 /// Build the APNs and FCM envelopes for one chat wake.
 ///
 /// Nest alone constructs the APNs `aps` block and the FCM data-only message; the
-/// delivery service supplies no display strings. The `catbird` object is always
-/// the opaque constant-size Sealed Wake v2 blob from [`wake_envelope`], and the
-/// collapse id is derived from the push key so it rotates daily.
-pub fn build_wake_dispatch(input: WakeDispatchInput<'_>) -> Result<DispatchedGatewayPush> {
-    let keys = wake_envelope::WakeKeys::derive(input.push_key);
-    let header = wake_envelope::WakeHeader {
-        wake_kind: input.wake_kind.to_string(),
-        conversation_id: input.conversation_id.to_string(),
-        generation: input.generation,
-        seq: input.seq,
-        epoch: input.epoch,
-        fetch_required: input.ciphertext.is_none(),
+/// delivery service supplies no display strings. In [`WakeEnvelopeMode::SealedV2`]
+/// the `catbird` object is the opaque constant-size blob from [`wake_envelope`], and
+/// the collapse id is derived from the push key so it rotates daily. In
+/// [`WakeEnvelopeMode::ClearV1`] both are the original clear forms.
+pub fn build_wake_dispatch(
+    mode: WakeEnvelopeMode,
+    input: WakeDispatchInput<'_>,
+) -> Result<DispatchedGatewayPush> {
+    let (catbird_val, collapse_id) = match mode {
+        WakeEnvelopeMode::SealedV2 => {
+            let keys = wake_envelope::WakeKeys::derive(input.push_key);
+            let header = wake_envelope::WakeHeader {
+                wake_kind: input.wake_kind.to_string(),
+                conversation_id: input.conversation_id.to_string(),
+                generation: input.generation,
+                seq: input.seq,
+                epoch: input.epoch,
+                fetch_required: input.ciphertext.is_none(),
+            };
+            (
+                wake_envelope::seal(&keys, &input.app_id, &header, input.ciphertext)?,
+                keys.collapse_id(input.conversation_id, input.utc_day),
+            )
+        }
+        WakeEnvelopeMode::ClearV1 => {
+            let mut collapse_hasher = Sha256::new();
+            collapse_hasher.update(input.push_key.as_bytes());
+            collapse_hasher.update(input.conversation_id.as_bytes());
+            let collapse_id = hex_encode(&collapse_hasher.finalize())[..32].to_string();
+
+            let mut catbird_obj = serde_json::Map::new();
+            catbird_obj.insert(
+                "recipientAccountHash".to_string(),
+                Value::String(hex_encode(&Sha256::digest(input.account_did.as_bytes()))),
+            );
+            catbird_obj.insert(
+                "wakeKind".to_string(),
+                Value::String(input.wake_kind.to_string()),
+            );
+            catbird_obj.insert(
+                "conversationId".to_string(),
+                Value::String(input.conversation_id.to_string()),
+            );
+            catbird_obj.insert("generation".to_string(), json!(input.generation));
+            catbird_obj.insert("seq".to_string(), json!(input.seq));
+            catbird_obj.insert("epoch".to_string(), json!(input.epoch));
+            catbird_obj.insert(
+                "fetchRequired".to_string(),
+                Value::Bool(input.ciphertext.is_none()),
+            );
+            if let Some(ct) = input.ciphertext {
+                catbird_obj.insert(
+                    "ciphertext".to_string(),
+                    Value::String(BASE64_STD.encode(ct)),
+                );
+            }
+            (Value::Object(catbird_obj), collapse_id)
+        }
     };
-    let catbird_val = wake_envelope::seal(&keys, &input.app_id, &header, input.ciphertext)?;
-    let collapse_id = keys.collapse_id(input.conversation_id, input.utc_day);
 
     let apns_envelope = json!({
         "aps": {
@@ -2477,10 +2555,78 @@ mod wake_dispatch_tests {
     }
 
     #[test]
+    fn envelope_mode_defaults_to_sealed_v2_and_requires_explicit_clear_rollback() {
+        assert_eq!(WakeEnvelopeMode::default(), WakeEnvelopeMode::SealedV2);
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(None),
+            WakeEnvelopeMode::SealedV2
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some("")),
+            WakeEnvelopeMode::SealedV2
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some(" Sealed ")),
+            WakeEnvelopeMode::SealedV2
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some("2")),
+            WakeEnvelopeMode::SealedV2
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some("unrecognized")),
+            WakeEnvelopeMode::SealedV2
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some("clear")),
+            WakeEnvelopeMode::ClearV1
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some(" CLEAR ")),
+            WakeEnvelopeMode::ClearV1
+        );
+        assert_eq!(
+            WakeEnvelopeMode::from_env_value(Some("1")),
+            WakeEnvelopeMode::ClearV1
+        );
+    }
+
+    #[test]
+    fn clear_mode_is_byte_for_byte_the_version_one_payload() {
+        let ct = [0xAB_u8; 16];
+        let push = build_wake_dispatch(
+            WakeEnvelopeMode::ClearV1,
+            input(GatewayPlatform::Apns, Some(&ct), "2026-11-09"),
+        )
+        .unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(PUSH_KEY.as_bytes());
+        hasher.update(CONVO.as_bytes());
+        assert_eq!(push.collapse_id, hex_encode(&hasher.finalize())[..32]);
+        assert_eq!(
+            push.apns_envelope["catbird"],
+            json!({
+                "recipientAccountHash": hex_encode(&Sha256::digest(DID.as_bytes())),
+                "wakeKind": "applicationMessage",
+                "conversationId": CONVO,
+                "generation": 0,
+                "seq": 7,
+                "epoch": 3,
+                "fetchRequired": false,
+                "ciphertext": BASE64_STD.encode(ct),
+            })
+        );
+    }
+
+    #[test]
     fn sealed_mode_shows_the_provider_nothing_and_opens_to_the_same_wake() {
         let ct = [0xAB_u8; 300];
         for platform in [GatewayPlatform::Apns, GatewayPlatform::Fcm] {
-            let push = build_wake_dispatch(input(platform, Some(&ct), "2026-11-09")).unwrap();
+            let push = build_wake_dispatch(
+                WakeEnvelopeMode::SealedV2,
+                input(platform, Some(&ct), "2026-11-09"),
+            )
+            .unwrap();
 
             let visible = format!(
                 "{}{}{}",
@@ -2536,8 +2682,11 @@ mod wake_dispatch_tests {
         let mut apns = std::collections::BTreeSet::new();
         let mut fcm = std::collections::BTreeSet::new();
         for ciphertext in [None, Some(&big[..1]), Some(&big[..])] {
-            let push = build_wake_dispatch(input(GatewayPlatform::Apns, ciphertext, "2026-11-09"))
-                .unwrap();
+            let push = build_wake_dispatch(
+                WakeEnvelopeMode::SealedV2,
+                input(GatewayPlatform::Apns, ciphertext, "2026-11-09"),
+            )
+            .unwrap();
             apns.insert(serde_json::to_vec(&push.apns_envelope).unwrap().len());
             fcm.insert(
                 serde_json::to_vec(&push.fcm_envelope["message"]["data"])
@@ -2553,10 +2702,21 @@ mod wake_dispatch_tests {
 
     #[test]
     fn sealed_collapse_id_rotates_with_the_utc_day() {
-        let today = build_wake_dispatch(input(GatewayPlatform::Apns, None, "2026-11-09")).unwrap();
-        let again = build_wake_dispatch(input(GatewayPlatform::Apns, None, "2026-11-09")).unwrap();
-        let tomorrow =
-            build_wake_dispatch(input(GatewayPlatform::Apns, None, "2026-11-10")).unwrap();
+        let today = build_wake_dispatch(
+            WakeEnvelopeMode::SealedV2,
+            input(GatewayPlatform::Apns, None, "2026-11-09"),
+        )
+        .unwrap();
+        let again = build_wake_dispatch(
+            WakeEnvelopeMode::SealedV2,
+            input(GatewayPlatform::Apns, None, "2026-11-09"),
+        )
+        .unwrap();
+        let tomorrow = build_wake_dispatch(
+            WakeEnvelopeMode::SealedV2,
+            input(GatewayPlatform::Apns, None, "2026-11-10"),
+        )
+        .unwrap();
         assert_eq!(today.collapse_id, again.collapse_id);
         assert_ne!(today.collapse_id, tomorrow.collapse_id);
         assert_ne!(
@@ -2597,7 +2757,7 @@ mod wake_dispatch_tests {
 
             let mut dispatch_input = input(GatewayPlatform::Apns, None, "2026-12-02");
             dispatch_input.wake_kind = parsed.payload.wake_kind.as_str();
-            let push = build_wake_dispatch(dispatch_input).unwrap();
+            let push = build_wake_dispatch(WakeEnvelopeMode::SealedV2, dispatch_input).unwrap();
             let visible = format!(
                 "{}{}{}",
                 push.apns_envelope, push.fcm_envelope, push.collapse_id
