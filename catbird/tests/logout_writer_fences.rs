@@ -266,6 +266,7 @@ fn fixture_state(
         dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
         session_encryption_key: Some(cleanup_auth::KEY),
         active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
         rate_limit: Arc::new(catbird::middleware::RateLimitState::default()),
         session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         session_index_readiness: Arc::new(tokio::sync::Notify::new()),
@@ -287,8 +288,10 @@ async fn real_coordinator_preserves_second_device_then_erases_last_session_exper
     let second = session();
     cleanup_auth::seed(&f.store, &first).await;
     cleanup_auth::seed(&f.store, &second).await;
-    let mut config = catbird::config::PushConfig::default();
-    config.service_did = Some("did:web:push.fixture.test".into());
+    let mut config = catbird::config::PushConfig {
+        service_did: Some("did:web:push.fixture.test".into()),
+        ..Default::default()
+    };
     config.apns.enabled = false;
     let push = Arc::new(
         PushServices::new(f.pool.clone(), config)
@@ -406,8 +409,10 @@ async fn expiry_auth_failure_and_account_switch_never_erase_account_experience()
     let f = Fixture::new().await;
     let expired = session();
     cleanup_auth::seed(&f.store, &expired).await;
-    let mut config = catbird::config::PushConfig::default();
-    config.service_did = Some("did:web:push.fixture.test".into());
+    let mut config = catbird::config::PushConfig {
+        service_did: Some("did:web:push.fixture.test".into()),
+        ..Default::default()
+    };
     config.apns.enabled = false;
     let push = Arc::new(
         PushServices::new(f.pool.clone(), config)

@@ -11,38 +11,14 @@
 //! The iOS app communicates only with this gateway, never directly with the PDS.
 
 #![cfg_attr(not(test), forbid(unsafe_code))]
-#![allow(
-    clippy::too_many_arguments,
-    clippy::doc_markdown,
-    clippy::needless_borrow,
-    clippy::useless_conversion,
-    clippy::needless_question_mark,
-    clippy::useless_vec,
-    clippy::derivable_impls,
-    clippy::collapsible_if,
-    clippy::match_like_matches_macro,
-    clippy::unnecessary_sort_by,
-    clippy::unnecessary_to_owned,
-    clippy::io_other_error,
-    clippy::needless_borrows_for_generic_args,
-    clippy::useless_borrows_in_formatting,
-    clippy::identity_op
-)]
+
 use axum::{middleware as axum_mw, routing::get, Router};
+use catbird::{config, metrics, middleware, routes, services};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-
-mod config;
-mod error;
-mod handlers;
-mod metrics;
-mod middleware;
-mod models;
-mod routes;
-mod services;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -83,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(state);
     tracing::info!(
         "Connected to Redis at {}",
-        crate::config::redact_redis_url(&app_config.redis.url)
+        config::redact_redis_url(&app_config.redis.url)
     );
 
     // Reconcile session indexes for pre-existing sessions in the background.
@@ -135,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
         if chat_gate_open {
             tracing::warn!("CHAT POLL IS ENABLED via configuration and release gate is OPEN");
             if let Some(push_db) = state.push_db.clone() {
-                let chat_poll = crate::services::chat_poll::ChatPollService::new(push_db);
+                let chat_poll = services::chat_poll::ChatPollService::new(push_db);
                 chat_poll.spawn(state.clone());
                 tracing::info!("Chat poll service started");
             }
