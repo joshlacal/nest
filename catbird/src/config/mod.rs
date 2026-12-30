@@ -630,7 +630,7 @@ pub fn validate_allowed_origins(
                     .to_string(),
             );
         }
-        if trimmed == "*" {
+        if trimmed.contains('*') {
             return Err("server.allowed_origins must not contain wildcard '*'; \
                  configure explicit origins via CATBIRD__SERVER__ALLOWED_ORIGINS"
                 .to_string());
@@ -639,7 +639,8 @@ pub fn validate_allowed_origins(
         let parsed_url = url::Url::parse(trimmed).map_err(|e| {
             format!("Malformed CORS origin '{trimmed}' in server.allowed_origins: {e}")
         })?;
-        if !parsed_url.has_host()
+        if !matches!(parsed_url.scheme(), "http" | "https")
+            || !parsed_url.has_host()
             || !parsed_url.username().is_empty()
             || parsed_url.password().is_some()
             || parsed_url.query().is_some()
@@ -649,7 +650,7 @@ pub fn validate_allowed_origins(
         {
             return Err(format!(
                 "Malformed CORS origin '{trimmed}' in server.allowed_origins: \
-                 expected scheme://host[:port] with no path, query, fragment, or credentials"
+                 expected http(s)://host[:port] with no path, query, fragment, or credentials"
             ));
         }
 
@@ -3202,9 +3203,13 @@ pub(crate) mod tests {
             vec!["   ".to_string()],
             vec!["https://catbird.blue".to_string(), " ".to_string()],
             vec!["not-a-valid-origin".to_string()],
+            vec!["ftp://catbird.blue".to_string()],
+            vec!["javascript://catbird.blue".to_string()],
+            vec!["https://*.catbird.blue".to_string()],
             vec!["https://catbird.blue/path".to_string()],
             vec!["https://catbird.blue/".to_string()],
             vec!["https://catbird.blue?foo=bar".to_string()],
+            vec!["https://catbird.blue#frag".to_string()],
             vec!["https://user:pass@catbird.blue".to_string()],
             vec!["https://catbird.blue\r\nX-Injected: 1".to_string()],
             vec!["https://catbird.blue\n".to_string()],
