@@ -11,6 +11,10 @@ PetrelCatbird/rust/petrel-catbird/target/
 PetrelCatbird/rust/petrel-catbird/target/**
 !PetrelCatbird/lexicons/
 !PetrelCatbird/lexicons/**
+!nest/nest-security/
+!nest/nest-security/**
+nest/nest-security/target/
+nest/nest-security/target/**
 !nest/circle-appview/
 !nest/circle-appview/**
 nest/circle-appview/target/
