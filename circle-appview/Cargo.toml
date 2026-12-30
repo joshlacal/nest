@@ -36,8 +36,6 @@ k256 = { version = "0.13", features = ["ecdsa", "jwk"] }
 multibase = "0.9"
 sha2 = "0.10"
 hmac = "0.12"
-hkdf = "0.12"
-blake3 = "1"
 aes-gcm = "0.10"
 base64 = "0.22"
 rand = "0.8"
@@ -49,7 +47,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio-tungstenite = { version = "0.26.2", features = ["native-tls"] }
 futures-util = "0.3"
 ciborium = "0.2"
-sfv = "=0.16.1"
 thiserror = "1"
 unicode-segmentation = "1"
 zeroize = "1"

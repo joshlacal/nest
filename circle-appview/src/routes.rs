@@ -196,8 +196,9 @@ async fn require_lifecycle_ready(
     use axum::response::IntoResponse;
     if !lifecycle_ready(&state).await {
         tracing::warn!("Circle request denied: account lifecycle synchronization is unavailable");
-        return AppError::UnsupportedPds(
-            "Circle account lifecycle synchronization is not ready".into(),
+        return AppError::service_unavailable(
+            "Circle account lifecycle synchronization is not ready",
+            crate::error::DEFAULT_RETRY_AFTER_SECS,
         )
         .into_response();
     }
