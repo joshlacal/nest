@@ -303,6 +303,34 @@ static LOGOUT_RETIRE_SCRIPT: std::sync::LazyLock<redis::Script> =
 static INSTALL_FP_INDEX_SCRIPT: std::sync::LazyLock<redis::Script> =
     std::sync::LazyLock::new(|| redis::Script::new(LUA_INSTALL_FP_INDEX_SCRIPT));
 
+/// Lua script for atomic compare-and-swap update of a live session blob's metadata
+/// (e.g. `handle` after account rename or legacy backfill):
+/// - Refuses retired or erased sessions (`-1`)
+/// - Refuses missing sessions (`-1`)
+/// - Returns `0` on CAS mismatch so the caller can retry against concurrent token refreshes
+/// - Overwrites the v2 session key with `XX KEEPTTL` (never resurrects, never shortens TTL)
+/// - Keeps Petrel's v3 `nest.mirror` in sync when it matches the replaced ciphertext
+const LUA_UPDATE_SESSION_HANDLE_SCRIPT: &str = r#"
+if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then
+    return -1
+end
+local current = redis.call('GET', KEYS[1])
+if not current then
+    return -1
+end
+if current ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'XX', 'KEEPTTL')
+if redis.call('HGET', KEYS[4], 'nest.mirror') == ARGV[1] then
+    redis.call('HSET', KEYS[4], 'nest.mirror', ARGV[2])
+end
+return 1
+"#;
+
+static UPDATE_SESSION_HANDLE_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_UPDATE_SESSION_HANDLE_SCRIPT));
+
 /// Bounded in-memory cache of `hashed_session_key -> oauth_profile` (`"catbird"` | `"catmos"`).
 /// Keys are already HMAC-SHA256 digests (`{prefix}session:{did}_{hmac_fp}`), never raw bearers.
 static SESSION_OAUTH_PROFILE_CACHE: std::sync::LazyLock<dashmap::DashMap<String, String>> =
@@ -1559,6 +1587,82 @@ impl RedisAuthStore {
         cache_session_oauth_profile(&hashed_session, &self.oauth_profile);
 
         Ok(())
+    }
+
+    /// Atomically update the persisted `handle` on a live session record without
+    /// changing the v2 envelope version, shortening session TTL (`KEEPTTL`),
+    /// clobbering concurrent token refreshes (CAS on ciphertext), or resurrecting
+    /// retired/erased sessions.
+    pub async fn update_session_handle(
+        &self,
+        did: &str,
+        session_id: &str,
+        new_handle: &str,
+    ) -> Result<bool, SessionStoreError> {
+        let trimmed = new_handle.trim();
+        if trimmed.is_empty() || trimmed == did {
+            return Ok(false);
+        }
+
+        let hashed_session = self.session_key(did, session_id);
+        let hashed_retired = self.retired_key(session_id);
+        let erasure_key = self.account_erasure_key(did);
+        let petrel_v3_hash = format!(
+            "{}ps:{}",
+            crate::services::petrel_storage::v3_prefix(&self.key_prefix),
+            self.fingerprint(session_id)
+        );
+        let mut conn = self.redis.clone();
+
+        for _ in 0..3 {
+            let current: Option<String> = conn.get(&hashed_session).await.map_err(redis_err)?;
+            let Some(current) = current else {
+                return Ok(false);
+            };
+            let (json, metadata, is_v1) =
+                open_v2_with_metadata(&self.encryption_key, &current, "session", &hashed_session)
+                    .map_err(|e| other_err(&format!("Session decryption failed: {e}")))?;
+            if metadata
+                .did
+                .as_deref()
+                .is_some_and(|meta_did| meta_did != did)
+            {
+                return Err(other_err("Session DID mismatch with envelope metadata"));
+            }
+            let mut value: serde_json::Value =
+                serde_json::from_str(&json).map_err(SessionStoreError::Serde)?;
+            if value.get("account_did").and_then(serde_json::Value::as_str) != Some(did)
+                || value.get("session_id").and_then(serde_json::Value::as_str) != Some(session_id)
+            {
+                return Err(other_err("Session identity mismatch"));
+            }
+            if value.get("handle").and_then(serde_json::Value::as_str) == Some(trimmed) && !is_v1 {
+                return Ok(true);
+            }
+            value["handle"] = serde_json::Value::String(trimmed.to_owned());
+            let updated_json = serde_json::to_string(&value).map_err(SessionStoreError::Serde)?;
+            let meta = EnvelopeMetadata::new("session", &hashed_session, Some(did), None);
+            let encrypted = seal_v2_with_metadata(&self.encryption_key, &updated_json, &meta)
+                .map_err(|e| other_err(&format!("Session encryption failed: {e}")))?;
+
+            let res: i32 = UPDATE_SESSION_HANDLE_SCRIPT
+                .key(&hashed_session)
+                .key(&hashed_retired)
+                .key(&erasure_key)
+                .key(&petrel_v3_hash)
+                .arg(&current)
+                .arg(&encrypted)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            match res {
+                1 => return Ok(true),
+                -1 => return Ok(false),
+                _ => continue,
+            }
+        }
+
+        Ok(false)
     }
 
     /// Atomic logout retirement: sets retired tombstone on hashed key,

@@ -1663,9 +1663,28 @@ pub async fn logout(
     ))
 }
 
-async fn build_session_info(http_client: &reqwest::Client, session: CatbirdSession) -> SessionInfo {
+async fn build_session_info(
+    http_client: &reqwest::Client,
+    auth_store: Option<&crate::services::RedisAuthStore>,
+    session: CatbirdSession,
+) -> SessionInfo {
     let handle = if session.handle == session.did {
-        resolve_handle_for_did(http_client, &session.did, &session.pds_url).await
+        let resolved = resolve_handle_for_did(http_client, &session.did, &session.pds_url).await;
+        if resolved != session.did {
+            if let Some(store) = auth_store {
+                if let Err(err) = store
+                    .update_session_handle(&session.did, &session.id.to_string(), &resolved)
+                    .await
+                {
+                    tracing::warn!(
+                        did = %session.did,
+                        error = %err,
+                        "Failed to backfill resolved handle on legacy session"
+                    );
+                }
+            }
+        }
+        resolved
     } else {
         session.handle
     };
@@ -1682,7 +1701,7 @@ pub async fn get_session(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<CatbirdSession>,
 ) -> Json<SessionInfo> {
-    Json(build_session_info(&state.http_client, session).await)
+    Json(build_session_info(&state.http_client, state.auth_store.as_deref(), session).await)
 }
 
 /// Consume an exchange code and return the session ID (ADR-014 confidential gateway exchange)
@@ -2332,6 +2351,7 @@ fn is_non_canonical_policy_nsid(lexicon: &str) -> bool {
         .iter()
         .chain(std::iter::once(&SERVICE_AUTH_NSID))
         .chain(std::iter::once(&"com.atproto.moderation.createReport"))
+        .chain(std::iter::once(&"com.atproto.identity.updateHandle"))
         .chain(CIRCLE_ENDPOINTS)
         .chain(INTEL_ENDPOINTS)
         .chain(crate::services::CHAT_ENDPOINTS)
@@ -2685,6 +2705,15 @@ pub async fn proxy_xrpc(
                         "Failed to apply moderation mutation to push state"
                     );
                 }
+                if let Err(err) = apply_handle_update(&state, &session, &lexicon, &body_bytes).await
+                {
+                    tracing::warn!(
+                        lexicon = %lexicon,
+                        user = %session.did,
+                        error = %err,
+                        "Failed to update persisted session handle after account rename"
+                    );
+                }
             }
 
             let mut response = Response::builder()
@@ -2737,6 +2766,15 @@ pub async fn proxy_xrpc(
                         user = %session.did,
                         error = %err,
                         "Failed to apply moderation mutation to push state"
+                    );
+                }
+                if let Err(err) = apply_handle_update(&state, &session, &lexicon, &body_bytes).await
+                {
+                    tracing::warn!(
+                        lexicon = %lexicon,
+                        user = %session.did,
+                        error = %err,
+                        "Failed to update persisted session handle after account rename"
                     );
                 }
             }
@@ -2839,6 +2877,35 @@ fn describe_json_shape(value: &Value, depth: usize) -> String {
 /// it, muting someone moments after their notification arrived would leave the
 /// "not muted" verdict just cached by that notification's own decision serving
 /// for the rest of the TTL, and their next notification would be delivered.
+/// Extract a validated handle from a `com.atproto.identity.updateHandle` request body.
+fn extract_updated_handle(lexicon: &str, request_body: &[u8]) -> Option<String> {
+    if lexicon != "com.atproto.identity.updateHandle" || request_body.is_empty() {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(request_body).ok()?;
+    let raw = body.get("handle")?.as_str()?.trim();
+    let parsed = petrel_core::Handle::parse(raw).ok()?;
+    Some(parsed.as_str().to_owned())
+}
+
+async fn apply_handle_update(
+    state: &Arc<AppState>,
+    session: &CatbirdSession,
+    lexicon: &str,
+    request_body: &[u8],
+) -> anyhow::Result<()> {
+    let Some(new_handle) = extract_updated_handle(lexicon, request_body) else {
+        return Ok(());
+    };
+    let Some(store) = state.auth_store.as_deref() else {
+        return Ok(());
+    };
+    store
+        .update_session_handle(&session.did, &session.id.to_string(), &new_handle)
+        .await?;
+    Ok(())
+}
+
 /// Whether `apply_moderation_mutation` needs to inspect `request_body` as JSON.
 /// Non-matching lexicons (including binary `com.atproto.repo.uploadBlob`) short-circuit
 /// before parsing so raw image/ciphertext bytes never trigger false JSON decode warnings.
@@ -4215,7 +4282,7 @@ mod get_session_tests {
         let session = sample_session(did, "alice.bsky.social", &mock_pds.uri(), created_at_secs);
         let client = reqwest::Client::new();
 
-        let info = build_session_info(&client, session).await;
+        let info = build_session_info(&client, None, session).await;
 
         assert_eq!(info.did, did);
         assert_eq!(info.handle, "alice.bsky.social");
@@ -4244,7 +4311,7 @@ mod get_session_tests {
         let session = sample_session(did, did, &mock_pds.uri(), created_at_secs);
         let client = reqwest::Client::new();
 
-        let info = build_session_info(&client, session).await;
+        let info = build_session_info(&client, None, session).await;
 
         assert_eq!(info.did, did);
         assert_eq!(info.handle, "legacy-user.bsky.social");
@@ -4253,5 +4320,32 @@ mod get_session_tests {
             DateTime::from_timestamp(created_at_secs, 0).unwrap()
         );
         assert_eq!(info.granted_scopes, vec!["atproto".to_string()]);
+    }
+
+    #[test]
+    fn extract_updated_handle_validates_lexicon_and_handle() {
+        use super::extract_updated_handle;
+
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.identity.updateHandle",
+                br#"{"handle":" alice-new.example.com "}"#
+            ),
+            Some("alice-new.example.com".to_string())
+        );
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.repo.createRecord",
+                br#"{"handle":"alice-new.example.com"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.identity.updateHandle",
+                br#"{"handle":"not a valid handle"}"#
+            ),
+            None
+        );
     }
 }

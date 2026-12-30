@@ -698,6 +698,12 @@ fn apply_mirror_update(
             .ok_or_else(|| corrupt("invalid session object"))?
             .remove("resolved_scopes");
     }
+    if let Some(handle) = &record.account.handle {
+        let trimmed = handle.as_str().trim();
+        if !trimmed.is_empty() && trimmed != b.did.as_str() {
+            value["handle"] = Value::from(trimmed);
+        }
+    }
     if let Some(metadata) = &record.account.authorization_server {
         if let Some(token) = &metadata.token_endpoint {
             value["authserver_token_endpoint"] = Value::from(token.as_str());
