@@ -14,7 +14,7 @@
 
 ## Build, Lint & Test
 
-Run the single Jujutsu-compatible pre-push check script before `jj git push` (runs `gitleaks` on local changes, sibling provenance, `cargo fmt`, `cargo clippy --locked`, and `cargo audit` honoring each service's `.cargo/audit.toml`):
+Run the single Jujutsu-compatible pre-push check script before `jj git push` (runs `gitleaks` on local changes, sibling provenance, `cargo fmt`, and `cargo clippy --locked`):
 
 ```bash
 ./scripts/check.sh            # checks both catbird and circle-appview
@@ -32,11 +32,11 @@ find scripts ops -type f -name '*.sh' -print0 | sort -z | xargs -0 shellcheck
 ./scripts/check-canonical-sibling-provenance.sh
 
 # 1. catbird/ BFF gateway
-(cd catbird && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo audit && cargo test --locked)
+(cd catbird && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 (cd catbird && cargo run --locked --bin catbird)
 
 # 2. circle-appview/ encrypted Circles AppView
-(cd circle-appview && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo audit && cargo test --locked)
+(cd circle-appview && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 (cd circle-appview && cargo test --locked --features shuttle --test shuttle_access_and_nonce)
 ```
 

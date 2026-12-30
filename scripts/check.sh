@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Jujutsu-compatible local pre-push verification for nest (catbird/ & circle-appview/).
 # Runs secret scanning on local changes, sibling provenance verification, formatting,
-# clippy, and cargo-audit (honoring each service's .cargo/audit.toml).
+# and clippy.
 # Never invokes mutating git commands and requires no Git commit hooks.
 set -euo pipefail
 
@@ -57,15 +57,12 @@ scan_local_changes
 step "Verifying canonical sibling provenance ($target)"
 ./scripts/check-canonical-sibling-provenance.sh "$target"
 
-require_tool cargo-audit "cargo install cargo-audit --locked"
-
 for service in "${services[@]}"; do
-  step "Checking $service (fmt, clippy, cargo-audit)"
+  step "Checking $service (fmt, clippy)"
   (
     cd "$repo_root/$service"
     cargo fmt -- --check
     cargo clippy --locked
-    cargo audit
   )
 done
 

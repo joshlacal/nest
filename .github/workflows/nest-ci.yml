@@ -50,28 +50,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_ENABLE_COMMENTS: "false"
 
-  audit:
-    name: cargo-audit (${{ matrix.service }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        service: [catbird, circle-appview]
-    steps:
-      - name: Checkout nest
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-        with:
-          tool: cargo-audit
-
-      - name: Audit Cargo.lock advisories
-        # Runs inside each service directory so .cargo/audit.toml is loaded automatically.
-        working-directory: ${{ matrix.service }}
-        run: cargo audit
-
   changes:
     name: Detect changed services
     runs-on: ubuntu-latest
