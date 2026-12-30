@@ -155,6 +155,143 @@ impl Drop for HeartbeatLease {
     }
 }
 
+struct WaitingLeaseEntry {
+    lease_token: uuid::Uuid,
+    lease_version: i64,
+    lease_lost: bool,
+}
+
+/// Tracks claimed rows in a batch that have not yet started `process_queue_row`
+/// because all `worker_concurrency` slots are occupied. A single background task
+/// renews their leases every 5 seconds via `extend_leases_batch` and flags any
+/// row whose lease expired or was reclaimed so it is safely handed off before
+/// decision evaluation or delivery.
+struct WaitingBatchLeases {
+    entries: Arc<tokio::sync::Mutex<std::collections::HashMap<i64, WaitingLeaseEntry>>>,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WaitingBatchLeases {
+    fn start(queue: PushQueue, rows: &[types::QueueRow], concurrency: usize) -> Self {
+        let mut map = std::collections::HashMap::new();
+        // Only spawn a background batch heartbeat when more rows were claimed than
+        // can start immediately under `worker_concurrency`.
+        if rows.len() <= concurrency {
+            return Self {
+                entries: Arc::new(tokio::sync::Mutex::new(map)),
+                cancel_tx: None,
+                join_handle: None,
+            };
+        }
+
+        for row in rows {
+            if let Some(lease_token) = row.lease_token {
+                map.insert(
+                    row.id,
+                    WaitingLeaseEntry {
+                        lease_token,
+                        lease_version: row.lease_version,
+                        lease_lost: false,
+                    },
+                );
+            }
+        }
+
+        let entries = Arc::new(tokio::sync::Mutex::new(map));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let entries_clone = Arc::clone(&entries);
+        let join_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Discard immediate tick; claim_ready just granted a 30-second lease.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        let mut guard = entries_clone.lock().await;
+                        let active: Vec<(i64, uuid::Uuid, i64)> = guard
+                            .iter()
+                            .filter(|(_, entry)| !entry.lease_lost)
+                            .map(|(&id, entry)| (id, entry.lease_token, entry.lease_version))
+                            .collect();
+                        if active.is_empty() {
+                            break;
+                        }
+                        match queue.extend_leases_batch(&active, 30).await {
+                            Ok(renewed) => {
+                                let renewed_map: std::collections::HashMap<i64, i64> =
+                                    renewed.into_iter().collect();
+                                for (id, _, _) in active {
+                                    if let Some(entry) = guard.get_mut(&id) {
+                                        if let Some(&new_version) = renewed_map.get(&id) {
+                                            entry.lease_version = new_version;
+                                        } else {
+                                            entry.lease_lost = true;
+                                            tracing::warn!(
+                                                id,
+                                                "Queued push row lease expired or was reclaimed before start; marking for safe handoff"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Batch heartbeat renewal for queued push rows failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            entries,
+            cancel_tx: Some(cancel_tx),
+            join_handle: Some(join_handle),
+        }
+    }
+
+    async fn checkout(
+        entries: &tokio::sync::Mutex<std::collections::HashMap<i64, WaitingLeaseEntry>>,
+        id: i64,
+        fallback_token: Option<uuid::Uuid>,
+        fallback_version: i64,
+    ) -> Option<(uuid::Uuid, i64)> {
+        let mut guard = entries.lock().await;
+        if let Some(entry) = guard.remove(&id) {
+            if entry.lease_lost {
+                return None;
+            }
+            return Some((entry.lease_token, entry.lease_version));
+        }
+        fallback_token.map(|token| (token, fallback_version))
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for WaitingBatchLeases {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PushServices {
     pub config: PushConfig,
@@ -625,13 +762,32 @@ impl PushServices {
         let revoked_dids = Arc::new(DashSet::<String>::new());
         let send_timeout = std::time::Duration::from_secs(self.config.send_timeout_seconds.max(1));
         let concurrency = self.config.worker_concurrency.max(1);
+        let waiting_leases = WaitingBatchLeases::start(self.queue.clone(), &rows, concurrency);
+        let waiting_entries = Arc::clone(&waiting_leases.entries);
 
         let mut results = futures_util::stream::iter(rows)
-            .map(|row| {
+            .map(|mut row| {
                 let services = Arc::clone(self);
                 let state = Arc::clone(state);
                 let revoked_dids = Arc::clone(&revoked_dids);
+                let waiting_entries = Arc::clone(&waiting_entries);
                 async move {
+                    let Some((lease_token, lease_version)) = WaitingBatchLeases::checkout(
+                        &waiting_entries,
+                        row.id,
+                        row.lease_token,
+                        row.lease_version,
+                    )
+                    .await
+                    else {
+                        tracing::warn!(
+                            id = row.id,
+                            "Skipping queued push row without valid lease before start"
+                        );
+                        return Ok(());
+                    };
+                    row.lease_token = Some(lease_token);
+                    row.lease_version = lease_version;
                     services
                         .process_queue_row(&state, row, &revoked_dids, send_timeout)
                         .await
@@ -649,6 +805,7 @@ impl PushServices {
                 }
             }
         }
+        waiting_leases.stop().await;
 
         if let Some(err) = first_error {
             return Err(err);

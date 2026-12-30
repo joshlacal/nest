@@ -10,7 +10,7 @@ use catbird::{
             ActivitySubscriptionPreference, PushPreferencesDocument, RegisterPushInput,
             RegistrationRow,
         },
-        PreSendFenceOutcome, PushServices,
+        HeartbeatLease, PreSendFenceOutcome, PushServices,
     },
 };
 use chrono::Utc;
@@ -3695,10 +3695,12 @@ async fn test_worker_concurrency_8_with_16_connection_pool_no_starvation() {
     fake_apns.pause_duration = Some(std::time::Duration::from_millis(60));
     let fake_apns = Arc::new(fake_apns);
 
-    let mut config = PushConfig::default();
-    config.service_did = Some("did:web:push.catbird.blue".to_string());
-    config.queue_batch_size = 32;
-    config.worker_concurrency = 8;
+    let config = PushConfig {
+        service_did: Some("did:web:push.catbird.blue".to_string()),
+        queue_batch_size: 32,
+        worker_concurrency: 8,
+        ..Default::default()
+    };
 
     let services = Arc::new(
         PushServices::new(pool_16.clone(), config)
@@ -3756,6 +3758,376 @@ async fn test_worker_concurrency_8_with_16_connection_pool_no_starvation() {
 
     let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_event_queue")
         .fetch_one(&pool_16)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+/// Verifies that when more rows are claimed in a batch than `worker_concurrency`
+/// can start immediately, queued rows waiting for a concurrency slot have their
+/// leases renewed in the background before the 30-second lease expires and still
+/// complete cleanly with the updated `lease_version`.
+#[tokio::test]
+async fn test_queued_batch_rows_renew_lease_while_waiting_for_concurrency_slot() {
+    struct FirstRowBlockingApns {
+        first_did: String,
+        first_entered: Arc<tokio::sync::Notify>,
+        first_release: Arc<tokio::sync::Notify>,
+        sends: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApnsSender for FirstRowBlockingApns {
+        async fn send(
+            &self,
+            registration: &RegistrationRow,
+            _notification: &ApnsNotification,
+        ) -> anyhow::Result<&'static str> {
+            if registration.did == self.first_did {
+                self.first_entered.notify_one();
+                self.first_release.notified().await;
+            }
+            self.sends.lock().await.push(registration.did.clone());
+            Ok("sandbox")
+        }
+    }
+
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let pool = test_db.pool.clone();
+    let auth_store = test_db.auth_store.clone();
+
+    let first_did = "did:plc:queued_renew_first";
+    let queued_did = "did:plc:queued_renew_second";
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let sends = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let apns = Arc::new(FirstRowBlockingApns {
+        first_did: first_did.to_string(),
+        first_entered: first_entered.clone(),
+        first_release: first_release.clone(),
+        sends: sends.clone(),
+    });
+
+    let config = PushConfig {
+        service_did: Some("did:web:push.catbird.blue".to_string()),
+        queue_batch_size: 4,
+        worker_concurrency: 1,
+        send_timeout_seconds: 30,
+        ..Default::default()
+    };
+    let services = Arc::new(
+        PushServices::new(pool.clone(), config)
+            .unwrap()
+            .with_auth_store(auth_store.clone())
+            .with_apns_sender(apns),
+    );
+    let state = make_test_app_state(pool.clone(), services.clone(), auth_store.clone()).await;
+
+    for (idx, (did, token, dedupe)) in [
+        (
+            first_did,
+            "1111aaaa2222bbbb3333cccc4444dddd1111aaaa2222bbbb3333cccc4444dddd",
+            "dedupe-queued-renew-1",
+        ),
+        (
+            queued_did,
+            "5555eeee6666ffff7777aaaa8888bbbb5555eeee6666ffff7777aaaa8888bbbb",
+            "dedupe-queued-renew-2",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = make_session(&auth_store, did).await;
+        let reg_input = RegisterPushInput {
+            service_did: "did:web:push.catbird.blue".to_string(),
+            token: token.to_string(),
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            age_restricted: Some(false),
+        };
+        register(&services, &auth_store, &session, &reg_input)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+            VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+            "#,
+        )
+        .bind(did)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Ensure deterministic claim order (`ORDER BY created_at ASC`).
+        sqlx::query(
+            r#"
+            INSERT INTO push_event_queue (
+                recipient_did, actor_did, notification_type, event_cid, event_path,
+                event_record_json, event_timestamp, dedupe_key, available_at, created_at, auth_generation
+            )
+            VALUES ($1, 'did:plc:actor', 'like', $2, 'app.bsky.feed.like/qr',
+                    '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, $2, NOW(),
+                    NOW() - make_interval(secs => $3),
+                    (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+            "#,
+        )
+        .bind(did)
+        .bind(dedupe)
+        .bind(if idx == 0 { 10.0_f64 } else { 1.0_f64 })
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let worker = tokio::spawn({
+        let s = services.clone();
+        let st = state.clone();
+        async move { s.process_queue_batch(&st).await }
+    });
+
+    // Wait until row 1 occupies the sole concurrency slot inside APNs.
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("first row should enter APNs");
+
+    // Row 2 was claimed in the same batch and is waiting for the concurrency slot.
+    // Fast-forward its remaining lease to 8s so we can observe the 5s batch heartbeat
+    // extending it well past its approaching expiry.
+    let (initial_version, initial_token): (i64, Option<Uuid>) = sqlx::query_as(
+        "SELECT lease_version, lease_token FROM push_event_queue WHERE dedupe_key = 'dedupe-queued-renew-2'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(initial_version, 1);
+    assert!(initial_token.is_some());
+
+    sqlx::query(
+        "UPDATE push_event_queue SET leased_until = NOW() + INTERVAL '8 seconds' WHERE dedupe_key = 'dedupe-queued-renew-2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Wait past the 5-second batch renewal tick.
+    tokio::time::sleep(std::time::Duration::from_millis(5800)).await;
+
+    let (renewed_version, remaining_secs): (i64, f64) = sqlx::query_as(
+        "SELECT lease_version, EXTRACT(EPOCH FROM (leased_until - NOW()))::DOUBLE PRECISION FROM push_event_queue WHERE dedupe_key = 'dedupe-queued-renew-2'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        renewed_version >= 2,
+        "queued row waiting for concurrency slot must have its lease renewed (got version {renewed_version})"
+    );
+    assert!(
+        remaining_secs > 20.0,
+        "queued row lease should be extended back toward 30s (remaining {remaining_secs:.1}s)"
+    );
+
+    // Another worker must NOT be able to steal the queued row while it is renewed.
+    let stolen = services.queue.claim_ready(10).await.unwrap();
+    assert!(
+        stolen.is_empty(),
+        "second worker must not reclaim a queued row whose lease was renewed"
+    );
+
+    // Release row 1 so row 2 checks out its updated lease_version, sends, and deletes cleanly.
+    first_release.notify_one();
+    let processed = worker.await.unwrap().unwrap();
+    assert_eq!(processed, 2);
+
+    let recorded = sends.lock().await;
+    assert_eq!(
+        recorded.as_slice(),
+        &[first_did.to_string(), queued_did.to_string()]
+    );
+
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_event_queue")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "queued row delete_fenced must succeed using the renewed lease_version"
+    );
+}
+
+/// Verifies that if more rows are claimed than can start within the 30-second lease
+/// and a queued row's lease expires and is reclaimed by another worker before it
+/// can start, the original worker safely hands it off without sending a duplicate.
+#[tokio::test]
+async fn test_queued_batch_row_lost_lease_is_safely_handed_off_without_duplicate() {
+    struct FirstRowBlockingApns {
+        first_did: String,
+        first_entered: Arc<tokio::sync::Notify>,
+        first_release: Arc<tokio::sync::Notify>,
+        sends: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApnsSender for FirstRowBlockingApns {
+        async fn send(
+            &self,
+            registration: &RegistrationRow,
+            _notification: &ApnsNotification,
+        ) -> anyhow::Result<&'static str> {
+            if registration.did == self.first_did {
+                self.first_entered.notify_one();
+                self.first_release.notified().await;
+            }
+            self.sends.lock().await.push(registration.did.clone());
+            Ok("sandbox")
+        }
+    }
+
+    let test_db = TestDb::new().await;
+    test_db.run_hardening_migration().await;
+    let pool = test_db.pool.clone();
+    let auth_store = test_db.auth_store.clone();
+
+    let first_did = "did:plc:queued_handoff_first";
+    let queued_did = "did:plc:queued_handoff_second";
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let worker1_sends = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let worker1_apns = Arc::new(FirstRowBlockingApns {
+        first_did: first_did.to_string(),
+        first_entered: first_entered.clone(),
+        first_release: first_release.clone(),
+        sends: worker1_sends.clone(),
+    });
+
+    let config = PushConfig {
+        service_did: Some("did:web:push.catbird.blue".to_string()),
+        queue_batch_size: 4,
+        worker_concurrency: 1,
+        send_timeout_seconds: 30,
+        ..Default::default()
+    };
+    let worker1_services = Arc::new(
+        PushServices::new(pool.clone(), config.clone())
+            .unwrap()
+            .with_auth_store(auth_store.clone())
+            .with_apns_sender(worker1_apns),
+    );
+    let worker1_state =
+        make_test_app_state(pool.clone(), worker1_services.clone(), auth_store.clone()).await;
+
+    for (idx, (did, token, dedupe)) in [
+        (
+            first_did,
+            "1234aaaa5678bbbb1234cccc5678dddd1234aaaa5678bbbb1234cccc5678dddd",
+            "dedupe-queued-handoff-1",
+        ),
+        (
+            queued_did,
+            "9876eeee5432ffff9876aaaa5432bbbb9876eeee5432ffff9876aaaa5432bbbb",
+            "dedupe-queued-handoff-2",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = make_session(&auth_store, did).await;
+        let reg_input = RegisterPushInput {
+            service_did: "did:web:push.catbird.blue".to_string(),
+            token: token.to_string(),
+            platform: "ios".to_string(),
+            app_id: "blue.catbird".to_string(),
+            age_restricted: Some(false),
+        };
+        register(&worker1_services, &auth_store, &session, &reg_input)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO actor_moderation_verdict (recipient_did, actor_did, verdict, display_label, fetched_at)
+            VALUES ($1, 'did:plc:actor', '{"muted": false}'::jsonb, 'Actor', NOW())
+            "#,
+        )
+        .bind(did)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO push_event_queue (
+                recipient_did, actor_did, notification_type, event_cid, event_path,
+                event_record_json, event_timestamp, dedupe_key, available_at, created_at, auth_generation
+            )
+            VALUES ($1, 'did:plc:actor', 'like', $2, 'app.bsky.feed.like/qh',
+                    '{}'::jsonb, EXTRACT(EPOCH FROM NOW())::BIGINT, $2, NOW(),
+                    NOW() - make_interval(secs => $3),
+                    (SELECT auth_generation FROM push_accounts WHERE account_did = $1))
+            "#,
+        )
+        .bind(did)
+        .bind(dedupe)
+        .bind(if idx == 0 { 10.0_f64 } else { 1.0_f64 })
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let worker1 = tokio::spawn({
+        let s = worker1_services.clone();
+        let st = worker1_state.clone();
+        async move { s.process_queue_batch(&st).await }
+    });
+
+    // Wait until Worker 1 has claimed both rows and row 1 is stalled in APNs.
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("first row should enter APNs");
+
+    // Simulate row 2's 30-second lease expiring while it sits queued in Worker 1's batch.
+    sqlx::query(
+        "UPDATE push_event_queue SET leased_until = NOW() - INTERVAL '1 second' WHERE dedupe_key = 'dedupe-queued-handoff-2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Worker 2 reclaims and delivers row 2 before Worker 1 ever starts it.
+    let worker2_apns = Arc::new(ObservingFakeApns::new());
+    let worker2_services = Arc::new(
+        PushServices::new(pool.clone(), config)
+            .unwrap()
+            .with_auth_store(auth_store.clone())
+            .with_apns_sender(worker2_apns.clone()),
+    );
+    let worker2_state =
+        make_test_app_state(pool.clone(), worker2_services.clone(), auth_store.clone()).await;
+
+    let w2_processed = worker2_services
+        .process_queue_batch(&worker2_state)
+        .await
+        .unwrap();
+    assert_eq!(w2_processed, 1);
+    assert_eq!(worker2_apns.sends.lock().await.len(), 1);
+
+    // Release Worker 1's row 1 so Worker 1 advances to its stale queued row 2.
+    first_release.notify_one();
+    let w1_processed = worker1.await.unwrap().unwrap();
+    assert_eq!(w1_processed, 2);
+
+    // Worker 1 must have sent ONLY row 1 — never duplicating row 2 after handoff.
+    let w1_sends = worker1_sends.lock().await;
+    assert_eq!(
+        w1_sends.as_slice(),
+        &[first_did.to_string()],
+        "Worker 1 must safely hand off queued row 2 without sending a duplicate"
+    );
+
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_event_queue")
+        .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(remaining, 0);
