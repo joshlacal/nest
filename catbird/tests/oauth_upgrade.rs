@@ -3352,6 +3352,7 @@ async fn test_upgrade_rejects_disallowed_redirect_to_with_400() {
         "https://user:pass@catmos.catbird.blue/oauth/callback",
         "http://user@localhost:5173/oauth/callback",
         "https://catmos.catbird.blue/oauth/callback#fragment",
+        "https://catbird.blue/oauth/permission-callback",
         "https://catbird.blue/oauth/permission-callback#fragment",
         "not-a-url",
         "",
@@ -3615,6 +3616,429 @@ async fn test_catmos_web_upgrade_error_callbacks_redirect_to_flow_target() {
         assert_eq!(
             loc,
             "https://catmos.catbird.blue/oauth/callback?next=%2Fsettings&error=invalid_grant"
+        );
+    }
+}
+
+/// Find the single `upgrade_flow:*` key stored in this test's isolated Redis instance.
+async fn find_single_upgrade_flow_key(state: &Arc<AppState>) -> String {
+    use redis::AsyncCommands;
+
+    let mut conn = state.redis.clone();
+    let pattern = format!("{}upgrade_flow:*", state.config.redis.key_prefix);
+    let keys: Vec<String> = conn.keys(&pattern).await.expect("redis KEYS upgrade_flow");
+    assert_eq!(
+        keys.len(),
+        1,
+        "expected exactly one upgrade_flow key matching {pattern}, found {keys:?}"
+    );
+    keys.into_iter().next().unwrap()
+}
+
+/// Rewrite a sealed `upgrade_flow` record in Redis into the legacy pre-PR JSON shape
+/// (without `redirect_to` or `canonical_origin`) so tests exercise previously stored records.
+async fn rewrite_flow_record_as_legacy_without_redirect_fields(state: &Arc<AppState>) {
+    use catbird::services::redis_crypto::{open_v2_with_metadata, seal_v2_with_metadata};
+    use redis::AsyncCommands;
+
+    let mut conn = state.redis.clone();
+    let flow_key = find_single_upgrade_flow_key(state).await;
+    let sealed: String = conn
+        .get::<_, Option<String>>(&flow_key)
+        .await
+        .expect("redis GET upgrade_flow")
+        .expect("upgrade_flow record must exist");
+    let (json, meta, _) =
+        open_v2_with_metadata(&TEST_ENCRYPTION_KEY, &sealed, "upgrade_flow", &flow_key)
+            .expect("unseal upgrade_flow");
+    let mut value: Value = serde_json::from_str(&json).expect("parse upgrade_flow JSON");
+    let obj = value
+        .as_object_mut()
+        .expect("upgrade_flow must be a JSON object");
+    assert!(obj.remove("redirect_to").is_some());
+    assert!(obj.remove("canonical_origin").is_some());
+    let legacy_json = serde_json::to_string(&value).expect("serialize legacy upgrade_flow JSON");
+    let resealed =
+        seal_v2_with_metadata(&TEST_ENCRYPTION_KEY, &legacy_json, &meta).expect("reseal legacy");
+    let _: () = conn
+        .set_ex(&flow_key, resealed, 300)
+        .await
+        .expect("redis SETEX legacy upgrade_flow");
+}
+
+#[tokio::test]
+async fn test_upgrade_expired_state_and_native_error_paths() {
+    use redis::AsyncCommands;
+
+    // 1. Native flow error path (scope downgrade -> invalid_grant on FIXED_UPGRADE_CALLBACK_URL)
+    {
+        let provider = MockServer::start().await;
+        let did_str = FIXED_TEST_DID;
+        setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+        let (state, server, _service, _redis) =
+            setup_test_server_with_provider(Some(&provider)).await;
+        let old_session_id = Uuid::new_v4().to_string();
+        seed_active_session_with_pds(
+            &state,
+            &old_session_id,
+            did_str,
+            vec!["atproto", "transition:generic"],
+            ISSUER,
+        )
+        .await;
+
+        let start_resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(
+            &start_resp,
+            StatusCode::OK,
+            "Native upgrade start must succeed",
+        );
+        let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+        let fail_resp = server
+            .get(&format!(
+                "/auth/callback?code=downgraded_native&state={}&iss={}",
+                urlencoding::encode(&upgrade_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(
+            &fail_resp,
+            StatusCode::FOUND,
+            "Native error callback must redirect",
+        );
+        assert_eq!(
+            location_of(&fail_resp),
+            format!("{FIXED_UPGRADE_CALLBACK_URL}?error=invalid_grant")
+        );
+    }
+
+    // 2. Expired state paths for both native (redirect_to omitted) and web flows
+    for redirect_to in [
+        None,
+        Some("https://catmos.catbird.blue/oauth/callback?next=/settings"),
+    ] {
+        // 2a. Expired state on code callback -> falls back to FIXED_UPGRADE_CALLBACK_URL?error=invalid_grant
+        {
+            let provider = MockServer::start().await;
+            let did_str = FIXED_TEST_DID;
+            setup_mock_oauth_provider(
+                &provider,
+                did_str,
+                "atproto transition:generic identity:handle",
+            )
+            .await;
+            let (state, server, _service, _redis) =
+                setup_test_server_with_provider(Some(&provider)).await;
+            let old_session_id = Uuid::new_v4().to_string();
+            seed_active_session_with_pds(
+                &state,
+                &old_session_id,
+                did_str,
+                vec!["atproto", "transition:generic"],
+                ISSUER,
+            )
+            .await;
+
+            let mut body = json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+            });
+            if let Some(target) = redirect_to {
+                body["redirect_to"] = json!(target);
+            }
+            let start_resp = server
+                .post("/auth/upgrade")
+                .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+                .json(&body)
+                .await;
+            assert_status(&start_resp, StatusCode::OK, "Upgrade start must succeed");
+            let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+            // Simulate TTL expiration of the upgrade_flow record in Redis
+            let flow_key = find_single_upgrade_flow_key(&state).await;
+            let mut conn = state.redis.clone();
+            let deleted: usize = conn
+                .del(&flow_key)
+                .await
+                .expect("delete upgrade_flow to simulate expiry");
+            assert_eq!(deleted, 1, "upgrade_flow key must be deleted");
+
+            let expired_resp = server
+                .get(&format!(
+                    "/auth/callback?code=expired_code&state={}&iss={}",
+                    urlencoding::encode(&upgrade_state),
+                    urlencoding::encode(ISSUER)
+                ))
+                .await;
+            assert_status(
+                &expired_resp,
+                StatusCode::FOUND,
+                "Expired state callback must redirect",
+            );
+            assert_eq!(
+                location_of(&expired_resp),
+                format!("{FIXED_UPGRADE_CALLBACK_URL}?error=invalid_grant")
+            );
+        }
+
+        // 2b. Expired state on deny callback (code omitted) -> falls back to FIXED_UPGRADE_CALLBACK_URL?error=access_denied
+        {
+            let provider = MockServer::start().await;
+            let did_str = FIXED_TEST_DID;
+            setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+            let (state, server, _service, _redis) =
+                setup_test_server_with_provider(Some(&provider)).await;
+            let old_session_id = Uuid::new_v4().to_string();
+            seed_active_session_with_pds(
+                &state,
+                &old_session_id,
+                did_str,
+                vec!["atproto", "transition:generic"],
+                ISSUER,
+            )
+            .await;
+
+            let mut body = json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+            });
+            if let Some(target) = redirect_to {
+                body["redirect_to"] = json!(target);
+            }
+            let start_resp = server
+                .post("/auth/upgrade")
+                .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+                .json(&body)
+                .await;
+            assert_status(&start_resp, StatusCode::OK, "Upgrade start must succeed");
+            let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+            let flow_key = find_single_upgrade_flow_key(&state).await;
+            let mut conn = state.redis.clone();
+            let deleted: usize = conn
+                .del(&flow_key)
+                .await
+                .expect("delete upgrade_flow to simulate expiry");
+            assert_eq!(deleted, 1, "upgrade_flow key must be deleted");
+
+            let expired_deny_resp = server
+                .get(&format!(
+                    "/auth/callback?error=access_denied&state={}&iss={}",
+                    urlencoding::encode(&upgrade_state),
+                    urlencoding::encode(ISSUER)
+                ))
+                .await;
+            assert_status(
+                &expired_deny_resp,
+                StatusCode::FOUND,
+                "Expired state deny callback must redirect",
+            );
+            assert_eq!(
+                location_of(&expired_deny_resp),
+                format!("{FIXED_UPGRADE_CALLBACK_URL}?error=access_denied")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_upgrade_previously_stored_flow_records_success_and_error_paths() {
+    // Case A: Previously stored flow record (missing redirect_to/canonical_origin) succeeds,
+    // redirects to FIXED_UPGRADE_CALLBACK_URL, and scopes exchange code to https://catbird.blue
+    {
+        let provider = MockServer::start().await;
+        let did_str = FIXED_TEST_DID;
+        setup_mock_oauth_provider(
+            &provider,
+            did_str,
+            "atproto transition:generic identity:handle",
+        )
+        .await;
+        let (state, server, _service, _redis) =
+            setup_test_server_with_provider(Some(&provider)).await;
+        let old_session_id = Uuid::new_v4().to_string();
+        seed_active_session_with_pds(
+            &state,
+            &old_session_id,
+            did_str,
+            vec!["atproto", "transition:generic"],
+            ISSUER,
+        )
+        .await;
+
+        let start_resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(&start_resp, StatusCode::OK, "Upgrade start must succeed");
+        let upgrade_state = par_state(&provider.received_requests().await.unwrap());
+
+        rewrite_flow_record_as_legacy_without_redirect_fields(&state).await;
+
+        let callback_resp = server
+            .get(&format!(
+                "/auth/callback?code=legacy_flow_code&state={}&iss={}",
+                urlencoding::encode(&upgrade_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(
+            &callback_resp,
+            StatusCode::FOUND,
+            "Legacy flow callback must redirect",
+        );
+        let loc_url = url::Url::parse(&location_of(&callback_resp)).expect("valid Location URL");
+        assert_eq!(
+            format!(
+                "{}://{}{}",
+                loc_url.scheme(),
+                loc_url.host_str().unwrap(),
+                loc_url.path()
+            ),
+            FIXED_UPGRADE_CALLBACK_URL
+        );
+        let exchange_code = loc_url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("code query param must be present");
+
+        // Exchange with a web origin must fail with 401 without consuming the exchange code
+        let wrong_origin_resp = server
+            .post("/auth/upgrade/exchange")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .add_header("origin", "https://catmos.catbird.blue")
+            .json(&json!({
+                "code": exchange_code,
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(
+            &wrong_origin_resp,
+            StatusCode::UNAUTHORIZED,
+            "Legacy flow exchange must reject non-catbird.blue origin",
+        );
+
+        // Exchange with default https://catbird.blue origin succeeds
+        let good_exchange = server
+            .post("/auth/upgrade/exchange")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .add_header("origin", CATBIRD_ORIGIN)
+            .json(&json!({
+                "code": exchange_code,
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(
+            &good_exchange,
+            StatusCode::OK,
+            "Legacy flow exchange must succeed for https://catbird.blue",
+        );
+        let exchange_json: Value = good_exchange.json();
+        let candidate_id = exchange_json["candidate_session_id"]
+            .as_str()
+            .expect("candidate_session_id");
+
+        let commit_resp = server
+            .post("/auth/upgrade/commit")
+            .add_header(AUTHORIZATION, format!("Bearer {candidate_id}"))
+            .await;
+        assert_status(
+            &commit_resp,
+            StatusCode::OK,
+            "Legacy flow commit must succeed",
+        );
+        let commit_json: Value = commit_resp.json();
+        assert_eq!(commit_json["status"], "committed");
+    }
+
+    // Case B: Previously stored flow record error paths (access_denied & invalid_grant)
+    {
+        let provider = MockServer::start().await;
+        let did_str = FIXED_TEST_DID;
+        setup_mock_oauth_provider(&provider, did_str, "atproto transition:generic").await;
+        let (state, server, _service, _redis) =
+            setup_test_server_with_provider(Some(&provider)).await;
+        let old_session_id = Uuid::new_v4().to_string();
+        seed_active_session_with_pds(
+            &state,
+            &old_session_id,
+            did_str,
+            vec!["atproto", "transition:generic"],
+            ISSUER,
+        )
+        .await;
+
+        // Denial (code omitted)
+        let start_resp = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(&start_resp, StatusCode::OK, "Upgrade start must succeed");
+        let deny_state = par_state(&provider.received_requests().await.unwrap());
+        rewrite_flow_record_as_legacy_without_redirect_fields(&state).await;
+
+        let deny_resp = server
+            .get(&format!(
+                "/auth/callback?error=access_denied&state={}&iss={}",
+                urlencoding::encode(&deny_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(&deny_resp, StatusCode::FOUND, "Legacy deny must redirect");
+        assert_eq!(
+            location_of(&deny_resp),
+            format!("{FIXED_UPGRADE_CALLBACK_URL}?error=access_denied")
+        );
+
+        // Scope downgrade (invalid_grant)
+        let start_resp2 = server
+            .post("/auth/upgrade")
+            .add_header(AUTHORIZATION, format!("Bearer {old_session_id}"))
+            .json(&json!({
+                "additional_scopes": ["identity:handle"],
+                "browser_nonce": BROWSER_NONCE,
+            }))
+            .await;
+        assert_status(
+            &start_resp2,
+            StatusCode::OK,
+            "Second upgrade start must succeed",
+        );
+        let fail_state = par_state(&provider.received_requests().await.unwrap());
+        rewrite_flow_record_as_legacy_without_redirect_fields(&state).await;
+
+        let fail_resp = server
+            .get(&format!(
+                "/auth/callback?code=legacy_downgrade&state={}&iss={}",
+                urlencoding::encode(&fail_state),
+                urlencoding::encode(ISSUER)
+            ))
+            .await;
+        assert_status(
+            &fail_resp,
+            StatusCode::FOUND,
+            "Legacy failure must redirect",
+        );
+        assert_eq!(
+            location_of(&fail_resp),
+            format!("{FIXED_UPGRADE_CALLBACK_URL}?error=invalid_grant")
         );
     }
 }

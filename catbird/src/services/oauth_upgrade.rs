@@ -1055,7 +1055,10 @@ impl OAuthUpgradeService {
     }
 
     /// Start a progressive OAuth upgrade flow bound to a validated per-flow redirect target and canonical origin.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicitly passes per-flow redirect_to and canonical_origin alongside upgrade flow parameters"
+    )]
     pub async fn start_upgrade_flow_with_redirect(
         &self,
         old_session_id: &str,

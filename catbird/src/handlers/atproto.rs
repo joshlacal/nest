@@ -1501,11 +1501,8 @@ async fn resolve_handle_for_did(http_client: &reqwest::Client, did: &str, pds_ur
     }
 }
 
-/// Allowed exact redirect URLs for OAuth callback (native app registered callbacks).
-const ALLOWED_EXACT_REDIRECT_URLS: &[&str] = &[
-    "https://catbird.blue/oauth/callback",
-    FIXED_UPGRADE_CALLBACK_URL,
-];
+/// Allowed exact redirect URLs for OAuth callback (native app registered callback).
+const ALLOWED_EXACT_REDIRECT_URLS: &[&str] = &["https://catbird.blue/oauth/callback"];
 
 /// Allowed redirect origins for OAuth callback (beyond localhost).
 const ALLOWED_REDIRECT_ORIGINS: &[&str] =
@@ -3029,15 +3026,8 @@ mod tests {
 
     #[test]
     fn test_is_allowed_redirect_behavior() {
-        // Allowed exact native callbacks
+        // Allowed exact native callback
         assert!(is_allowed_redirect("https://catbird.blue/oauth/callback"));
-        assert!(is_allowed_redirect(FIXED_UPGRADE_CALLBACK_URL));
-        assert!(!is_allowed_redirect(
-            "https://catbird.blue/oauth/permission-callback#frag"
-        ));
-        assert!(!is_allowed_redirect(
-            "https://user:pass@catbird.blue/oauth/permission-callback"
-        ));
 
         // Allowed production origins
         assert!(is_allowed_redirect("https://catmos.catbird.blue/callback"));
@@ -3267,6 +3257,13 @@ mod tests {
         );
         assert_eq!(
             build_upgrade_error_redirect(Some("https://evil.example/cb"), "access_denied"),
+            format!("{FIXED_UPGRADE_CALLBACK_URL}?error=access_denied")
+        );
+        // Native upgrade callback URL is not in the shared redirect allowlist, yet
+        // upgrade error redirects still fall back to it cleanly.
+        assert!(!is_allowed_redirect(FIXED_UPGRADE_CALLBACK_URL));
+        assert_eq!(
+            build_upgrade_error_redirect(Some(FIXED_UPGRADE_CALLBACK_URL), "access_denied"),
             format!("{FIXED_UPGRADE_CALLBACK_URL}?error=access_denied")
         );
     }
