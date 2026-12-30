@@ -929,6 +929,19 @@ impl MlsDsIdentityResolver for HttpMlsDsIdentityResolver {
         }
 
         let tx = leader_tx.expect("leader_tx present when not follower");
+        struct InFlightKeyGuard<'a> {
+            map: &'a DashMap<String, InFlightKeyWatch>,
+            key: String,
+        }
+        impl Drop for InFlightKeyGuard<'_> {
+            fn drop(&mut self) {
+                self.map.remove(&self.key);
+            }
+        }
+        let _in_flight_guard = InFlightKeyGuard {
+            map: &self.ds_key_in_flight,
+            key: caller_ds_did.to_string(),
+        };
         if force_refresh {
             if self.ds_key_refresh_cooldown.len() >= MAX_DID_KEY_CACHE_ENTRIES {
                 self.ds_key_refresh_cooldown
@@ -975,7 +988,6 @@ impl MlsDsIdentityResolver for HttpMlsDsIdentityResolver {
         }
 
         let _ = tx.send(Some(outcome.clone()));
-        self.ds_key_in_flight.remove(caller_ds_did);
         outcome.map_err(|msg| anyhow!("{msg}"))
     }
 }
@@ -3020,6 +3032,37 @@ mod wake_dispatch_tests {
             .resolve_ds_atproto_key(missing_did, false)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_ds_atproto_key_enforces_force_refresh_cooldown() {
+        let server = wiremock::MockServer::start().await;
+        let missing_did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/{missing_did}")))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let resolver = HttpMlsDsIdentityResolver::new(reqwest::Client::new(), server.uri());
+
+        // First forced refresh hits upstream once, records negative cache + cooldown.
+        assert!(resolver
+            .resolve_ds_atproto_key(missing_did, true)
+            .await
+            .is_err());
+
+        // Immediate second forced refresh within cooldown must return the cached failure
+        // without issuing another upstream request.
+        let err = resolver
+            .resolve_ds_atproto_key(missing_did, true)
+            .await
+            .expect_err("forced refresh during cooldown should return cached error");
+        assert!(
+            err.to_string().contains("force-refresh rate limited"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

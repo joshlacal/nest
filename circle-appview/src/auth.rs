@@ -1400,17 +1400,27 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
     if segments[0] == 0x5f00 {
         return true;
     }
-    // IPv4-mapped: ::ffff:0:0/96
-    if let Some(ipv4) = ip.to_ipv4_mapped() {
-        return is_private_ipv4(&ipv4);
-    }
-    // SIIT: ::ffff:0:0:0/96
+    // Deprecated IPv4-compatible addresses: ::/96 (RFC 4291)
     if segments[0] == 0
         && segments[1] == 0
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
-        && segments[5] == 0xffff
+        && segments[5] == 0
+    {
+        return true;
+    }
+    // IPv4-mapped: ::ffff:0:0/96
+    if let Some(ipv4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(&ipv4);
+    }
+    // IPv4-translated (SIIT): ::ffff:0:0:0/96 (RFC 2765)
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0
     {
         let octet0 = (segments[6] >> 8) as u8;
         let octet1 = (segments[6] & 0xff) as u8;
