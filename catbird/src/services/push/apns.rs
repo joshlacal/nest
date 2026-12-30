@@ -398,10 +398,10 @@ impl ApnsJwtSigner {
     }
 }
 
-/// Builds the hardened HTTP/2 + TLS 1.3 `reqwest::Client` used for APNs
-/// delivery, backed by `rustls 0.23` (`aws-lc-rs`, with `prefer-post-quantum`
-/// feature unification via `rustls-pq`).
-pub fn build_apns_http_client() -> Result<reqwest::Client, reqwest::Error> {
+/// Shared builder for the hardened HTTP/2 + TLS 1.3 `reqwest::Client` used
+/// for APNs delivery, backed by `rustls 0.23` (`aws-lc-rs`, with
+/// `prefer-post-quantum` feature unification via `rustls-pq`).
+fn apns_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tls_backend_rustls()
         .tls_version_min(reqwest::tls::Version::TLS_1_3)
@@ -416,7 +416,13 @@ pub fn build_apns_http_client() -> Result<reqwest::Client, reqwest::Error> {
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .build()
+}
+
+/// Builds the hardened HTTP/2 + TLS 1.3 `reqwest::Client` used for APNs
+/// delivery, backed by `rustls 0.23` (`aws-lc-rs`, with `prefer-post-quantum`
+/// feature unification via `rustls-pq`).
+pub fn build_apns_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    apns_http_client_builder().build()
 }
 
 /// HTTP/2 APNs JWT client built on `reqwest` and `rustls 0.23`.
@@ -1251,15 +1257,190 @@ impl ApnsSender for ApnsDelivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use p256::{
         ecdsa::{signature::Verifier, VerifyingKey},
         pkcs8::{EncodePrivateKey, LineEnding},
         SecretKey,
     };
-    use wiremock::{
-        matchers::{header, header_exists, method, path},
-        Mock, MockServer, ResponseTemplate,
-    };
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::collections::VecDeque;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    // Test-only P-256 loopback CA + server leaf certificate (SAN: IP:127.0.0.1,
+    // DNS:localhost, valid 2020-2099) for exercising the production TLS 1.3 +
+    // HTTP/2 (`h2`) APNs client path locally.
+    const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBfzCCASWgAwIBAgICEAAwCgYIKoZIzj0EAwIwJDEiMCAGA1UEAwwZQ2F0Ymly\n\
+ZCBBUE5zIFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MDEwMTAw\n\
+MDAwMFowJDEiMCAGA1UEAwwZQ2F0YmlyZCBBUE5zIFRlc3QgUm9vdCBDQTBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABGACwCVOp4C23koUVzcvwsYQbhhAvGPRW1qJ\n\
+o/5FETXUMYPvxtfOQO/3iQBpFjUhur8gxmaWxVmrITafXgRoWF+jRTBDMBIGA1Ud\n\
+EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRCI3APLUWb\n\
+e+DefFITdwiP0D2rYzAKBggqhkjOPQQDAgNIADBFAiEAlI8JehyXw+oc9LVsnYhP\n\
+9XBbmpT3uxgskF3FZDinescCIEW1CArVBEvyWuGLVcviy2YD82McIjU11m5QnTTG\n\
+dDGS\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_SERVER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvTCCAWOgAwIBAgICEAEwCgYIKoZIzj0EAwIwJDEiMCAGA1UEAwwZQ2F0Ymly\n\
+ZCBBUE5zIFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MDEwMTAw\n\
+MDAwMFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D\n\
+AQcDQgAEvb0oTZ7nzX1S0KWvuCW51sAHWaWaJ0TqTKJOjCdQzZGY4lCG/udse12I\n\
+Bij1dEcH+UsoKWlhc9bWTWb98wXvLqOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud\n\
+DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARhwR/AAAB\n\
+gglsb2NhbGhvc3QwHQYDVR0OBBYEFEV7Ul17JKz+796+Ce/ZtiiUgolSMB8GA1Ud\n\
+IwQYMBaAFEIjcA8tRZt74N58UhN3CI/QPatjMAoGCCqGSM49BAMCA0gAMEUCIAby\n\
+CZldQ7CMFOy2cweOp9J/+iWEFqokWgZaO17wysrmAiEAmMBQRG2vJZTFdUnwrQtG\n\
+phBkl+qALjzAqRkpWBTb3Do=\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_SERVER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6TKtFjtfrbOWkYtv\n\
+7qdElGmDZCNHb0XKQyx75jCL50ahRANCAAS9vShNnufNfVLQpa+4JbnWwAdZpZon\n\
+ROpMok6MJ1DNkZjiUIb+52x7XYgGKPV0Rwf5SygpaWFz1tZNZv3zBe8u\n\
+-----END PRIVATE KEY-----\n";
+
+    #[derive(Debug, Clone)]
+    struct RecordedH2Request {
+        method: http::Method,
+        path: String,
+        version: http::Version,
+        headers: http::HeaderMap,
+        body: Bytes,
+        tls_version: Option<rustls_pq::ProtocolVersion>,
+        alpn: Option<Vec<u8>>,
+    }
+
+    #[derive(Clone)]
+    struct ScriptedH2Response {
+        status: u16,
+        apns_id: Option<&'static str>,
+        body: String,
+    }
+
+    struct LocalH2ApnsFixture {
+        base_url: String,
+        recorded: Arc<Mutex<Vec<RecordedH2Request>>>,
+        server_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for LocalH2ApnsFixture {
+        fn drop(&mut self) {
+            self.server_task.abort();
+        }
+    }
+
+    impl LocalH2ApnsFixture {
+        async fn start(responses: Vec<ScriptedH2Response>) -> Self {
+            let server_cert =
+                CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM.as_bytes()).unwrap();
+            let ca_cert = CertificateDer::from_pem_slice(TEST_CA_CERT_PEM.as_bytes()).unwrap();
+            let server_key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM.as_bytes()).unwrap();
+
+            let mut tls_config = rustls_pq::ServerConfig::builder_with_provider(Arc::new(
+                rustls_pq::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls_pq::version::TLS13])
+            .expect("TLS 1.3 server config")
+            .with_no_client_auth()
+            .with_single_cert(vec![server_cert, ca_cert], server_key)
+            .expect("valid test server cert chain");
+            tls_config.alpn_protocols = vec![b"h2".to_vec()];
+
+            let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback H2 fixture");
+            let port = listener.local_addr().expect("local addr").port();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+            let recorded_clone = Arc::clone(&recorded);
+
+            let server_task =
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((tcp, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let acceptor = acceptor.clone();
+                        let recorded = Arc::clone(&recorded_clone);
+                        let queue = Arc::clone(&queue);
+                        tokio::spawn(async move {
+                            let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                                return;
+                            };
+                            let (_, server_conn) = tls_stream.get_ref();
+                            let tls_version = server_conn.protocol_version();
+                            let alpn = server_conn.alpn_protocol().map(|p| p.to_vec());
+
+                            let Ok(mut conn) = h2::server::handshake(tls_stream).await else {
+                                return;
+                            };
+                            while let Some(Ok((request, mut respond))) = conn.accept().await {
+                                let (parts, mut body_stream) = request.into_parts();
+                                let mut body = Vec::new();
+                                while let Some(Ok(chunk)) = body_stream.data().await {
+                                    body.extend_from_slice(&chunk);
+                                    let _ =
+                                        body_stream.flow_control().release_capacity(chunk.len());
+                                }
+                                recorded.lock().unwrap().push(RecordedH2Request {
+                                    method: parts.method,
+                                    path: parts.uri.path().to_string(),
+                                    version: parts.version,
+                                    headers: parts.headers,
+                                    body: Bytes::from(body),
+                                    tls_version,
+                                    alpn: alpn.clone(),
+                                });
+
+                                let next = queue.lock().unwrap().pop_front().unwrap_or(
+                                    ScriptedH2Response {
+                                        status: 500,
+                                        apns_id: None,
+                                        body: r#"{"reason":"InternalServerError"}"#.to_string(),
+                                    },
+                                );
+                                let mut builder = http::Response::builder().status(next.status);
+                                if let Some(id) = next.apns_id {
+                                    builder = builder.header("apns-id", id);
+                                }
+                                let response = builder.body(()).unwrap();
+                                let end_of_stream = next.body.is_empty();
+                                if let Ok(mut send_stream) =
+                                    respond.send_response(response, end_of_stream)
+                                {
+                                    if !end_of_stream {
+                                        let _ = send_stream.send_data(Bytes::from(next.body), true);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+            Self {
+                base_url: format!("https://127.0.0.1:{port}"),
+                recorded,
+                server_task,
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<RecordedH2Request> {
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    fn build_test_production_apns_http_client() -> reqwest::Client {
+        let ca_cert =
+            reqwest::Certificate::from_pem(TEST_CA_CERT_PEM.as_bytes()).expect("parse test CA PEM");
+        apns_http_client_builder()
+            .tls_certs_only([ca_cert])
+            .build()
+            .expect("production APNs HTTP/2 builder with test CA should build")
+    }
 
     fn registration() -> RegistrationRow {
         RegistrationRow {
@@ -1632,47 +1813,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bad_device_token_retries_on_other_environment_and_succeeds() {
-        let prod_server = MockServer::start().await;
-        let sandbox_server = MockServer::start().await;
+    async fn production_apns_request_path_uses_tls13_http2_and_valid_es256_jwt() {
+        let prod_server = LocalH2ApnsFixture::start(vec![ScriptedH2Response {
+            status: 200,
+            apns_id: Some("ca896c16-a404-47b0-842c-90fb5aefc5ce"),
+            body: String::new(),
+        }])
+        .await;
+        let sandbox_server = LocalH2ApnsFixture::start(vec![]).await;
 
-        Mock::given(method("POST"))
-            .and(path("/3/device/test-device-token"))
-            .and(header("apns-topic", "blue.catbird"))
-            .and(header("apns-push-type", "alert"))
-            .and(header("apns-priority", "10"))
-            .and(header_exists("authorization"))
-            .respond_with(
-                ResponseTemplate::new(400)
-                    .set_body_json(serde_json::json!({"reason": "BadDeviceToken"})),
-            )
-            .mount(&prod_server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/3/device/test-device-token"))
-            .and(header("apns-topic", "blue.catbird"))
-            .and(header_exists("authorization"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("apns-id", "ca896c16-a404-47b0-842c-90fb5aefc5ce"),
-            )
-            .mount(&sandbox_server)
-            .await;
-
-        let (pem, _) = test_p256_pem_and_verifying_key();
+        let (pem, verifying_key) = test_p256_pem_and_verifying_key();
         let signer = Arc::new(ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap());
-        let plain_client = reqwest::Client::new();
+        let http_client = build_test_production_apns_http_client();
         let delivery = ApnsDelivery {
             production_client: Arc::new(ApnsClient::with_custom_endpoint(
-                plain_client.clone(),
+                http_client.clone(),
                 Arc::clone(&signer),
-                prod_server.uri(),
+                prod_server.base_url.clone(),
             )),
             sandbox_client: Arc::new(ApnsClient::with_custom_endpoint(
-                plain_client,
+                http_client,
                 signer,
-                sandbox_server.uri(),
+                sandbox_server.base_url.clone(),
             )),
             topic: "blue.catbird".to_string(),
             default_production: true,
@@ -1681,39 +1843,133 @@ mod tests {
         let env = delivery
             .send(&registration(), &chat_notification())
             .await
-            .expect("sandbox fallback should succeed");
+            .expect("production TLS 1.3 + HTTP/2 delivery should succeed");
+        assert_eq!(env, ENV_PRODUCTION);
+
+        let recorded = prod_server.recorded_requests();
+        assert_eq!(recorded.len(), 1);
+        assert!(sandbox_server.recorded_requests().is_empty());
+
+        let req = &recorded[0];
+        assert_eq!(req.tls_version, Some(rustls_pq::ProtocolVersion::TLSv1_3));
+        assert_eq!(req.alpn.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(req.version, http::Version::HTTP_2);
+        assert_eq!(req.method, http::Method::POST);
+        assert_eq!(req.path, "/3/device/test-device-token");
+        assert_eq!(req.headers.get("apns-topic").unwrap(), "blue.catbird");
+        assert_eq!(req.headers.get("apns-push-type").unwrap(), "alert");
+        assert_eq!(req.headers.get("apns-priority").unwrap(), "10");
+        assert_eq!(
+            req.headers.get("apns-id").unwrap(),
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+        assert_eq!(
+            req.headers.get("apns-collapse-id").unwrap(),
+            "ca896c16-a404-47b0-842c-90fb5aefc5ce"
+        );
+        assert_eq!(
+            req.headers.get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+
+        let auth = req
+            .headers
+            .get(http::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let jwt = auth
+            .strip_prefix("bearer ")
+            .expect("authorization header must use bearer prefix");
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        let signature = Signature::from_slice(&sig_bytes).unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        verifying_key
+            .verify(signing_input.as_bytes(), &signature)
+            .expect("HTTP/2 bearer JWT must verify with P-256 key");
+
+        let body_json: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body_json["aps"]["alert"]["title"], "New Message");
+        assert_eq!(body_json["aps"]["alert"]["body"], "You have a new message");
+        assert_eq!(body_json["type"], "chat_message");
+    }
+
+    #[tokio::test]
+    async fn bad_device_token_retries_on_other_environment_and_succeeds() {
+        let prod_server = LocalH2ApnsFixture::start(vec![ScriptedH2Response {
+            status: 400,
+            apns_id: None,
+            body: r#"{"reason":"BadDeviceToken"}"#.to_string(),
+        }])
+        .await;
+        let sandbox_server = LocalH2ApnsFixture::start(vec![ScriptedH2Response {
+            status: 200,
+            apns_id: Some("ca896c16-a404-47b0-842c-90fb5aefc5ce"),
+            body: String::new(),
+        }])
+        .await;
+
+        let (pem, _) = test_p256_pem_and_verifying_key();
+        let signer = Arc::new(ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap());
+        let http_client = build_test_production_apns_http_client();
+        let delivery = ApnsDelivery {
+            production_client: Arc::new(ApnsClient::with_custom_endpoint(
+                http_client.clone(),
+                Arc::clone(&signer),
+                prod_server.base_url.clone(),
+            )),
+            sandbox_client: Arc::new(ApnsClient::with_custom_endpoint(
+                http_client,
+                signer,
+                sandbox_server.base_url.clone(),
+            )),
+            topic: "blue.catbird".to_string(),
+            default_production: true,
+        };
+
+        let env = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect("sandbox fallback over TLS 1.3 + HTTP/2 should succeed");
         assert_eq!(env, ENV_SANDBOX);
+        assert_eq!(prod_server.recorded_requests().len(), 1);
+        assert_eq!(sandbox_server.recorded_requests().len(), 1);
+        assert_eq!(
+            sandbox_server.recorded_requests()[0].version,
+            http::Version::HTTP_2
+        );
     }
 
     #[tokio::test]
     async fn double_bad_device_token_returns_response_error_without_leaking_token() {
-        let prod_server = MockServer::start().await;
-        let sandbox_server = MockServer::start().await;
-
-        for server in [&prod_server, &sandbox_server] {
-            Mock::given(method("POST"))
-                .and(path("/3/device/test-device-token"))
-                .respond_with(
-                    ResponseTemplate::new(400)
-                        .set_body_json(serde_json::json!({"reason": "BadDeviceToken"})),
-                )
-                .mount(server)
-                .await;
-        }
+        let prod_server = LocalH2ApnsFixture::start(vec![ScriptedH2Response {
+            status: 400,
+            apns_id: None,
+            body: r#"{"reason":"BadDeviceToken"}"#.to_string(),
+        }])
+        .await;
+        let sandbox_server = LocalH2ApnsFixture::start(vec![ScriptedH2Response {
+            status: 400,
+            apns_id: None,
+            body: r#"{"reason":"BadDeviceToken"}"#.to_string(),
+        }])
+        .await;
 
         let (pem, _) = test_p256_pem_and_verifying_key();
         let signer = Arc::new(ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap());
-        let plain_client = reqwest::Client::new();
+        let http_client = build_test_production_apns_http_client();
         let delivery = ApnsDelivery {
             production_client: Arc::new(ApnsClient::with_custom_endpoint(
-                plain_client.clone(),
+                http_client.clone(),
                 Arc::clone(&signer),
-                prod_server.uri(),
+                prod_server.base_url.clone(),
             )),
             sandbox_client: Arc::new(ApnsClient::with_custom_endpoint(
-                plain_client,
+                http_client,
                 signer,
-                sandbox_server.uri(),
+                sandbox_server.base_url.clone(),
             )),
             topic: "blue.catbird".to_string(),
             default_production: true,
@@ -1730,6 +1986,123 @@ mod tests {
             .downcast_ref::<ApnsError>()
             .expect("error should downcast to ApnsError");
         assert!(is_bad_device_token(apns_err));
+    }
+
+    #[tokio::test]
+    async fn h2_fixture_preserves_delivery_classification_and_expired_jwt_invalidation() {
+        let prod_server = LocalH2ApnsFixture::start(vec![
+            ScriptedH2Response {
+                status: 410,
+                apns_id: Some("apns-unreg-1"),
+                body: r#"{"reason":"Unregistered","timestamp":1700000000}"#.to_string(),
+            },
+            ScriptedH2Response {
+                status: 503,
+                apns_id: Some("apns-503-1"),
+                body: r#"{"reason":"ServiceUnavailable"}"#.to_string(),
+            },
+            ScriptedH2Response {
+                status: 403,
+                apns_id: None,
+                body: r#"{"reason":"ExpiredProviderToken"}"#.to_string(),
+            },
+            ScriptedH2Response {
+                status: 200,
+                apns_id: Some("apns-ok-after-refresh"),
+                body: String::new(),
+            },
+        ])
+        .await;
+        let sandbox_server = LocalH2ApnsFixture::start(vec![]).await;
+
+        let (pem, _) = test_p256_pem_and_verifying_key();
+        let signer = Arc::new(ApnsJwtSigner::from_pem(&pem, "KEY1234567", "TEAM123456").unwrap());
+        let http_client = build_test_production_apns_http_client();
+        let delivery = ApnsDelivery {
+            production_client: Arc::new(ApnsClient::with_custom_endpoint(
+                http_client.clone(),
+                Arc::clone(&signer),
+                prod_server.base_url.clone(),
+            )),
+            sandbox_client: Arc::new(ApnsClient::with_custom_endpoint(
+                http_client,
+                Arc::clone(&signer),
+                sandbox_server.base_url.clone(),
+            )),
+            topic: "blue.catbird".to_string(),
+            default_production: true,
+        };
+
+        // 410 Unregistered must not fall back to sandbox and preserves reason + timestamp.
+        let unreg_err = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect_err("410 Unregistered must fail");
+        match unreg_err.downcast_ref::<ApnsError>() {
+            Some(ApnsError::ResponseError(resp)) => {
+                assert_eq!(resp.code, 410);
+                assert_eq!(
+                    resp.error.as_ref().map(|b| &b.reason),
+                    Some(&ApnsErrorReason::Unregistered)
+                );
+                assert_eq!(
+                    resp.error.as_ref().and_then(|b| b.timestamp),
+                    Some(1_700_000_000)
+                );
+            }
+            other => panic!("expected ResponseError(410 Unregistered), got {other:?}"),
+        }
+
+        // 503 ServiceUnavailable must not fall back to sandbox and preserves retryable status.
+        let unavail_err = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect_err("503 ServiceUnavailable must fail");
+        match unavail_err.downcast_ref::<ApnsError>() {
+            Some(ApnsError::ResponseError(resp)) => {
+                assert_eq!(resp.code, 503);
+                assert_eq!(
+                    resp.error.as_ref().map(|b| &b.reason),
+                    Some(&ApnsErrorReason::ServiceUnavailable)
+                );
+            }
+            other => panic!("expected ResponseError(503 ServiceUnavailable), got {other:?}"),
+        }
+
+        // 403 ExpiredProviderToken must invalidate the cached JWT so the next request re-signs.
+        let expired_err = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect_err("403 ExpiredProviderToken must fail");
+        match expired_err.downcast_ref::<ApnsError>() {
+            Some(ApnsError::ResponseError(resp)) => {
+                assert_eq!(resp.code, 403);
+                assert_eq!(
+                    resp.error.as_ref().map(|b| &b.reason),
+                    Some(&ApnsErrorReason::ExpiredProviderToken)
+                );
+            }
+            other => panic!("expected ResponseError(403 ExpiredProviderToken), got {other:?}"),
+        }
+        assert!(
+            signer.cached.lock().unwrap().is_none(),
+            "ExpiredProviderToken must clear cached JWT"
+        );
+
+        let env = delivery
+            .send(&registration(), &chat_notification())
+            .await
+            .expect("request after JWT invalidation should succeed");
+        assert_eq!(env, ENV_PRODUCTION);
+        assert!(
+            signer.cached.lock().unwrap().is_some(),
+            "subsequent request should cache a freshly signed JWT"
+        );
+        assert!(
+            sandbox_server.recorded_requests().is_empty(),
+            "non-BadDeviceToken rejections must not fall back to sandbox"
+        );
+        assert_eq!(prod_server.recorded_requests().len(), 4);
     }
 
     #[test]

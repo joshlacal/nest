@@ -187,6 +187,13 @@ async fn hardened_raw_http_client_sends_hybrid_key_share_first() {
     assert_leads_with_hybrid(&capture_client_hello_groups(client).await);
 }
 
+#[tokio::test]
+async fn apns_http_client_sends_hybrid_key_share_first() {
+    let client =
+        catbird::services::push::apns::build_apns_http_client().expect("APNs HTTP/2 client");
+    assert_leads_with_hybrid(&capture_client_hello_groups(client).await);
+}
+
 /// Clients built outside the hardened builders (`reqwest::Client::new()`, and
 /// reqwest clients inside dependencies) share the same rustls build.
 #[tokio::test]
