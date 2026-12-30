@@ -3,7 +3,7 @@
 # =============================================================================
 
 # Stage 1: Build
-FROM rust:1.90-slim-bookworm AS builder
+FROM rust:1.97.1-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -41,9 +41,8 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy the binary and migrations from builder
+# Copy the binary from builder (sqlx migrations are embedded in the binary)
 COPY --from=builder /app/nest/circle-appview/target/release/circle-appview /app/circle-appview
-COPY --from=builder /app/nest/circle-appview/migrations /app/migrations
 
 # Create non-root user
 RUN useradd -r -s /bin/false catbird

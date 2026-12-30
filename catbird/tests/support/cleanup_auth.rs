@@ -75,9 +75,9 @@ pub fn grant(did: &str, bearer: &str, pds_url: &str) -> ClientSessionData {
     .unwrap();
     ClientSessionData {
         account_did: did.clone(),
-        session_id: bearer.to_string().into(),
+        session_id: bearer.to_string(),
         host_url: url::Url::parse(pds_url).unwrap().to_owned(),
-        authserver_url: pds_url.to_string().into(),
+        authserver_url: pds_url.to_string(),
         authserver_token_endpoint: "".into(),
         authserver_revocation_endpoint: None,
         scopes: petrel_oauth_scopes::ScopeSet::parse("atproto").unwrap(),
@@ -87,9 +87,9 @@ pub fn grant(did: &str, bearer: &str, pds_url: &str) -> ClientSessionData {
             dpop_host_nonce: "".into(),
         },
         token_set: TokenSet {
-            iss: pds_url.to_string().into(),
+            iss: pds_url.to_string(),
             sub: did,
-            aud: pds_url.to_string().into(),
+            aud: pds_url.to_string(),
             scope: Some("atproto".into()),
             refresh_token: Some("synthetic-fixture-refresh".into()),
             access_token: "synthetic-fixture-access".into(),
