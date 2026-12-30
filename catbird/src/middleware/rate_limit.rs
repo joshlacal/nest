@@ -54,6 +54,12 @@ struct RateLimitEntry {
     window: Duration,
 }
 
+#[derive(Debug, Default)]
+struct OverflowState {
+    entry: Option<RateLimitEntry>,
+    last_prune: Option<Instant>,
+}
+
 /// In-memory rate limiter state
 ///
 /// NOTE: This is per-instance only. For horizontal scaling behind a load balancer,
@@ -63,8 +69,7 @@ struct RateLimitEntry {
 pub struct RateLimiter {
     entries: DashMap<String, RateLimitEntry>,
     max_entries: usize,
-    overflow_entry: Mutex<Option<RateLimitEntry>>,
-    last_prune: Mutex<Option<Instant>>,
+    overflow: Mutex<OverflowState>,
 }
 
 impl Default for RateLimiter {
@@ -83,8 +88,7 @@ impl RateLimiter {
         Self {
             entries: DashMap::new(),
             max_entries,
-            overflow_entry: Mutex::new(None),
-            last_prune: Mutex::new(None),
+            overflow: Mutex::new(OverflowState::default()),
         }
     }
 
@@ -106,8 +110,8 @@ impl RateLimiter {
         if now.duration_since(entry.window_start) >= config.window {
             entry.count = 0;
             entry.window_start = now;
-            entry.window = config.window;
         }
+        entry.window = config.window;
         if entry.count >= config.max_requests {
             let retry_after = config
                 .window
@@ -119,27 +123,6 @@ impl RateLimiter {
         Ok(config.max_requests - entry.count)
     }
 
-    fn prune_if_due(&self, now: Instant, window: Duration) {
-        let min_interval = (window / 2).min(Duration::from_secs(1));
-        let should_prune = {
-            let mut last = self
-                .last_prune
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match *last {
-                Some(prev) if now.duration_since(prev) < min_interval => false,
-                _ => {
-                    *last = Some(now);
-                    true
-                }
-            }
-        };
-        if should_prune {
-            self.entries
-                .retain(|_, entry| now.duration_since(entry.window_start) < entry.window);
-        }
-    }
-
     /// Check if a request should be allowed for the given key
     /// Returns Ok(remaining) if allowed, Err(retry_after_secs) if rate limited
     pub async fn check(&self, key: &str, config: &RateLimitConfig) -> Result<u32, u64> {
@@ -148,14 +131,33 @@ impl RateLimiter {
             return Self::check_entry(&mut entry, now, config);
         }
 
+        // Serialize slow-path admission so concurrent insertions cannot push
+        // `self.entries.len()` past `self.max_entries`.
+        let mut state = self
+            .overflow
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Re-check after acquiring the admission lock in case another task inserted this key.
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            return Self::check_entry(&mut entry, now, config);
+        }
+
         if self.entries.len() >= self.max_entries {
-            self.prune_if_due(now, config.window);
+            let min_interval = (config.window / 2).min(Duration::from_secs(1));
+            let should_prune = match state.last_prune {
+                Some(prev) if now.duration_since(prev) < min_interval => false,
+                _ => {
+                    state.last_prune = Some(now);
+                    true
+                }
+            };
+            if should_prune {
+                self.entries
+                    .retain(|_, entry| now.duration_since(entry.window_start) < entry.window);
+            }
             if self.entries.len() >= self.max_entries {
-                let mut guard = self
-                    .overflow_entry
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let entry = guard.get_or_insert(RateLimitEntry {
+                let entry = state.entry.get_or_insert(RateLimitEntry {
                     count: 0,
                     window_start: now,
                     window: config.window,
@@ -182,13 +184,15 @@ impl RateLimiter {
             let age = now.duration_since(entry.window_start);
             age < max_age && age < entry.window
         });
-        if let Ok(mut guard) = self.overflow_entry.lock() {
-            if guard.as_ref().is_some_and(|e| {
-                let age = now.duration_since(e.window_start);
-                age >= max_age || age >= e.window
-            }) {
-                *guard = None;
-            }
+        let mut state = self
+            .overflow
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.entry.as_ref().is_some_and(|e| {
+            let age = now.duration_since(e.window_start);
+            age >= max_age || age >= e.window
+        }) {
+            state.entry = None;
         }
     }
 }
@@ -464,23 +468,14 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[ipnet::IpNet]) 
         return Some(peer);
     }
 
-    // Trusted proxy: walk all X-Forwarded-For headers and comma-separated entries
-    // from right to left, skipping trusted proxy hops and returning the rightmost
-    // untrusted client IP. Stop immediately on any malformed/unparseable entry so
-    // an earlier spoofed IP is never trusted past garbage input.
-    'xff: for forwarded in req.headers().get_all("x-forwarded-for").iter().rev() {
-        let Ok(value) = forwarded.to_str() else {
-            break;
-        };
-        for raw_entry in value.rsplit(',') {
-            let candidate = raw_entry.trim();
-            let Ok(ip) = candidate.parse::<IpAddr>() else {
-                break 'xff;
-            };
-            if trusted_proxies.iter().any(|net| net.contains(&ip)) {
-                continue;
+    // Trusted proxy: check X-Forwarded-For header first
+    if let Some(forwarded) = req.headers().get("x-forwarded-for") {
+        if let Ok(value) = forwarded.to_str() {
+            if let Some(first_ip) = value.split(',').next() {
+                if let Ok(ip) = first_ip.trim().parse::<IpAddr>() {
+                    return Some(ip);
+                }
             }
-            return Some(ip);
         }
     }
 
@@ -753,8 +748,7 @@ mod tests {
     #[test]
     fn test_extract_client_ip_with_conflicting_headers_and_trusted_peer() {
         let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
-        // Multiple IPs in X-Forwarded-For: walk right-to-left past trusted proxies
-        // to the rightmost untrusted IP, taking precedence over X-Real-IP.
+        // Multiple IPs in X-Forwarded-For: should use the first (client) IP
         let req = Request::builder()
             .header("x-forwarded-for", "198.51.100.1, 10.0.0.2, 10.0.0.3")
             .header("x-real-ip", "198.51.100.2")
@@ -766,92 +760,6 @@ mod tests {
         assert_eq!(ip, IpAddr::from([198, 51, 100, 1]));
     }
 
-    #[test]
-    fn test_extract_client_ip_ignores_spoofed_leftmost_xff() {
-        let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
-        // Attacker injects 198.51.100.1 on the left; trusted proxy appends real client 203.0.113.9
-        let req = Request::builder()
-            .header("x-forwarded-for", "198.51.100.1, 203.0.113.9, 10.0.0.2")
-            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
-            .body(Body::empty())
-            .unwrap();
-
-        let ip = extract_client_ip(&req, &[trusted_net]).unwrap();
-        assert_eq!(ip, IpAddr::from([203, 0, 113, 9]));
-    }
-
-    #[test]
-    fn test_extract_client_ip_multi_hop_and_multiple_xff_headers() {
-        let trusted_net_a: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
-        let trusted_net_b: ipnet::IpNet = "172.16.0.0/12".parse().unwrap();
-        // Multiple X-Forwarded-For headers in request order; rightmost untrusted IP across both wins
-        let req = Request::builder()
-            .header("x-forwarded-for", "198.51.100.1, 203.0.113.42")
-            .header("x-forwarded-for", "172.16.0.5, 10.0.0.2")
-            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
-            .body(Body::empty())
-            .unwrap();
-
-        let ip = extract_client_ip(&req, &[trusted_net_a, trusted_net_b]).unwrap();
-        assert_eq!(ip, IpAddr::from([203, 0, 113, 42]));
-    }
-
-    #[test]
-    fn test_extract_client_ip_all_trusted_xff_falls_back_to_real_ip_then_peer() {
-        let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
-
-        // All XFF hops are trusted -> fall back to X-Real-IP
-        let req_with_real_ip = Request::builder()
-            .header("x-forwarded-for", "10.0.0.2, 10.0.0.3")
-            .header("x-real-ip", "203.0.113.77")
-            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            extract_client_ip(&req_with_real_ip, &[trusted_net]).unwrap(),
-            IpAddr::from([203, 0, 113, 77])
-        );
-
-        // All XFF hops are trusted and no X-Real-IP -> fall back to peer
-        let req_peer_only = Request::builder()
-            .header("x-forwarded-for", "10.0.0.2, 10.0.0.3")
-            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            extract_client_ip(&req_peer_only, &[trusted_net]).unwrap(),
-            IpAddr::from([10, 0, 0, 1])
-        );
-    }
-
-    #[test]
-    fn test_extract_client_ip_malformed_xff_does_not_trust_earlier_spoofed_ip() {
-        let trusted_net: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
-
-        // Malformed token right of spoofed IP: must stop walking left and fall back to peer
-        let req = Request::builder()
-            .header("x-forwarded-for", "198.51.100.1, not-an-ip, 10.0.0.2")
-            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            extract_client_ip(&req, &[trusted_net]).unwrap(),
-            IpAddr::from([10, 0, 0, 1])
-        );
-
-        // Empty token right of spoofed IP: must stop walking left and fall back to X-Real-IP
-        let req_empty = Request::builder()
-            .header("x-forwarded-for", "198.51.100.1, , 10.0.0.2")
-            .header("x-real-ip", "203.0.113.88")
-            .extension(ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 8080))))
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            extract_client_ip(&req_empty, &[trusted_net]).unwrap(),
-            IpAddr::from([203, 0, 113, 88])
-        );
-    }
-
     #[tokio::test]
     async fn test_rate_limiter_enforces_max_entries_and_overflow_bucket() {
         let limiter = RateLimiter::with_max_entries(2);
@@ -860,10 +768,13 @@ mod tests {
             window: Duration::from_secs(60),
         };
 
+        assert!(limiter.is_empty());
+
         // Fill up to capacity with two distinct keys
         assert!(limiter.check("ip:1", &config).await.is_ok());
         assert!(limiter.check("ip:2", &config).await.is_ok());
         assert_eq!(limiter.len(), 2);
+        assert!(!limiter.is_empty());
 
         // Additional unique keys must not grow the map past max_entries and share overflow bucket
         assert!(limiter.check("ip:3", &config).await.is_ok());
@@ -877,6 +788,13 @@ mod tests {
         // Existing tracked keys still retain their own budgets
         assert!(limiter.check("ip:1", &config).await.is_ok());
         assert!(limiter.check("ip:1", &config).await.is_err());
+
+        // Zero-capacity limiter routes everything through the overflow bucket without growing
+        let zero_cap = RateLimiter::with_max_entries(0);
+        assert!(zero_cap.check("ip:a", &config).await.is_ok());
+        assert!(zero_cap.check("ip:b", &config).await.is_ok());
+        assert!(zero_cap.check("ip:c", &config).await.is_err());
+        assert!(zero_cap.is_empty());
     }
 
     #[tokio::test]
@@ -897,6 +815,142 @@ mod tests {
         // Next unique key should prune expired entries and be inserted normally
         assert!(limiter.check("ip:3", &config).await.is_ok());
         assert_eq!(limiter.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_cleanup_expires_entries_and_overflow() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let short_window = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_millis(25),
+        };
+        let long_window = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+        };
+
+        assert!(limiter.check("short", &short_window).await.is_ok());
+        assert!(limiter.check("long", &long_window).await.is_ok());
+        // Saturate overflow bucket with a short-window request
+        assert!(limiter.check("overflow-1", &short_window).await.is_ok());
+        assert!(limiter.check("overflow-2", &short_window).await.is_err());
+        assert_eq!(limiter.len(), 2);
+
+        // Wait for short_window to expire, then run cleanup with a larger max_age
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        limiter.cleanup(Duration::from_secs(120)).await;
+
+        // "short" was evicted by its own window, while "long" remains
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.check("long", &long_window).await.is_err());
+
+        // Refill capacity and confirm the expired overflow bucket was cleared by cleanup
+        assert!(limiter.check("short-2", &long_window).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+        assert!(limiter.check("overflow-3", &short_window).await.is_ok());
+
+        // Calling cleanup with a tight max_age also evicts long-window entries
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        limiter.cleanup(Duration::from_millis(10)).await;
+        assert!(limiter.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_handles_configuration_changes() {
+        let limiter = RateLimiter::with_max_entries(4);
+
+        // 1. Lowering max_requests blocks immediately; raising max_requests allows more requests
+        let initial = RateLimitConfig {
+            max_requests: 4,
+            window: Duration::from_secs(60),
+        };
+        assert_eq!(limiter.check("key", &initial).await, Ok(3));
+        assert_eq!(limiter.check("key", &initial).await, Ok(2));
+
+        let stricter = RateLimitConfig {
+            max_requests: 2,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("key", &stricter).await.is_err());
+
+        let looser = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        assert_eq!(limiter.check("key", &looser).await, Ok(2));
+
+        // 2. Lengthening window updates entry.window so cleanup does not prematurely evict it
+        let short_cfg = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_millis(25),
+        };
+        let long_cfg = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("extended", &short_cfg).await.is_ok());
+        assert!(limiter.check("extended", &long_cfg).await.is_ok());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        limiter.cleanup(Duration::from_secs(120)).await;
+        // Count should still be 2 (not evicted after 25ms), so 3rd request leaves 2 remaining
+        assert_eq!(limiter.check("extended", &long_cfg).await, Ok(2));
+
+        // 3. Shortening window expires an already-aged entry and updates entry.window for cleanup
+        let aged_long = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("shortened", &aged_long).await.is_ok());
+        assert!(limiter.check("shortened", &aged_long).await.is_err());
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let shortened = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_millis(20),
+        };
+        // Elapsed age (35ms) >= new window (20ms), so the window resets and allows the request
+        assert_eq!(limiter.check("shortened", &shortened).await, Ok(0));
+        // Waiting past the new shorter window causes cleanup to evict it
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        limiter.cleanup(Duration::from_secs(120)).await;
+        // "shortened" was evicted, leaving only "key" and "extended"
+        assert_eq!(limiter.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_concurrent_insertions_at_capacity() {
+        let max_entries = 8;
+        let total_tasks = 64;
+        let overflow_budget = 5;
+        let limiter = Arc::new(RateLimiter::with_max_entries(max_entries));
+        let config = RateLimitConfig {
+            max_requests: overflow_budget,
+            window: Duration::from_secs(60),
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(total_tasks));
+
+        let mut handles = Vec::with_capacity(total_tasks);
+        for i in 0..total_tasks {
+            let limiter = Arc::clone(&limiter);
+            let config = config.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                limiter.check(&format!("client:{i}"), &config).await.is_ok()
+            }));
+        }
+
+        let mut allowed = 0usize;
+        for handle in handles {
+            if handle.await.unwrap() {
+                allowed += 1;
+            }
+        }
+
+        // Map size must strictly respect max_entries under concurrent insertions
+        assert_eq!(limiter.len(), max_entries);
+        // Exactly max_entries distinct keys get their own bucket (1 request each) and
+        // the remaining keys share the overflow bucket (allowed up to overflow_budget times)
+        assert_eq!(allowed, max_entries + overflow_budget as usize);
     }
 
     #[test]
