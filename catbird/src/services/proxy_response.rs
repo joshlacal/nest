@@ -8,6 +8,7 @@
 use crate::error::{AppError, AppResult};
 use crate::middleware::RateLimitState;
 use crate::services::atproto_client::STREAM_THRESHOLD;
+use crate::services::stream_permit::try_acquire_stream_permit;
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -68,12 +69,10 @@ pub async fn read_bounded_body(
             return Err(AppError::ResponseTooLarge(too_large_message.to_string()));
         }
         if held_permit.is_none() && next_len > STREAM_THRESHOLD {
-            held_permit = Some(
-                active_stream_semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-            );
+            held_permit = Some(try_acquire_stream_permit(
+                active_stream_semaphore,
+                "proxy_response_body",
+            )?);
         }
         if let Some(sess_id) = session_id {
             rate_limit
@@ -93,7 +92,7 @@ pub async fn read_bounded_body(
 /// - Strips `Content-Encoding` (and ignores upstream `Content-Length` if encoded).
 /// - Rejects declared `Content-Length > max_size` with `AppError::ResponseTooLarge` (`413`).
 /// - Acquires an `active_stream_semaphore` permit when size is unknown, encoded,
-///   or exceeds [`STREAM_THRESHOLD`], returning `429` (`retry_after: 5`) if exhausted.
+///   or exceeds [`STREAM_THRESHOLD`], returning `503 TemporarilyUnavailable` (`Retry-After: 5`) if exhausted.
 /// - Records per-session bytes through `rate_limit` when `session_id` is `Some`.
 /// - Caps initial `Vec` pre-allocation at [`INITIAL_BUFFER_CAP`] (64 KiB).
 /// - Unconditionally rewrites `Content-Length` to the exact decoded body length.
@@ -128,12 +127,10 @@ pub async fn read_bounded_response(
         || had_content_encoding
         || content_length.is_some_and(|len| len > STREAM_THRESHOLD)
     {
-        Some(
-            active_stream_semaphore
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| AppError::RateLimitExceeded { retry_after: 5 })?,
-        )
+        Some(try_acquire_stream_permit(
+            active_stream_semaphore,
+            "proxy_response",
+        )?)
     } else {
         None
     };
@@ -328,7 +325,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            AppError::RateLimitExceeded { retry_after: 5 }
+            AppError::ServiceUnavailableWithRetry { retry_after: 5, .. }
         ));
     }
 
@@ -355,7 +352,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            AppError::RateLimitExceeded { retry_after: 5 }
+            AppError::ServiceUnavailableWithRetry { retry_after: 5, .. }
         ));
     }
 
@@ -373,7 +370,7 @@ mod tests {
         let client = reqwest::Client::new();
         let rate_limit = RateLimitState::default();
 
-        // With 0 permits available, payload > STREAM_THRESHOLD must fail with 429 retry_after: 5.
+        // With 0 permits available, payload > STREAM_THRESHOLD must fail with 503 retry_after: 5.
         let empty_sem = Arc::new(Semaphore::new(0));
         let resp = client
             .get(format!("{}/large", server.uri()))
@@ -392,7 +389,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            AppError::RateLimitExceeded { retry_after: 5 }
+            AppError::ServiceUnavailableWithRetry { retry_after: 5, .. }
         ));
 
         // With 1 permit available, payload > STREAM_THRESHOLD succeeds and sets Content-Length.
@@ -439,7 +436,7 @@ mod tests {
         let empty_sem = Arc::new(Semaphore::new(0));
         let rate_limit = RateLimitState::default();
 
-        // Calling read_bounded_body directly without an upfront permit must fail with 429 once > STREAM_THRESHOLD.
+        // Calling read_bounded_body directly without an upfront permit must fail with 503 once > STREAM_THRESHOLD.
         let err = read_bounded_body(
             resp,
             STREAM_THRESHOLD * 2,
@@ -454,7 +451,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            AppError::RateLimitExceeded { retry_after: 5 }
+            AppError::ServiceUnavailableWithRetry { retry_after: 5, .. }
         ));
     }
 
@@ -601,5 +598,107 @@ mod tests {
         // Invalid status code falls back to 502 Bad Gateway.
         let fallback = build_filtered_proxy_response(0, &HeaderMap::new(), bytes::Bytes::new());
         assert_eq!(fallback.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_response_mid_stream_drop_maps_to_502() {
+        use axum::response::IntoResponse;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{\"a\":1234}",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{addr}/truncated"))
+            .send()
+            .await
+            .unwrap();
+
+        let sem = Arc::new(Semaphore::new(4));
+        let rate_limit = RateLimitState::default();
+        let err = read_bounded_response(
+            response,
+            1024 * 1024,
+            &sem,
+            &rate_limit,
+            Some("session-test"),
+            "too large",
+        )
+        .await
+        .expect_err("truncated body must fail");
+
+        assert!(matches!(err, AppError::HttpClient(_)));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], "UpstreamUnavailable");
+    }
+
+    #[tokio::test]
+    async fn test_read_bounded_response_mid_stream_timeout_maps_to_504() {
+        use axum::response::IntoResponse;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{\"a\":1",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{addr}/slow-body"))
+            .send()
+            .await
+            .unwrap();
+
+        let sem = Arc::new(Semaphore::new(4));
+        let rate_limit = RateLimitState::default();
+        let err = read_bounded_response(
+            response,
+            1024 * 1024,
+            &sem,
+            &rate_limit,
+            Some("session-test"),
+            "too large",
+        )
+        .await
+        .expect_err("stalled body must time out");
+        server.abort();
+
+        assert!(matches!(err, AppError::HttpClient(ref e) if e.is_timeout()));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"], "GatewayTimeout");
     }
 }

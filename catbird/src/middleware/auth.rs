@@ -54,11 +54,50 @@ fn classify_auth_error(error: AppError) -> AppError {
             "TemporarilyUnavailable",
             message,
         ),
-        AppError::Redis(_) | AppError::HttpClient(_) => atproto_auth_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "TemporarilyUnavailable",
-            "Authentication service is temporarily unavailable. Please retry.",
-        ),
+        AppError::Redis(e) => {
+            let safe_err = crate::error::sanitize_error_message(&e.to_string());
+            tracing::error!(error_kind = "redis", error = %safe_err, "Transient Redis error during authentication");
+            let classified = AppError::Redis(e)
+                .classify_transient()
+                .expect("Redis error must classify as transient");
+            atproto_auth_error(
+                classified.status,
+                classified.error_code,
+                "Authentication service is temporarily unavailable. Please retry.",
+            )
+        }
+        AppError::Sqlx(e) => {
+            let safe_err = crate::error::sanitize_error_message(&e.to_string());
+            tracing::error!(error_kind = "sqlx", error = %safe_err, "Transient database error during authentication");
+            let classified = AppError::Sqlx(e)
+                .classify_transient()
+                .expect("Sqlx error must classify as transient");
+            atproto_auth_error(
+                classified.status,
+                classified.error_code,
+                "Authentication service is temporarily unavailable. Please retry.",
+            )
+        }
+        AppError::HttpClient(e) => {
+            let safe_err = crate::error::sanitize_error_message(&e.to_string());
+            if e.is_timeout() {
+                tracing::error!(error_kind = "http_client_timeout", error = %safe_err, "Upstream timeout during authentication");
+            } else {
+                tracing::error!(error_kind = "http_client", error = %safe_err, "Upstream transport error during authentication");
+            }
+            let classified = AppError::HttpClient(e)
+                .classify_transient()
+                .expect("HttpClient error must classify as transient");
+            atproto_auth_error(classified.status, classified.error_code, classified.message)
+        }
+        AppError::GatewayTimeout(_)
+        | AppError::ServiceUnavailable(_)
+        | AppError::ServiceUnavailableWithRetry { .. } => {
+            let classified = error
+                .classify_transient()
+                .expect("transient error must classify");
+            atproto_auth_error(classified.status, classified.error_code, classified.message)
+        }
         AppError::OAuth(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.contains("invalid_grant")
@@ -81,7 +120,8 @@ fn classify_auth_error(error: AppError) -> AppError {
         }
         AppError::AtprotoResponse { .. } => error,
         other => {
-            tracing::warn!("Unexpected auth failure type: {}", other);
+            let safe_err = crate::error::sanitize_error_message(&other.to_string());
+            tracing::warn!(error = %safe_err, "Unexpected auth failure type");
             atproto_auth_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "TemporarilyUnavailable",
@@ -636,5 +676,85 @@ mod tests {
         assert!(uuid::Uuid::parse_str("not-a-uuid").is_err());
         assert!(uuid::Uuid::parse_str("12345").is_err());
         assert!(uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").is_ok());
+    }
+
+    #[test]
+    fn classifies_sqlx_and_service_unavailable_as_temporarily_unavailable() {
+        let sqlx_err = sqlx::Error::Protocol("connection closed".into());
+        match classify_auth_error(AppError::Sqlx(sqlx_err)) {
+            AppError::AtprotoResponse { status, error, .. } => {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(error, "TemporarilyUnavailable");
+            }
+            other => panic!("expected AtprotoResponse, got {other:?}"),
+        }
+
+        match classify_auth_error(AppError::service_unavailable_with_retry("busy", 5)) {
+            AppError::AtprotoResponse { status, error, .. } => {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(error, "TemporarilyUnavailable");
+            }
+            other => panic!("expected AtprotoResponse, got {other:?}"),
+        }
+
+        match classify_auth_error(AppError::GatewayTimeout("upstream timed out".into())) {
+            AppError::AtprotoResponse { status, error, .. } => {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(error, "GatewayTimeout");
+            }
+            other => panic!("expected AtprotoResponse, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_http_client_timeout_as_504_and_transport_as_502() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let timeout_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let timeout_err = timeout_client
+            .get(format!("http://{addr}/slow"))
+            .send()
+            .await
+            .expect_err("request should time out");
+        server_task.abort();
+
+        match classify_auth_error(AppError::HttpClient(timeout_err)) {
+            AppError::AtprotoResponse { status, error, .. } => {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(error, "GatewayTimeout");
+            }
+            other => panic!("expected 504 AtprotoResponse, got {other:?}"),
+        }
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let connect_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let connect_err = connect_client
+            .get(format!("http://{closed_addr}/refused"))
+            .send()
+            .await
+            .expect_err("request should fail to connect");
+
+        match classify_auth_error(AppError::HttpClient(connect_err)) {
+            AppError::AtprotoResponse { status, error, .. } => {
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert_eq!(error, "UpstreamUnavailable");
+            }
+            other => panic!("expected 502 AtprotoResponse, got {other:?}"),
+        }
     }
 }
