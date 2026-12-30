@@ -17,6 +17,10 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE*'
+      - 'TODO.md'
   workflow_dispatch:
     inputs:
       services:
@@ -102,7 +106,7 @@ jobs:
               while IFS= read -r path; do
                 case "$path" in
                   "") ;;
-                  scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|.github/workflows/*|.github/actions/*)
+                  rust-toolchain.toml|scripts/canonical-sibling-provenance.conf|scripts/check-canonical-sibling-provenance.sh|scripts/check-rust-toolchain.sh|.github/workflows/*|.github/actions/*)
                     catbird=true
                     circle_appview=true
                     ;;
@@ -132,8 +136,10 @@ jobs:
               has_changes=false
             fi
           fi
-          echo "services=$services" >> "$GITHUB_OUTPUT"
-          echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
+          {
+            echo "services=$services"
+            echo "has_changes=$has_changes"
+          } >> "$GITHUB_OUTPUT"
 
   static-checks:
     name: Release static checks
@@ -212,6 +218,9 @@ jobs:
           path: nest
           persist-credentials: false
 
+      - name: Check Rust toolchain parity
+        run: nest/scripts/check-rust-toolchain.sh
+
       - name: Clone pinned Petrel siblings
         id: siblings
         run: |
@@ -223,8 +232,10 @@ jobs:
           git -C Petrel checkout --detach "$petrel"
           git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
           git -C PetrelCatbird checkout --detach "$overlay"
-          echo "petrel=$petrel" >> "$GITHUB_OUTPUT"
-          echo "overlay=$overlay" >> "$GITHUB_OUTPUT"
+          {
+            echo "petrel=$petrel"
+            echo "overlay=$overlay"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -386,3 +397,41 @@ jobs:
             echo
             echo "binary sha256 \`$(jq -r .binary_sha256 out/release-manifest.json)\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release-gate:
+    name: Release binaries gate
+    needs: [changes, static-checks, test, build, publish]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs succeeded or were skipped
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} build=${BUILD_RESULT} publish=${PUBLISH_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$STATIC_CHECKS_RESULT" != "success" ] && [ "$STATIC_CHECKS_RESULT" != "skipped" ]; then
+            echo "static-checks job did not succeed: $STATIC_CHECKS_RESULT" >&2
+            exit 1
+          fi
+          if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then
+            echo "test job did not succeed: $TEST_RESULT" >&2
+            exit 1
+          fi
+          if [ "$BUILD_RESULT" != "success" ] && [ "$BUILD_RESULT" != "skipped" ]; then
+            echo "build job did not succeed: $BUILD_RESULT" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RESULT" != "success" ] && [ "$PUBLISH_RESULT" != "skipped" ]; then
+            echo "publish job did not succeed: $PUBLISH_RESULT" >&2
+            exit 1
+          fi

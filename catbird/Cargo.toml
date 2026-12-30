@@ -2,6 +2,7 @@
 name = "catbird"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.97.1"
 description = "Catbird Nest - A BFF Gateway for ATProto/Bluesky"
 license = "MIT"
 publish = false

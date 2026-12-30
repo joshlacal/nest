@@ -79,8 +79,77 @@ jobs:
             services='["catbird","circle-appview"]'
             has_changes=true
           fi
-          echo "services=$services" >> "$GITHUB_OUTPUT"
-          echo "has_changes=$has_changes" >> "$GITHUB_OUTPUT"
+          {
+            echo "services=$services"
+            echo "has_changes=$has_changes"
+          } >> "$GITHUB_OUTPUT"
+
+  dockerfile-changes:
+    name: Detect changed Dockerfiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      dockerfiles: ${{ steps.matrix.outputs.dockerfiles }}
+      has_dockerfiles: ${{ steps.matrix.outputs.has_dockerfiles }}
+    steps:
+      - name: Checkout nest
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect changed Dockerfiles
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            catbird_dockerfile:
+              - 'catbird/Dockerfile'
+            circle_appview_dockerfile:
+              - 'circle-appview/Dockerfile'
+
+      - name: Compute Dockerfile matrix
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SERVICES: ${{ inputs.services }}
+          CATBIRD_DOCKERFILE: ${{ steps.filter.outputs.catbird_dockerfile }}
+          CIRCLE_APPVIEW_DOCKERFILE: ${{ steps.filter.outputs.circle_appview_dockerfile }}
+        run: |
+          set -euo pipefail
+          dockerfiles=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${INPUT_SERVICES:-all}" in
+              catbird) dockerfiles=(catbird) ;;
+              circle-appview) dockerfiles=(circle-appview) ;;
+              *) dockerfiles=(catbird circle-appview) ;;
+            esac
+          else
+            if [ "${CATBIRD_DOCKERFILE:-}" = "true" ]; then
+              dockerfiles+=(catbird)
+            fi
+            if [ "${CIRCLE_APPVIEW_DOCKERFILE:-}" = "true" ]; then
+              dockerfiles+=(circle-appview)
+            fi
+          fi
+
+          if [ "${#dockerfiles[@]}" -gt 0 ]; then
+            dockerfiles_json=$(printf '%s\n' "${dockerfiles[@]}" | jq -R . | jq -sc .)
+            has_dockerfiles=true
+          else
+            dockerfiles_json='[]'
+            has_dockerfiles=false
+          fi
+
+          {
+            echo "dockerfiles=$dockerfiles_json"
+            echo "has_dockerfiles=$has_dockerfiles"
+          } >> "$GITHUB_OUTPUT"
 
   static-checks:
     name: Static checks
@@ -130,3 +199,82 @@ jobs:
         with:
           service: ${{ matrix.service }}
           catbird-intel-read-token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+
+  validate-dockerfiles:
+    name: Validate Dockerfile (${{ matrix.service }})
+    needs: dockerfile-changes
+    if: needs.dockerfile-changes.outputs.has_dockerfiles == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.dockerfile-changes.outputs.dockerfiles) }}
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          set -euo pipefail
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Validate and build Dockerfile
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        with:
+          context: .
+          file: nest/${{ matrix.service }}/Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha,scope=dockerfile-${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=dockerfile-${{ matrix.service }}
+
+  ci-gate:
+    name: nest CI gate
+    needs: [changes, static-checks, test, dockerfile-changes, validate-dockerfiles]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs succeeded or were skipped
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          DOCKERFILE_CHANGES_RESULT: ${{ needs.dockerfile-changes.result }}
+          DOCKERFILE_RESULT: ${{ needs.validate-dockerfiles.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$STATIC_CHECKS_RESULT" != "success" ]; then
+            echo "static-checks job did not succeed: $STATIC_CHECKS_RESULT" >&2
+            exit 1
+          fi
+          if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then
+            echo "test job did not succeed: $TEST_RESULT" >&2
+            exit 1
+          fi
+          if [ "$DOCKERFILE_CHANGES_RESULT" != "success" ]; then
+            echo "dockerfile-changes job did not succeed: $DOCKERFILE_CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$DOCKERFILE_RESULT" != "success" ] && [ "$DOCKERFILE_RESULT" != "skipped" ]; then
+            echo "validate-dockerfiles job did not succeed: $DOCKERFILE_RESULT" >&2
+            exit 1
+          fi
