@@ -1,5 +1,6 @@
 //! Nest's durable grant format, also used by revocation and cleanup jobs.
 //! All persisted keys and flattened fields are part of the v2 rollback contract.
+use chrono::{DateTime, Utc};
 use jose_jwk::Key;
 use petrel::{
     crypto::{base64url, decode_base64url, DpopSigner, SoftwareDpopSigner},
@@ -77,6 +78,14 @@ pub struct LegacySessionV2 {
     /// Defaults to `None` for existing Redis sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_scopes: Option<Vec<String>>,
+    /// Resolved user handle captured at sign-in or carried across scope upgrades.
+    /// Defaults to `None` for existing Redis sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Session creation timestamp captured at sign-in or scope upgrade.
+    /// Defaults to `None` for existing Redis sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 pub type ClientSessionData = LegacySessionV2;
@@ -241,6 +250,15 @@ impl LegacySessionV2 {
         .map_err(|_| corrupt("invalid DPoP key"))?;
         let scopes = ScopeSet::parse(record.session.scope())
             .map_err(|_| corrupt("invalid callback scope"))?;
+        let created_at = i64::try_from(record.session.created_at)
+            .ok()
+            .and_then(|secs| DateTime::from_timestamp(secs, 0))
+            .unwrap_or_else(Utc::now);
+        let handle = record
+            .account
+            .handle
+            .as_ref()
+            .map(|h| h.as_str().to_owned());
         Ok(Self {
             account_did: record.account.did.clone(),
             session_id: session_id.to_owned(),
@@ -254,6 +272,8 @@ impl LegacySessionV2 {
             scopes,
             resolved_scopes: None,
             requested_scopes: None,
+            handle,
+            created_at: Some(created_at),
             dpop_data: DpopClientData {
                 dpop_key: key,
                 dpop_authserver_nonce: String::new(),

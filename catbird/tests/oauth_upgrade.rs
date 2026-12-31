@@ -101,6 +101,8 @@ fn create_test_session_data_with_pds(
         },
         resolved_scopes: None,
         requested_scopes: None,
+        handle: None,
+        created_at: None,
     }
 }
 

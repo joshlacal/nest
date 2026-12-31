@@ -1379,10 +1379,34 @@ impl OAuthUpgradeService {
 
         // Rewrite staged ClientSessionData.session_id to candidate UUID before serialization
         // so token refresh persists under candidate session ID, and carry the exact requested
-        // scopes forward so subsequent upgrades preserve permission sets (`include:*`).
+        // scopes and handle forward so subsequent upgrades preserve permission sets (`include:*`)
+        // and resolved handles.
         let mut session_data = session_data;
         session_data.session_id = candidate_session_id.clone();
         session_data.requested_scopes = Some(flow.requested_scopes.clone());
+        let has_resolved_handle = session_data
+            .handle
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty() && h != flow.old_did);
+        if !has_resolved_handle {
+            let old_session_k = self.session_key(&flow.old_did, &flow.old_session_id);
+            if let Ok((old_json, _, _)) = open_v2_with_metadata(
+                self.enc_key(),
+                &flow.expected_old_session_blob,
+                "session",
+                &old_session_k,
+            ) {
+                if let Some(old_handle) =
+                    crate::services::redis_auth_store::extract_handle_from_session_json(&old_json)
+                {
+                    if old_handle != flow.old_did {
+                        session_data.handle = Some(old_handle);
+                    }
+                }
+            }
+        }
+        session_data.created_at.get_or_insert_with(chrono::Utc::now);
 
         // Generate 32 random bytes encoded as 43-char base64url for one-time exchange code
         let exchange_code = generate_exchange_code();
@@ -2970,6 +2994,8 @@ mod disposable_fence_tests {
             },
             resolved_scopes: None,
             requested_scopes: None,
+            handle: None,
+            created_at: None,
         }
     }
 

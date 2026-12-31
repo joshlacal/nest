@@ -335,6 +335,34 @@ static LOGOUT_RETIRE_SCRIPT: std::sync::LazyLock<redis::Script> =
 static INSTALL_FP_INDEX_SCRIPT: std::sync::LazyLock<redis::Script> =
     std::sync::LazyLock::new(|| redis::Script::new(LUA_INSTALL_FP_INDEX_SCRIPT));
 
+/// Lua script for atomic compare-and-swap update of a live session blob's metadata
+/// (e.g. `handle` after account rename or legacy backfill):
+/// - Refuses retired or erased sessions (`-1`)
+/// - Refuses missing sessions (`-1`)
+/// - Returns `0` on CAS mismatch so the caller can retry against concurrent token refreshes
+/// - Overwrites the v2 session key with `XX KEEPTTL` (never resurrects, never shortens TTL)
+/// - Keeps Petrel's v3 `nest.mirror` in sync when it matches the replaced ciphertext
+const LUA_UPDATE_SESSION_HANDLE_SCRIPT: &str = r#"
+if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then
+    return -1
+end
+local current = redis.call('GET', KEYS[1])
+if not current then
+    return -1
+end
+if current ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'XX', 'KEEPTTL')
+if redis.call('HGET', KEYS[4], 'nest.mirror') == ARGV[1] then
+    redis.call('HSET', KEYS[4], 'nest.mirror', ARGV[2])
+end
+return 1
+"#;
+
+static UPDATE_SESSION_HANDLE_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(LUA_UPDATE_SESSION_HANDLE_SCRIPT));
+
 static SESSION_DECRYPT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Total number of AES-256-GCM session envelope decryptions performed by `RedisAuthStore`.
@@ -442,6 +470,8 @@ struct SessionProfileEnvelope {
     oauth_profile: String,
     #[serde(default)]
     requested_scopes: Option<Vec<String>>,
+    #[serde(default)]
+    handle: Option<String>,
 }
 
 pub(crate) fn extract_oauth_profile_from_session_json(json: &str) -> String {
@@ -462,6 +492,14 @@ pub(crate) fn extract_requested_scopes_from_session_json(json: &str) -> Option<V
         .ok()
         .and_then(|env| env.requested_scopes)
         .filter(|scopes| !scopes.is_empty())
+}
+
+pub(crate) fn extract_handle_from_session_json(json: &str) -> Option<String> {
+    serde_json::from_str::<SessionProfileEnvelope>(json)
+        .ok()
+        .and_then(|env| env.handle)
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
 }
 
 pub(crate) fn serialize_session_with_oauth_profile(
@@ -1758,6 +1796,82 @@ impl RedisAuthStore {
         Ok(())
     }
 
+    /// Atomically update the persisted `handle` on a live session record without
+    /// changing the v2 envelope version, shortening session TTL (`KEEPTTL`),
+    /// clobbering concurrent token refreshes (CAS on ciphertext), or resurrecting
+    /// retired/erased sessions.
+    pub async fn update_session_handle(
+        &self,
+        did: &str,
+        session_id: &str,
+        new_handle: &str,
+    ) -> Result<bool, SessionStoreError> {
+        let trimmed = new_handle.trim();
+        if trimmed.is_empty() || trimmed == did {
+            return Ok(false);
+        }
+
+        let hashed_session = self.session_key(did, session_id);
+        let hashed_retired = self.retired_key(session_id);
+        let erasure_key = self.account_erasure_key(did);
+        let petrel_v3_hash = format!(
+            "{}ps:{}",
+            crate::services::petrel_storage::v3_prefix(&self.key_prefix),
+            self.fingerprint(session_id)
+        );
+        let mut conn = self.redis.clone();
+
+        for _ in 0..3 {
+            let current: Option<String> = conn.get(&hashed_session).await.map_err(redis_err)?;
+            let Some(current) = current else {
+                return Ok(false);
+            };
+            let (json, metadata, is_v1) =
+                open_v2_with_metadata(&self.encryption_key, &current, "session", &hashed_session)
+                    .map_err(|e| other_err(&format!("Session decryption failed: {e}")))?;
+            if metadata
+                .did
+                .as_deref()
+                .is_some_and(|meta_did| meta_did != did)
+            {
+                return Err(other_err("Session DID mismatch with envelope metadata"));
+            }
+            let mut value: serde_json::Value =
+                serde_json::from_str(&json).map_err(SessionStoreError::Serde)?;
+            if value.get("account_did").and_then(serde_json::Value::as_str) != Some(did)
+                || value.get("session_id").and_then(serde_json::Value::as_str) != Some(session_id)
+            {
+                return Err(other_err("Session identity mismatch"));
+            }
+            if value.get("handle").and_then(serde_json::Value::as_str) == Some(trimmed) && !is_v1 {
+                return Ok(true);
+            }
+            value["handle"] = serde_json::Value::String(trimmed.to_owned());
+            let updated_json = serde_json::to_string(&value).map_err(SessionStoreError::Serde)?;
+            let meta = EnvelopeMetadata::new("session", &hashed_session, Some(did), None);
+            let encrypted = seal_v2_with_metadata(&self.encryption_key, &updated_json, &meta)
+                .map_err(|e| other_err(&format!("Session encryption failed: {e}")))?;
+
+            let res: i32 = UPDATE_SESSION_HANDLE_SCRIPT
+                .key(&hashed_session)
+                .key(&hashed_retired)
+                .key(&erasure_key)
+                .key(&petrel_v3_hash)
+                .arg(&current)
+                .arg(&encrypted)
+                .invoke_async(&mut conn)
+                .await
+                .map_err(redis_err)?;
+            match res {
+                1 => return Ok(true),
+                -1 => return Ok(false),
+                _ => continue,
+            }
+        }
+
+        Ok(false)
+    }
+
     /// Atomic logout retirement: sets retired tombstone on hashed key,
     /// and deletes hashed session blob, index entry, SHA-256 fp index, DID index, and pending upgrade state pointer.
     pub async fn delete_session(
@@ -2112,6 +2226,8 @@ mod tests {
             },
             resolved_scopes: None,
             requested_scopes: None,
+            handle: None,
+            created_at: None,
         }
     }
 
@@ -4111,5 +4227,48 @@ mod tests {
             .query_async(&mut conn)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn legacy_session_json_without_handle_and_created_at_deserializes_with_none() {
+        let did = "did:plc:ragtjsm2j2vknq6z";
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let base = make_test_session_data(did, session_id);
+        let serialized = serialize_session_with_oauth_profile(&base, "catbird").unwrap();
+
+        // Confirm optional fields are omitted when None (rollback-safe wire format)
+        let raw_val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert!(raw_val.get("handle").is_none());
+        assert!(raw_val.get("created_at").is_none());
+
+        // Legacy payload without handle/created_at deserializes cleanly
+        let decoded = deserialize_client_session_data(&serialized).unwrap();
+        assert_eq!(decoded.handle, None);
+        assert_eq!(decoded.created_at, None);
+        assert_eq!(extract_handle_from_session_json(&serialized), None);
+    }
+
+    #[test]
+    fn session_json_roundtrips_handle_and_created_at() {
+        let did = "did:plc:ragtjsm2j2vknq6z";
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let created_at = chrono::DateTime::from_timestamp(1_735_001_234, 0).unwrap();
+        let mut session = make_test_session_data(did, session_id);
+        session.handle = Some("alice.bsky.social".to_string());
+        session.created_at = Some(created_at);
+
+        let serialized = serialize_session_with_oauth_profile(&session, "catmos").unwrap();
+        assert_eq!(
+            extract_handle_from_session_json(&serialized).as_deref(),
+            Some("alice.bsky.social")
+        );
+
+        let decoded = deserialize_client_session_data(&serialized).unwrap();
+        assert_eq!(decoded.handle.as_deref(), Some("alice.bsky.social"));
+        assert_eq!(decoded.created_at, Some(created_at));
+        assert_eq!(
+            extract_oauth_profile_from_session_json(&serialized),
+            "catmos"
+        );
     }
 }
