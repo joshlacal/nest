@@ -198,10 +198,18 @@ async fn official_push_true_false_or_offline_never_influences_local_setup_or_rec
             .unwrap();
         assert!(response.ready);
         for (category, value) in response.body["preferences"].as_object().unwrap() {
-            assert_eq!(
-                value["push"], false,
-                "{category}; official={official_push:?}"
-            );
+            match category.as_str() {
+                "filterAutomatedAccounts" => {
+                    assert_eq!(value, "off", "{category}; official={official_push:?}")
+                }
+                "filterSuspectedSpam" => {
+                    assert_eq!(value, false, "{category}; official={official_push:?}")
+                }
+                _ => assert_eq!(
+                    value["push"], false,
+                    "{category}; official={official_push:?}"
+                ),
+            }
         }
         assert_eq!(response.body["restoreStatus"]["source"], "catbird_local");
         assert_eq!(response.body["restoreStatus"]["localConsent"], "Required");

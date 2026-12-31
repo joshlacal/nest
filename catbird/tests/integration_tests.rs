@@ -2,6 +2,9 @@
 //!
 //! These tests verify the gateway endpoints work correctly.
 
+#[path = "support/cleanup_auth.rs"]
+mod cleanup_auth;
+
 use axum::http::StatusCode;
 
 // Note: Full integration tests require a running Redis instance.
@@ -2138,7 +2141,19 @@ mod tests {
             .await
             .expect("REDIS_URL connection must succeed when test is executed");
 
-        let push_services = PushServices::new(pool.clone(), config.push.clone()).unwrap();
+        let auth_store = Arc::new(
+            catbird::services::RedisAuthStore::from_key(
+                redis.clone(),
+                format!("catbird:v2:task3_fixture_{}:", Uuid::new_v4().simple()),
+                3600,
+                cleanup_auth::KEY,
+            )
+            .expect("fixture RedisAuthStore"),
+        );
+
+        let push_services = PushServices::new(pool.clone(), config.push.clone())
+            .unwrap()
+            .with_auth_store(auth_store.clone());
 
         let state = Arc::new(AppState {
             config: Arc::new(config),
@@ -2153,7 +2168,7 @@ mod tests {
             catmos_oauth_scopes: vec![],
             catmos_oauth_upgrade_scopes: vec![],
             trusted_proxies: vec![],
-            auth_store: None,
+            auth_store: Some(auth_store.clone()),
             push: Some(Arc::new(push_services)),
             dpop_nonce_cache: Arc::new(catbird::services::DpopNonceCache::new()),
             session_encryption_key: None,
@@ -2178,6 +2193,7 @@ mod tests {
             last_used_at: Utc::now(),
             granted_scopes: vec!["atproto".to_string()],
         };
+        cleanup_auth::seed(&auth_store, &session).await;
 
         sqlx::query("DELETE FROM chat_muted_convos WHERE account_did = $1")
             .bind(&test_did)
@@ -2257,7 +2273,8 @@ mod tests {
         .await;
         assert!(
             delete_res.is_ok(),
-            "Deleting subscription with legacy invalid DID format must succeed"
+            "Deleting subscription with legacy invalid DID format must succeed: {:?}",
+            delete_res
         );
 
         let sub_exists: bool = sqlx::query_scalar(

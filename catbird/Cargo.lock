@@ -771,7 +771,6 @@ dependencies = [
  "http 1.5.0",
  "ipnet",
  "jose-jwk",
- "lazy_static",
  "multibase",
  "p256 0.13.2",
  "petrel",
