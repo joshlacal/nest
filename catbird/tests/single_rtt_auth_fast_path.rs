@@ -1070,3 +1070,103 @@ async fn concurrent_record_replacement_between_read_and_touch_retries_and_succee
         other => panic!("expected 401 InvalidToken after concurrent retirement, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn update_session_handle_between_read_and_touch_preserves_handle_validity_and_expiry() {
+    let _guard = COUNTER_LOCK.lock().await;
+    let (_base_state, store) = build_disposable_state(SESSION_INDEX_TTL_SECONDS, None).await;
+    let did = "did:plc:handleupdatetouchrace123";
+    let session_id = Uuid::new_v4().to_string();
+    let created_at = Utc::now() - chrono::Duration::minutes(10);
+
+    let mut initial = make_session(
+        did,
+        &session_id,
+        "https://pds.example.com",
+        "access-token-before-rename",
+        "nonce-before-rename",
+        3600,
+    );
+    initial.handle = Some("alice-old.example.com".to_string());
+    initial.created_at = Some(created_at);
+    store
+        .upsert_session(initial)
+        .await
+        .expect("seed initial session");
+
+    let all_keys = session_keys(&store, did, &session_id);
+    let _ = shorten_ms(&store, &all_keys, 30_000).await;
+    let ttls_before = pttls(&store, &all_keys).await;
+    for (key, ttl_ms) in all_keys.iter().zip(&ttls_before) {
+        assert!(
+            *ttl_ms > 0,
+            "expected positive TTL before lookup for {key}: got {ttl_ms}ms"
+        );
+    }
+
+    let writer = store.clone();
+    let writer_sid = session_id.clone();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_hook = Arc::clone(&attempts);
+    let hooked_store = store.with_before_touch_hook(move |attempt| {
+        let writer = writer.clone();
+        let writer_sid = writer_sid.clone();
+        let attempts_hook = Arc::clone(&attempts_hook);
+        async move {
+            attempts_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                let updated = writer
+                    .update_session_handle(did, &writer_sid, "alice-new.example.com")
+                    .await
+                    .expect("update_session_handle between read and touch must not error");
+                assert!(
+                    updated,
+                    "update_session_handle must persist the new handle on the live session"
+                );
+            }
+        }
+    });
+
+    let verified = hooked_store
+        .lookup_and_get_session(&session_id)
+        .await
+        .expect("lookup_and_get_session must retry after update_session_handle and succeed")
+        .expect("session must remain valid after concurrent handle update");
+    assert_eq!(verified.did.as_str(), did);
+    assert_eq!(
+        verified.session.handle.as_deref(),
+        Some("alice-new.example.com")
+    );
+    assert_eq!(verified.session.created_at, Some(created_at));
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "initial touch must miss CAS after update_session_handle and retry once"
+    );
+
+    let full_window_floor_ms = ((SESSION_INDEX_TTL_SECONDS - 30) * 1000) as i64;
+    let ttls_after = pttls(&store, &all_keys).await;
+    for (key, (before_ms, after_ms)) in all_keys.iter().zip(ttls_before.into_iter().zip(ttls_after))
+    {
+        assert!(
+            after_ms >= before_ms,
+            "expiry of {key} must not be shortened: before={before_ms}ms after={after_ms}ms"
+        );
+        assert!(
+            after_ms > full_window_floor_ms,
+            "successful retry must slide {key} back to configured TTL: got {after_ms}ms"
+        );
+    }
+
+    let reloaded = store
+        .lookup_and_get_session(&session_id)
+        .await
+        .expect("subsequent lookup_and_get_session must succeed")
+        .expect("session must remain valid in Redis");
+    assert_eq!(reloaded.did.as_str(), did);
+    assert_eq!(
+        reloaded.session.handle.as_deref(),
+        Some("alice-new.example.com")
+    );
+    assert_eq!(reloaded.session.created_at, Some(created_at));
+}
