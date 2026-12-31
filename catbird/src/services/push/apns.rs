@@ -398,13 +398,14 @@ impl ApnsJwtSigner {
     }
 }
 
-/// Shared builder for the hardened HTTP/2 + TLS 1.3 `reqwest::Client` used
+/// Shared builder for the hardened HTTP/2 + TLS 1.2+ `reqwest::Client` used
 /// for APNs delivery, backed by `rustls 0.23` (`aws-lc-rs`, with
-/// `prefer-post-quantum` feature unification via `rustls-pq`).
+/// `prefer-post-quantum` feature unification via `rustls-pq`, preferring TLS
+/// 1.3 with hybrid post-quantum key exchange when negotiated).
 fn apns_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tls_backend_rustls()
-        .tls_version_min(reqwest::tls::Version::TLS_1_3)
+        .tls_version_min(reqwest::tls::Version::TLS_1_2)
         .https_only(true)
         .http2_prior_knowledge()
         .http2_adaptive_window(true)
@@ -418,9 +419,10 @@ fn apns_http_client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(30))
 }
 
-/// Builds the hardened HTTP/2 + TLS 1.3 `reqwest::Client` used for APNs
+/// Builds the hardened HTTP/2 + TLS 1.2+ `reqwest::Client` used for APNs
 /// delivery, backed by `rustls 0.23` (`aws-lc-rs`, with `prefer-post-quantum`
-/// feature unification via `rustls-pq`).
+/// feature unification via `rustls-pq`, preferring TLS 1.3 with hybrid
+/// post-quantum key exchange when negotiated).
 pub fn build_apns_http_client() -> Result<reqwest::Client, reqwest::Error> {
     apns_http_client_builder().build()
 }
