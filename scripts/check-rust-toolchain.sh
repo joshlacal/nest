@@ -30,6 +30,20 @@ check_cargo_rust_version() {
   printf '  %s rust-version = %s\n' "$rel" "$actual"
 }
 
+matches_expected_image() {
+  local actual=$1
+  local expected_tag=$2
+  if [[ "$actual" == "$expected_tag" ]]; then
+    return 0
+  fi
+  if [[ "$actual" == "${expected_tag}@sha256:"* ]]; then
+    local digest=${actual#"${expected_tag}@sha256:"}
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+    return
+  fi
+  return 1
+}
+
 check_dockerfile() {
   local rel=$1
   local file="$repo_root/$rel"
@@ -40,14 +54,16 @@ check_dockerfile() {
   if [[ -z "$from_lines" ]]; then
     fail "$rel is missing a FROM rust:<version> builder stage"
   fi
+  local matched_image=""
   while IFS= read -r line; do
     local image
     image=$(awk '{print $2}' <<<"$line")
-    if [[ "$image" != "$expected_tag" ]]; then
-      fail "$rel builder image mismatch: expected $expected_tag (from rust-toolchain.toml), found '$image'"
+    if ! matches_expected_image "$image" "$expected_tag"; then
+      fail "$rel builder image mismatch: expected $expected_tag (or with valid @sha256 digest, from rust-toolchain.toml), found '$image'"
     fi
+    matched_image=$image
   done <<<"$from_lines"
-  printf '  %s FROM %s\n' "$rel" "$expected_tag"
+  printf '  %s FROM %s\n' "$rel" "$matched_image"
 }
 
 check_release_workflow() {
@@ -60,14 +76,16 @@ check_release_workflow() {
   if [[ -z "$container_lines" ]]; then
     fail "$rel is missing a container: rust:<version>-bookworm entry"
   fi
+  local matched_image=""
   while IFS= read -r line; do
     local image
     image=$(sed -nE 's/^[[:space:]]*container:[[:space:]]*([^[:space:]#]+).*/\1/p' <<<"$line")
-    if [[ "$image" != "$expected_container" ]]; then
-      fail "$rel container image mismatch: expected $expected_container (from rust-toolchain.toml), found '$image'"
+    if ! matches_expected_image "$image" "$expected_container"; then
+      fail "$rel container image mismatch: expected $expected_container (or with valid @sha256 digest, from rust-toolchain.toml), found '$image'"
     fi
+    matched_image=$image
   done <<<"$container_lines"
-  printf '  %s container: %s\n' "$rel" "$expected_container"
+  printf '  %s container: %s\n' "$rel" "$matched_image"
 }
 
 printf 'Checking Rust toolchain parity (rust-toolchain.toml channel = %s)\n' "$expected"

@@ -5,11 +5,8 @@
 use std::{error::Error, time::Duration};
 
 use base64::Engine;
-use catbird::services::build_hardened_http_client;
-use hyper_rustls::HttpsConnectorBuilder;
+use catbird::services::{build_hardened_http_client, push::apns::build_apns_http_client};
 use sha2::Digest;
-use tokio::time::timeout;
-use tower::Service;
 
 fn error_chain(error: &dyn Error) -> String {
     let mut messages = Vec::new();
@@ -27,23 +24,6 @@ fn is_certificate_failure(error: &dyn Error) -> bool {
         || message.contains("invalid peer certificate: certdistrusted")
         || message.contains("invalid peer certificate: unknownissuer")
         || message.contains("unable to get local issuer certificate")
-}
-
-fn is_unknown_issuer(error: &(dyn Error + 'static)) -> bool {
-    let mut current = Some(error);
-    while let Some(source) = current {
-        if let Some(rustls_error) = source.downcast_ref::<rustls::Error>() {
-            return matches!(
-                rustls_error,
-                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
-            );
-        }
-        current = source.source();
-    }
-    // hyper-rustls' connector can flatten rustls::Error into io::Error text.
-    error_chain(error)
-        .to_lowercase()
-        .contains("invalid peer certificate: unknownissuer")
 }
 
 fn affected_hosts() -> Vec<String> {
@@ -113,35 +93,11 @@ async fn verified_incident_roots() -> Vec<reqwest::Certificate> {
         .collect()
 }
 
-// a2 0.10.0 builds this connector for APNs. Incident test servers do not
-// support HTTP/2, so use HTTP/1 there to reach certificate verification.
-// Apple controls use a2's exact HTTP/2 setting. No HTTP request is sent.
-async fn apns_connector_handshake(
-    host: &str,
-    http2_only: bool,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut connector = if http2_only {
-        HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_only()
-            .enable_http2()
-            .build()
-    } else {
-        HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_only()
-            .enable_http1()
-            .build()
-    };
-    let uri: http::Uri = format!("https://{host}/").parse()?;
-    timeout(Duration::from_secs(10), connector.call(uri)).await??;
-    Ok(())
-}
-
 #[tokio::test]
 #[ignore = "requires live external incident endpoints"]
 async fn proxy_and_apns_root_paths_reject_emudhra_chains() {
     let proxy = build_hardened_http_client().expect("Nest reqwest client should build");
+    let apns = build_apns_http_client().expect("APNs reqwest HTTP/2 client should build");
 
     for host in affected_hosts() {
         let proxy_result = proxy.get(format!("https://{host}/")).send().await;
@@ -153,13 +109,13 @@ async fn proxy_and_apns_root_paths_reject_emudhra_chains() {
             error_chain(&proxy_error)
         );
 
-        let apns_result = apns_connector_handshake(&host, false).await;
-        let apns_error = apns_result.expect_err(&format!("APNs root set trusted {host}"));
-        println!("{host}: APNs roots: {}", error_chain(apns_error.as_ref()));
+        let apns_result = apns.get(format!("https://{host}/")).send().await;
+        let apns_error = apns_result.expect_err(&format!("APNs client trusted {host}"));
+        println!("{host}: APNs client: {}", error_chain(&apns_error));
         assert!(
-            is_unknown_issuer(apns_error.as_ref()),
-            "APNs root set failed {host} without UnknownIssuer: {}",
-            error_chain(apns_error.as_ref())
+            is_certificate_failure(&apns_error),
+            "APNs client failed {host} without a certificate error: {}",
+            error_chain(&apns_error)
         );
     }
 
@@ -168,12 +124,14 @@ async fn proxy_and_apns_root_paths_reject_emudhra_chains() {
         .send()
         .await
         .expect("Nest proxy failed normal PDS TLS control");
-    apns_connector_handshake("api.push.apple.com", true)
+    apns.get("https://api.push.apple.com/")
+        .send()
         .await
-        .expect("APNs root set failed Apple production TLS control");
-    apns_connector_handshake("api.development.push.apple.com", true)
+        .expect("APNs client failed Apple production TLS control");
+    apns.get("https://api.development.push.apple.com/")
+        .send()
         .await
-        .expect("APNs root set failed Apple sandbox TLS control");
+        .expect("APNs client failed Apple sandbox TLS control");
 }
 
 #[tokio::test]

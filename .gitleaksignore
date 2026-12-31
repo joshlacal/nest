@@ -1,0 +1,3 @@
+# Superseded test-only loopback TLS fixture key in historical commit 894fef56
+# (replaced by runtime-generated ephemeral P-256 test certificate in apns.rs).
+894fef56c6922df2b54398e69c3f929690d9da8e:catbird/src/services/push/apns.rs:private-key:1299

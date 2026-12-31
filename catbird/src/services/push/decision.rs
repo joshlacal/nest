@@ -1336,8 +1336,6 @@ mod tests {
 
     #[test]
     fn emoji_and_json_escaped_decision_notifications_fit_apns_serialized_limit() {
-        use a2::request::payload::PayloadLike;
-
         let registration = RegistrationRow {
             id: uuid::Uuid::nil(),
             did: "did:plc:recipient".to_string(),
