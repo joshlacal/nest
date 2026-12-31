@@ -58,6 +58,26 @@ pub const BLACKSKY_APPVIEW_SCOPE: &str =
 pub const EUROSKY_APPVIEW_SCOPE: &str =
     "include:app.bsky.authFullApp?aud=did:web:api.eurosky.network%23bsky_appview";
 
+/// Atmosphere Groups (`org.atgrp`) participation permission set, requested just-in-time
+/// via progressive `/auth/upgrade` (kept out of initial sign-in until Stage 4a/4c).
+pub const ATGRP_PARTICIPATE_SCOPE: &str = "include:org.atgrp.authParticipate";
+
+/// Read-only Atmosphere Groups workspace Space scope (self `skey`, any authority).
+pub const CHAT_WORKSPACE_SPACE_SCOPE: &str =
+    "space:blue.catbird.chat.workspace?action=read&authority=*&skey=self";
+
+/// Read-only Atmosphere Groups channels Space scope (any authority).
+pub const CHAT_CHANNELS_SPACE_SCOPE: &str =
+    "space:blue.catbird.chat.channels?action=read&authority=*";
+
+/// Partridge v2 personal mailbox Space scope adding `blue.catbird.partridge.channelKeyring`
+/// (legacy `PARTRIDGE_MAILBOX_SPACE_SCOPE` remains allowlisted for backwards compatibility).
+pub const PARTRIDGE_MAILBOX_V2_SPACE_SCOPE: &str = "space:blue.catbird.partridge.mailbox?action=create&action=delete&action=read&action=update&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.channelKeyring&collection=blue.catbird.partridge.circleOwnerState&collection=blue.catbird.partridge.device&collection=blue.catbird.partridge.epoch&collection=blue.catbird.partridge.epochMember&collection=blue.catbird.partridge.inviteLinkSecret&collection=blue.catbird.partridge.otcSession&collection=blue.catbird.partridge.ownerBatch&collection=blue.catbird.partridge.readState&collection=blue.catbird.partridge.virtualDevice&manage=create&manage=delete";
+
+/// Partridge v2 conversation Space scope adding `blue.catbird.partridge.eraLink`
+/// (legacy `PARTRIDGE_CONVERSATION_SPACE_SCOPE` remains allowlisted for backwards compatibility).
+pub const PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE: &str = "space:blue.catbird.partridge.conversation?action=create&action=delete&action=read&action=update&authority=*&collection=blue.catbird.partridge.attachmentManifest&collection=blue.catbird.partridge.authorRedaction&collection=blue.catbird.partridge.batch&collection=blue.catbird.partridge.eraLink&collection=blue.catbird.partridge.mek";
+
 /// Minimum length of browser nonce
 pub const MIN_BROWSER_NONCE_LEN: usize = 16;
 
@@ -86,6 +106,11 @@ pub const ALLOWLISTED_UPGRADE_SCOPES: &[&str] = &[
     WEB_TILE_MASL_REPO_SCOPE,
     BLACKSKY_APPVIEW_SCOPE,
     EUROSKY_APPVIEW_SCOPE,
+    ATGRP_PARTICIPATE_SCOPE,
+    CHAT_WORKSPACE_SPACE_SCOPE,
+    CHAT_CHANNELS_SPACE_SCOPE,
+    PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+    PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
 ];
 
 /// Request payload for initiating progressive OAuth upgrade (`POST /auth/upgrade`).
@@ -428,5 +453,32 @@ mod tests {
             };
             assert!(!bare_req.has_only_allowlisted_scopes(), "{bare_retired}");
         }
+    }
+
+    #[test]
+    fn upgrade_start_request_accepts_atmosphere_groups_and_partridge_v2_scopes() {
+        let nonce = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF".to_string();
+        assert_eq!(PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.len(), 631);
+        assert!(PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.len() > MAX_SCOPE_LEN);
+        assert!(PARTRIDGE_MAILBOX_V2_SPACE_SCOPE
+            .contains("collection=blue.catbird.partridge.channelKeyring"));
+        assert!(PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE
+            .contains("collection=blue.catbird.partridge.eraLink"));
+
+        let req = UpgradeStartRequest {
+            additional_scopes: vec![
+                ATGRP_PARTICIPATE_SCOPE.to_string(),
+                CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+                CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+                PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+                PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
+                PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
+                PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
+            ],
+            browser_nonce: nonce,
+            redirect_to: None,
+        };
+        assert!(req.is_structurally_valid());
+        assert!(req.has_only_allowlisted_scopes());
     }
 }

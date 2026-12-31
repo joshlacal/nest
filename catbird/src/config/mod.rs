@@ -1183,6 +1183,11 @@ pub fn default_optional_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
         crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+        crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
     ]
 }
 
@@ -2318,6 +2323,13 @@ pub(crate) mod tests {
         ];
         expected_max.push(crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string());
         expected_max.push(crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string());
+        expected_max.push(crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string());
+        expected_max.push(crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string());
+        expected_max.push(crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string());
+        expected_max
+            .push(crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string());
+        expected_max
+            .push(crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string());
         // Default max = granular initial, then optional, then legacy, de-duplicated.
         let mut expected_order = Vec::new();
         for raw in granular_initial_scopes()
@@ -2426,6 +2438,11 @@ pub(crate) mod tests {
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
                 crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+                crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
             ]
         );
         assert_eq!(config.scopes, config.max_scopes);
@@ -3387,8 +3404,41 @@ mod spaces_sign_in_scope_tests {
             &derive_max_scopes(&config.initial_scopes, &config.spaces_sign_in_scopes),
             &config.extra_sign_in_scopes,
         );
+        let jit_atgrp_scopes = [
+            crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE,
+            crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE,
+            crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE,
+            crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+            crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
+        ];
         for scope in default_optional_scopes() {
-            assert!(requested.contains(&scope), "sign-in leaves out {scope}");
+            if jit_atgrp_scopes.contains(&scope.as_str()) {
+                assert!(
+                    !requested.contains(&scope),
+                    "JIT-only scope should not be requested at initial sign-in: {scope}"
+                );
+                assert!(
+                    config.is_scope_allowed(&scope).unwrap(),
+                    "JIT-only scope must be allowed by max_scopes: {scope}"
+                );
+            } else {
+                assert!(requested.contains(&scope), "sign-in leaves out {scope}");
+            }
+        }
+        // Verify exact parsing & normalization for all 5 Atmosphere Groups / Partridge v2 tokens.
+        let parsed = OAuthConfig::parse_and_normalize_scopes(
+            &jit_atgrp_scopes
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 5);
+        for scope in jit_atgrp_scopes {
+            assert!(
+                crate::services::gateway_scope::Scope::parse(scope).is_ok(),
+                "{scope}"
+            );
         }
         assert!(config
             .extra_sign_in_scopes

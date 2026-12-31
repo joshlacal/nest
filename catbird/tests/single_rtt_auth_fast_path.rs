@@ -145,6 +145,7 @@ fn make_session(
                 )
                 .expect("valid datetime"),
             ),
+            member: None,
         },
         resolved_scopes: None,
         requested_scopes: None,

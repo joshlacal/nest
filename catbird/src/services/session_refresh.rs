@@ -433,6 +433,7 @@ mod tests {
                 expires_at: expires_at.map(|dt| {
                     petrel_core::Datetime::parse(dt.to_rfc3339()).expect("valid rfc3339")
                 }),
+                member: None,
             },
             resolved_scopes: None,
             requested_scopes: None,
