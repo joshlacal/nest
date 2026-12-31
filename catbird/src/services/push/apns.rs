@@ -1261,48 +1261,205 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use p256::{
-        ecdsa::{signature::Verifier, VerifyingKey},
-        pkcs8::{EncodePrivateKey, LineEnding},
+        ecdsa::{
+            signature::{Signer, Verifier},
+            SigningKey, VerifyingKey,
+        },
+        pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
         SecretKey,
     };
-    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::collections::VecDeque;
+    use std::sync::OnceLock;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
-    // Test-only P-256 loopback CA + server leaf certificate (SAN: IP:127.0.0.1,
-    // DNS:localhost, valid 2020-2099) for exercising the production TLS 1.3 +
-    // HTTP/2 (`h2`) APNs client path locally.
-    const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
-MIIBfzCCASWgAwIBAgICEAAwCgYIKoZIzj0EAwIwJDEiMCAGA1UEAwwZQ2F0Ymly\n\
-ZCBBUE5zIFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MDEwMTAw\n\
-MDAwMFowJDEiMCAGA1UEAwwZQ2F0YmlyZCBBUE5zIFRlc3QgUm9vdCBDQTBZMBMG\n\
-ByqGSM49AgEGCCqGSM49AwEHA0IABGACwCVOp4C23koUVzcvwsYQbhhAvGPRW1qJ\n\
-o/5FETXUMYPvxtfOQO/3iQBpFjUhur8gxmaWxVmrITafXgRoWF+jRTBDMBIGA1Ud\n\
-EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRCI3APLUWb\n\
-e+DefFITdwiP0D2rYzAKBggqhkjOPQQDAgNIADBFAiEAlI8JehyXw+oc9LVsnYhP\n\
-9XBbmpT3uxgskF3FZDinescCIEW1CArVBEvyWuGLVcviy2YD82McIjU11m5QnTTG\n\
-dDGS\n\
------END CERTIFICATE-----\n";
+    struct TestTlsMaterial {
+        ca_cert_der: Vec<u8>,
+        server_cert_der: Vec<u8>,
+        server_key_pkcs8_der: Vec<u8>,
+    }
 
-    const TEST_SERVER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
-MIIBvTCCAWOgAwIBAgICEAEwCgYIKoZIzj0EAwIwJDEiMCAGA1UEAwwZQ2F0Ymly\n\
-ZCBBUE5zIFRlc3QgUm9vdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MDEwMTAw\n\
-MDAwMFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D\n\
-AQcDQgAEvb0oTZ7nzX1S0KWvuCW51sAHWaWaJ0TqTKJOjCdQzZGY4lCG/udse12I\n\
-Bij1dEcH+UsoKWlhc9bWTWb98wXvLqOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud\n\
-DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARhwR/AAAB\n\
-gglsb2NhbGhvc3QwHQYDVR0OBBYEFEV7Ul17JKz+796+Ce/ZtiiUgolSMB8GA1Ud\n\
-IwQYMBaAFEIjcA8tRZt74N58UhN3CI/QPatjMAoGCCqGSM49BAMCA0gAMEUCIAby\n\
-CZldQ7CMFOy2cweOp9J/+iWEFqokWgZaO17wysrmAiEAmMBQRG2vJZTFdUnwrQtG\n\
-phBkl+qALjzAqRkpWBTb3Do=\n\
------END CERTIFICATE-----\n";
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 5 + content.len());
+        out.push(tag);
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
 
-    const TEST_SERVER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg6TKtFjtfrbOWkYtv\n\
-7qdElGmDZCNHb0XKQyx75jCL50ahRANCAAS9vShNnufNfVLQpa+4JbnWwAdZpZon\n\
-ROpMok6MJ1DNkZjiUIb+52x7XYgGKPV0Rwf5SygpaWFz1tZNZv3zBe8u\n\
------END PRIVATE KEY-----\n";
+    fn der_seq(items: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for item in items {
+            body.extend_from_slice(item);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_set(items: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for item in items {
+            body.extend_from_slice(item);
+        }
+        der_tlv(0x31, &body)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + bytes.len());
+        body.push(0x00); // zero unused bits
+        body.extend_from_slice(bytes);
+        der_tlv(0x03, &body)
+    }
+
+    fn der_cn_name(cn: &str) -> Vec<u8> {
+        // OID 2.5.4.3 (commonName)
+        let oid_cn = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        let val = der_tlv(0x0c, cn.as_bytes()); // UTF8String
+        let atv = der_seq(&[&oid_cn, &val]);
+        let rdn = der_set(&[&atv]);
+        der_seq(&[&rdn])
+    }
+
+    fn der_ext(oid_bytes: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let oid = der_tlv(0x06, oid_bytes);
+        let octet = der_tlv(0x04, value);
+        if critical {
+            let crit = der_tlv(0x01, &[0xff]);
+            der_seq(&[&oid, &crit, &octet])
+        } else {
+            der_seq(&[&oid, &octet])
+        }
+    }
+
+    fn sign_x509_v3_p256(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_spki_der: &[u8],
+        extensions: &[Vec<u8>],
+        issuer_key: &SigningKey,
+    ) -> Vec<u8> {
+        // [0] EXPLICIT INTEGER 2 (v3)
+        let version = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+        let serial_num = der_tlv(0x02, &[serial]);
+        // ecdsa-with-SHA256: OID 1.2.840.10045.4.3.2
+        let sig_alg = der_seq(&[&der_tlv(
+            0x06,
+            &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+        )]);
+        let issuer = der_cn_name(issuer_cn);
+        // UTCTime 2020-01-01 .. GeneralizedTime 2099-01-01
+        let not_before = der_tlv(0x17, b"200101000000Z");
+        let not_after = der_tlv(0x18, b"20990101000000Z");
+        let validity = der_seq(&[&not_before, &not_after]);
+        let subject = der_cn_name(subject_cn);
+
+        let ext_refs: Vec<&[u8]> = extensions.iter().map(Vec::as_slice).collect();
+        let exts_seq = der_seq(&ext_refs);
+        let exts_explicit = der_tlv(0xa3, &exts_seq);
+
+        let tbs = der_seq(&[
+            &version,
+            &serial_num,
+            &sig_alg,
+            &issuer,
+            &validity,
+            &subject,
+            subject_spki_der,
+            &exts_explicit,
+        ]);
+
+        let sig: p256::ecdsa::DerSignature = issuer_key.sign(&tbs);
+        let sig_bits = der_bit_string(sig.as_bytes());
+        der_seq(&[&tbs, &sig_alg, &sig_bits])
+    }
+
+    // Generates an ephemeral test-only P-256 loopback CA + server leaf
+    // certificate (SAN: IP:127.0.0.1, DNS:localhost, valid 2020-2099) at
+    // runtime so no private key material is committed to the repository.
+    fn test_tls_material() -> &'static TestTlsMaterial {
+        static MATERIAL: OnceLock<TestTlsMaterial> = OnceLock::new();
+        MATERIAL.get_or_init(|| {
+            let ca_secret = SecretKey::random(&mut rand::thread_rng());
+            let ca_signing = SigningKey::from(&ca_secret);
+            let ca_spki = ca_secret
+                .public_key()
+                .to_public_key_der()
+                .expect("encode test CA SPKI");
+
+            let ca_cn = "Catbird APNs Test Root CA";
+            // basicConstraints (2.5.29.19): CA=TRUE
+            let ca_bc = der_ext(
+                &[0x55, 0x1d, 0x13],
+                true,
+                &der_seq(&[&der_tlv(0x01, &[0xff])]),
+            );
+            // keyUsage (2.5.29.15): keyCertSign (bit 5) | cRLSign (bit 6) => 0x06, 1 unused bit
+            let ca_ku = der_ext(&[0x55, 0x1d, 0x0f], true, &der_tlv(0x03, &[0x01, 0x06]));
+            let ca_cert_der = sign_x509_v3_p256(
+                1,
+                ca_cn,
+                ca_cn,
+                ca_spki.as_bytes(),
+                &[ca_bc, ca_ku],
+                &ca_signing,
+            );
+
+            let server_secret = SecretKey::random(&mut rand::thread_rng());
+            let server_spki = server_secret
+                .public_key()
+                .to_public_key_der()
+                .expect("encode test server SPKI");
+            let server_key_pkcs8_der = server_secret
+                .to_pkcs8_der()
+                .expect("encode test server PKCS#8")
+                .as_bytes()
+                .to_vec();
+
+            // basicConstraints (2.5.29.19): CA=FALSE
+            let leaf_bc = der_ext(&[0x55, 0x1d, 0x13], true, &der_seq(&[]));
+            // keyUsage (2.5.29.15): digitalSignature (bit 0) => 0x80, 7 unused bits
+            let leaf_ku = der_ext(&[0x55, 0x1d, 0x0f], true, &der_tlv(0x03, &[0x07, 0x80]));
+            // extKeyUsage (2.5.29.37): id-kp-serverAuth (1.3.6.1.5.5.7.3.1)
+            let leaf_eku = der_ext(
+                &[0x55, 0x1d, 0x25],
+                false,
+                &der_seq(&[&der_tlv(
+                    0x06,
+                    &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01],
+                )]),
+            );
+            // subjectAltName (2.5.29.17): IP 127.0.0.1 ([7]) + DNS localhost ([2])
+            let san_ip = der_tlv(0x87, &[127, 0, 0, 1]);
+            let san_dns = der_tlv(0x82, b"localhost");
+            let leaf_san = der_ext(&[0x55, 0x1d, 0x11], false, &der_seq(&[&san_ip, &san_dns]));
+
+            let server_cert_der = sign_x509_v3_p256(
+                2,
+                ca_cn,
+                "127.0.0.1",
+                server_spki.as_bytes(),
+                &[leaf_bc, leaf_ku, leaf_eku, leaf_san],
+                &ca_signing,
+            );
+
+            TestTlsMaterial {
+                ca_cert_der,
+                server_cert_der,
+                server_key_pkcs8_der,
+            }
+        })
+    }
 
     #[derive(Debug, Clone)]
     struct RecordedH2Request {
@@ -1336,10 +1493,12 @@ ROpMok6MJ1DNkZjiUIb+52x7XYgGKPV0Rwf5SygpaWFz1tZNZv3zBe8u\n\
 
     impl LocalH2ApnsFixture {
         async fn start(responses: Vec<ScriptedH2Response>) -> Self {
-            let server_cert =
-                CertificateDer::from_pem_slice(TEST_SERVER_CERT_PEM.as_bytes()).unwrap();
-            let ca_cert = CertificateDer::from_pem_slice(TEST_CA_CERT_PEM.as_bytes()).unwrap();
-            let server_key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM.as_bytes()).unwrap();
+            let material = test_tls_material();
+            let server_cert = CertificateDer::from(material.server_cert_der.clone());
+            let ca_cert = CertificateDer::from(material.ca_cert_der.clone());
+            let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                material.server_key_pkcs8_der.clone(),
+            ));
 
             let mut tls_config = rustls_pq::ServerConfig::builder_with_provider(Arc::new(
                 rustls_pq::crypto::aws_lc_rs::default_provider(),
@@ -1436,8 +1595,8 @@ ROpMok6MJ1DNkZjiUIb+52x7XYgGKPV0Rwf5SygpaWFz1tZNZv3zBe8u\n\
     }
 
     fn build_test_production_apns_http_client() -> reqwest::Client {
-        let ca_cert =
-            reqwest::Certificate::from_pem(TEST_CA_CERT_PEM.as_bytes()).expect("parse test CA PEM");
+        let ca_cert = reqwest::Certificate::from_der(&test_tls_material().ca_cert_der)
+            .expect("parse test CA DER");
         apns_http_client_builder()
             .tls_certs_only([ca_cert])
             .build()
