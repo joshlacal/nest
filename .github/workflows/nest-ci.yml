@@ -201,6 +201,214 @@ jobs:
           service: ${{ matrix.service }}
           catbird-intel-read-token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
 
+  provenance-selftest:
+    name: provenance self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          set -euo pipefail
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Read rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' nest/rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            nest/catbird
+            nest/circle-appview
+
+      - name: Fetch locked dependencies
+        run: |
+          (cd nest/catbird && cargo fetch --locked)
+          (cd nest/circle-appview && cargo fetch --locked)
+
+      - name: Run canonical sibling provenance self-test
+        run: nest/scripts/test/check-canonical-sibling-provenance-test.sh
+
+  circle-appview-shuttle:
+    name: circle-appview shuttle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          set -euo pipefail
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Read rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' nest/rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: nest/circle-appview
+
+      - name: Fetch locked dependencies
+        working-directory: nest/circle-appview
+        run: cargo fetch --locked
+
+      - name: Run Shuttle concurrency proofs
+        working-directory: nest/circle-appview
+        run: cargo test --locked --features shuttle --test shuttle_access_and_nonce
+
+  catbird-disposable-stores:
+    name: catbird disposable stores
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["55473:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis-disposable:
+        image: redis:7
+        ports: ["56383:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      LITE_PUSH_DISPOSABLE: "1"
+      DATABASE_URL: postgres://lite_push_test@127.0.0.1:55473/postgres
+      REDIS_URL: redis://127.0.0.1:56383
+      TASK7_ACCOUNT_CLEANUP_FIXTURE_DATABASE_URL: postgres://lite_push_test@127.0.0.1:55473/task7_fixture
+      TASK7_ACCOUNT_CLEANUP_FIXTURE_REDIS_URL: redis://127.0.0.1:56383
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          set -euo pipefail
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Read rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' nest/rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: nest/catbird
+
+      - name: Fetch locked dependencies
+        working-directory: nest/catbird
+        run: cargo fetch --locked
+
+      - name: Prepare disposable Postgres fixtures
+        run: |
+          command -v psql >/dev/null || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
+          psql -h 127.0.0.1 -p 55473 -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE lite_push_test SUPERUSER LOGIN;
+          CREATE DATABASE task7_fixture OWNER lite_push_test;
+          SQL
+          for f in nest/catbird/migrations/*.up.sql; do
+            psql -h 127.0.0.1 -p 55473 -U lite_push_test -d postgres -v ON_ERROR_STOP=1 -f "$f" >/dev/null
+          done
+
+      # Runs all disposable Postgres and Redis #[ignore] suites in catbird/
+      # with --test-threads=1 to avoid shared-store collisions. Excludes tests
+      # requiring external endpoints (tls_incident), a paired mls-ds worker
+      # (c26_paired_nest, paired_harness, c32_paired_harness), subprocess
+      # helpers (lite_push_failure_injection), and unimplemented TODO stubs
+      # (integration_tests::redis_tests).
+      - name: Run disposable integration test suites
+        working-directory: nest/catbird
+        run: |
+          cargo test --locked --no-fail-fast \
+            --test account_cleanup_discovery \
+            --test account_cleanup_inventory \
+            --test account_data_cli \
+            --test login_apply \
+            --test logout_cleanup \
+            --test logout_writer_fences \
+            --test push_session_signout \
+            --test session_index_expiry \
+            -- --ignored --test-threads=1
+          cargo test --locked --no-fail-fast \
+            --test integration_tests test_task3_ \
+            -- --ignored --test-threads=1
+
+      - name: Run disposable library test suites
+        working-directory: nest/catbird
+        run: |
+          cargo test --locked --no-fail-fast --lib -- --ignored --test-threads=1 \
+            handlers::atproto:: \
+            services::atproto_client:: \
+            services::oauth_upgrade:: \
+            services::redis_auth_store:: \
+            services::push::subscriptions:: \
+            services::chat_poll::
+
   validate-dockerfiles:
     name: Validate Dockerfile (${{ matrix.service }})
     needs: dockerfile-changes
@@ -244,7 +452,7 @@ jobs:
 
   ci-gate:
     name: nest CI gate
-    needs: [changes, static-checks, test, dockerfile-changes, validate-dockerfiles]
+    needs: [changes, static-checks, test, provenance-selftest, circle-appview-shuttle, catbird-disposable-stores, dockerfile-changes, validate-dockerfiles]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -254,11 +462,14 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          PROVENANCE_SELFTEST_RESULT: ${{ needs.provenance-selftest.result }}
+          CIRCLE_APPVIEW_SHUTTLE_RESULT: ${{ needs.circle-appview-shuttle.result }}
+          CATBIRD_DISPOSABLE_STORES_RESULT: ${{ needs.catbird-disposable-stores.result }}
           DOCKERFILE_CHANGES_RESULT: ${{ needs.dockerfile-changes.result }}
           DOCKERFILE_RESULT: ${{ needs.validate-dockerfiles.result }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
+          echo "changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} provenance-selftest=${PROVENANCE_SELFTEST_RESULT} circle-appview-shuttle=${CIRCLE_APPVIEW_SHUTTLE_RESULT} catbird-disposable-stores=${CATBIRD_DISPOSABLE_STORES_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "changes job did not succeed: $CHANGES_RESULT" >&2
             exit 1
@@ -269,6 +480,18 @@ jobs:
           fi
           if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then
             echo "test job did not succeed: $TEST_RESULT" >&2
+            exit 1
+          fi
+          if [ "$PROVENANCE_SELFTEST_RESULT" != "success" ]; then
+            echo "provenance-selftest job did not succeed: $PROVENANCE_SELFTEST_RESULT" >&2
+            exit 1
+          fi
+          if [ "$CIRCLE_APPVIEW_SHUTTLE_RESULT" != "success" ]; then
+            echo "circle-appview-shuttle job did not succeed: $CIRCLE_APPVIEW_SHUTTLE_RESULT" >&2
+            exit 1
+          fi
+          if [ "$CATBIRD_DISPOSABLE_STORES_RESULT" != "success" ]; then
+            echo "catbird-disposable-stores job did not succeed: $CATBIRD_DISPOSABLE_STORES_RESULT" >&2
             exit 1
           fi
           if [ "$DOCKERFILE_CHANGES_RESULT" != "success" ]; then
