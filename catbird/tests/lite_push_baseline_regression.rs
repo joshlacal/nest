@@ -57,14 +57,16 @@ impl ApnsSender for FakeApns {
             .and_then(VecDeque::pop_front)
             .unwrap_or(Outcome::Accepted);
         if matches!(outcome, Outcome::Rejected503) {
-            return Err(a2::Error::ResponseError(a2::Response {
-                error: Some(a2::ErrorBody {
-                    reason: a2::ErrorReason::ServiceUnavailable,
-                    timestamp: None,
-                }),
-                apns_id: None,
-                code: 503,
-            })
+            return Err(catbird::services::push::apns::ApnsError::ResponseError(
+                catbird::services::push::apns::ApnsResponse {
+                    error: Some(catbird::services::push::apns::ApnsErrorBody {
+                        reason: catbird::services::push::apns::ApnsErrorReason::ServiceUnavailable,
+                        timestamp: None,
+                    }),
+                    apns_id: None,
+                    code: 503,
+                },
+            )
             .into());
         }
         *self

@@ -1,9 +1,8 @@
 //! The gateway's reqwest clients must offer the X25519MLKEM768 hybrid key
 //! exchange first and send its key share in the first ClientHello, so that
 //! recorded traffic to an upstream that supports the group cannot be decrypted
-//! later by breaking the classical exchange alone. APNs (a2, rustls 0.22) and
-//! the Postgres connection (sqlx with ring) are separate TLS stacks and are not
-//! covered here.
+//! later by breaking the classical exchange alone. The Postgres connection
+//! (sqlx with ring) is a separate TLS stack and is not covered here.
 //!
 //! This depends on rustls's `prefer-post-quantum` feature (see `rustls-pq` in
 //! Cargo.toml). The tests read what the production client builders put on the
@@ -185,6 +184,13 @@ async fn hardened_http_client_sends_hybrid_key_share_first() {
 #[tokio::test]
 async fn hardened_raw_http_client_sends_hybrid_key_share_first() {
     let client = catbird::services::build_hardened_raw_http_client().expect("hardened raw client");
+    assert_leads_with_hybrid(&capture_client_hello_groups(client).await);
+}
+
+#[tokio::test]
+async fn apns_http_client_sends_hybrid_key_share_first() {
+    let client =
+        catbird::services::push::apns::build_apns_http_client().expect("APNs HTTP/2 client");
     assert_leads_with_hybrid(&capture_client_hello_groups(client).await);
 }
 
