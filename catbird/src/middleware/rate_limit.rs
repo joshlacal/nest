@@ -15,7 +15,7 @@ use axum::{
 use dashmap::DashMap;
 use serde_json::json;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -54,9 +54,46 @@ struct RateLimitEntry {
     window: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowClass {
+    Auth,
+    Deliver,
+    Session,
+    Ip,
+    Other,
+}
+
+impl OverflowClass {
+    const COUNT: usize = 5;
+
+    fn from_key(key: &str) -> Self {
+        if key.starts_with("auth:") {
+            Self::Auth
+        } else if key.starts_with("deliver:") {
+            Self::Deliver
+        } else if key.starts_with("session:") {
+            Self::Session
+        } else if key.starts_with("ip:") {
+            Self::Ip
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Auth => 0,
+            Self::Deliver => 1,
+            Self::Session => 2,
+            Self::Ip => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct OverflowState {
-    entry: Option<RateLimitEntry>,
+    entries: [Option<RateLimitEntry>; OverflowClass::COUNT],
     last_prune: Option<Instant>,
 }
 
@@ -157,7 +194,8 @@ impl RateLimiter {
                     .retain(|_, entry| now.duration_since(entry.window_start) < entry.window);
             }
             if self.entries.len() >= self.max_entries {
-                let entry = state.entry.get_or_insert(RateLimitEntry {
+                let class = OverflowClass::from_key(key);
+                let entry = state.entries[class.index()].get_or_insert(RateLimitEntry {
                     count: 0,
                     window_start: now,
                     window: config.window,
@@ -188,11 +226,13 @@ impl RateLimiter {
             .overflow
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.entry.as_ref().is_some_and(|e| {
-            let age = now.duration_since(e.window_start);
-            age >= max_age || age >= e.window
-        }) {
-            state.entry = None;
+        for slot in &mut state.entries {
+            if slot.as_ref().is_some_and(|e| {
+                let age = now.duration_since(e.window_start);
+                age >= max_age || age >= e.window
+            }) {
+                *slot = None;
+            }
         }
     }
 }
@@ -491,6 +531,25 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[ipnet::IpNet]) 
     Some(peer)
 }
 
+/// Format the address portion of a rate-limit key.
+///
+/// IPv6 addresses are normalized to their `/64` prefix so a single network cannot
+/// consume many entries in the bounded limiter map. IPv4 addresses and IPv4-mapped
+/// IPv6 addresses (`::ffff:a.b.c.d`) retain their exact IPv4 address.
+fn rate_limit_ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let [a, b, c, d, _, _, _, _] = v6.segments();
+            let prefix = Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0);
+            format!("{prefix}/64")
+        }
+    }
+}
+
 /// Extract session fingerprint from request for rate limiting.
 /// Hashes the raw token to prevent logging or exposing replayable credentials.
 pub fn extract_session_for_rate_limit(req: &Request<Body>) -> Option<String> {
@@ -545,7 +604,7 @@ pub async fn session_rate_limit(
         None => {
             // No session - use IP as fallback
             match extract_client_ip(&req, &rate_limit.trusted_proxies) {
-                Some(ip) => format!("ip:{}", ip),
+                Some(ip) => format!("ip:{}", rate_limit_ip_key(ip)),
                 None => "unknown".to_string(),
             }
         }
@@ -576,7 +635,7 @@ pub async fn ip_rate_limit(
     next: Next,
 ) -> Response {
     let key = match extract_client_ip(&req, &rate_limit.trusted_proxies) {
-        Some(ip) => format!("auth:{}", ip),
+        Some(ip) => format!("auth:{}", rate_limit_ip_key(ip)),
         None => "auth:unknown".to_string(),
     };
 
@@ -623,7 +682,7 @@ pub async fn push_deliver_ip_rate_limit(
     next: Next,
 ) -> Response {
     let key = match extract_client_ip(&req, &rate_limit.trusted_proxies) {
-        Some(ip) => format!("deliver:{}", ip),
+        Some(ip) => format!("deliver:{}", rate_limit_ip_key(ip)),
         None => "deliver:unknown".to_string(),
     };
 
@@ -953,6 +1012,86 @@ mod tests {
         assert_eq!(allowed, max_entries + overflow_budget as usize);
     }
 
+    #[tokio::test]
+    async fn test_rate_limiter_overflow_isolates_key_classes() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let auth_config = RateLimitConfig {
+            max_requests: 20,
+            window: Duration::from_secs(60),
+        };
+
+        // Fill the limiter to capacity
+        assert!(limiter
+            .check("deliver:seed-1", &PUSH_DELIVER_IP_LIMIT)
+            .await
+            .is_ok());
+        assert!(limiter
+            .check("deliver:seed-2", &PUSH_DELIVER_IP_LIMIT)
+            .await
+            .is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Send more than 20 overflow `deliver:` requests; they must use the `deliver:` overflow slot
+        for i in 0..25 {
+            let res = limiter
+                .check(&format!("deliver:overflow-{i}"), &PUSH_DELIVER_IP_LIMIT)
+                .await;
+            assert!(
+                res.is_ok(),
+                "overflow deliver request {i} should be allowed"
+            );
+        }
+        assert_eq!(limiter.len(), 2);
+
+        // A new `auth:` key must still be allowed in its own overflow slot
+        assert_eq!(
+            limiter.check("auth:new-client", &auth_config).await,
+            Ok(auth_config.max_requests - 1)
+        );
+        assert_eq!(limiter.len(), 2);
+
+        // Exhausting `session:` overflow must not affect `ip:` overflow either
+        let small = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("session:overflow-1", &small).await.is_ok());
+        assert!(limiter.check("session:overflow-2", &small).await.is_err());
+        assert!(limiter.check("ip:overflow-1", &small).await.is_ok());
+        assert!(limiter.check("ip:overflow-2", &small).await.is_err());
+    }
+
+    #[test]
+    fn test_rate_limit_ip_key_ipv4() {
+        let ip1: IpAddr = "203.0.113.195".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.196".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(ip1), "203.0.113.195");
+        assert_eq!(rate_limit_ip_key(ip2), "203.0.113.196");
+        assert_ne!(rate_limit_ip_key(ip1), rate_limit_ip_key(ip2));
+    }
+
+    #[test]
+    fn test_rate_limit_ip_key_ipv4_mapped_ipv6() {
+        let mapped1: IpAddr = "::ffff:203.0.113.195".parse().unwrap();
+        let mapped2: IpAddr = "::ffff:203.0.113.196".parse().unwrap();
+        let native_v4: IpAddr = "203.0.113.195".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(mapped1), "203.0.113.195");
+        assert_eq!(rate_limit_ip_key(mapped1), rate_limit_ip_key(native_v4));
+        assert_eq!(rate_limit_ip_key(mapped2), "203.0.113.196");
+        assert_ne!(rate_limit_ip_key(mapped1), rate_limit_ip_key(mapped2));
+    }
+
+    #[test]
+    fn test_rate_limit_ip_key_ipv6_uses_64_prefix() {
+        let host_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let host_b: IpAddr = "2001:db8:abcd:1234:5678:9abc:def0:1234".parse().unwrap();
+        let other_net: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(host_a), "2001:db8:abcd:1234::/64");
+        assert_eq!(rate_limit_ip_key(host_a), rate_limit_ip_key(host_b));
+        assert_eq!(rate_limit_ip_key(other_net), "2001:db8:abcd:1235::/64");
+        assert_ne!(rate_limit_ip_key(host_a), rate_limit_ip_key(other_net));
+    }
+
     #[test]
     fn test_extract_client_ip_missing_connect_info_returns_none() {
         let req = Request::builder()
@@ -1052,6 +1191,85 @@ mod tests {
             // Another address still has its own budget.
             let resp = post_from(&app, "/xrpc/blue.catbird.push.deliver", "198.51.100.9:443").await;
             assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn ipv6_hosts_in_same_64_share_a_single_entry_across_middlewares() {
+            let state = Arc::new(RateLimitState::default());
+            let app = Router::new()
+                .route(
+                    "/auth/login",
+                    post(|| async { "login" })
+                        .layer(from_fn_with_state(state.clone(), ip_rate_limit)),
+                )
+                .route(
+                    "/xrpc/blue.catbird.push.deliver",
+                    post(|| async { "wake" }).layer(from_fn_with_state(
+                        state.clone(),
+                        push_deliver_ip_rate_limit,
+                    )),
+                )
+                .route(
+                    "/xrpc/app.bsky.actor.getProfile",
+                    post(|| async { "xrpc" })
+                        .layer(from_fn_with_state(state.clone(), session_rate_limit)),
+                );
+
+            let v6_a = "[2001:db8:1:2::1]:443";
+            let v6_b = "[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:443";
+
+            // Two IPv6 addresses in the same /64 collapse to one entry per middleware class
+            assert_eq!(
+                post_from(&app, "/auth/login", v6_a).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/auth/login", v6_b).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/xrpc/blue.catbird.push.deliver", v6_a)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/xrpc/blue.catbird.push.deliver", v6_b)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.ip_limiter.len(), 2);
+
+            // Unauthenticated session_rate_limit fallback also collapses to one /64 entry
+            assert_eq!(
+                post_from(&app, "/xrpc/app.bsky.actor.getProfile", v6_a)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/xrpc/app.bsky.actor.getProfile", v6_b)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.session_limiter.len(), 1);
+
+            // Distinct IPv4-mapped IPv6 addresses keep separate entries
+            assert_eq!(
+                post_from(&app, "/auth/login", "[::ffff:203.0.113.1]:443")
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/auth/login", "[::ffff:203.0.113.2]:443")
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.ip_limiter.len(), 4);
         }
     }
 }
