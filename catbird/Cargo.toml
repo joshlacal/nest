@@ -20,9 +20,10 @@ tokio = { version = "1", features = ["full"] }
 # HTTP Client
 reqwest = { version = "0.13", features = ["rustls", "json", "cookies", "multipart", "stream", "brotli", "gzip", "deflate"] }
 # Lead the gateway's reqwest TLS 1.3 handshakes (PDS, PLC, AppView, FCM and the
-# Petrel clients) with the X25519MLKEM768 hybrid key share. Not covered: APNs
-# (a2 is on rustls 0.22, which has no ML-KEM) and the Postgres connection (sqlx
-# uses ring). reqwest's rustls backend uses aws-lc-rs's default key-exchange groups,
+# Petrel clients) and Postgres connection (sqlx aws-lc-rs) with the
+# X25519MLKEM768 hybrid key share. Not covered: APNs (a2 is on rustls 0.22,
+# which has no ML-KEM; APNs payloads are wrapped in AES-256-GCM SealedWake v2).
+# reqwest's rustls backend uses aws-lc-rs's default key-exchange groups,
 # and rustls only puts the hybrid group first (and sends its key share) when
 # `prefer-post-quantum` is on; without it the group is advertised last and a
 # server that also supports X25519 settles on the classical exchange. This
@@ -58,7 +59,7 @@ multibase = "0.9"
 
 # Session Storage
 redis = { version = "0.25", features = ["tokio-comp", "connection-manager"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "time", "chrono", "uuid", "json"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "time", "chrono", "uuid", "json"] }
 
 # Configuration
 dotenvy = "0.15"
