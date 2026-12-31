@@ -25,12 +25,12 @@ pub struct IpPolicy {
 }
 
 impl IpPolicy {
-    /// Existing `catbird` IP policy: blocks all of `192.0.0.0/24`, Teredo
-    /// `2001::/32`, and Benchmarking `2001:2::/48`, plus shared IPv6
+    /// Existing `catbird` IP policy: permits IANA globally-reachable
+    /// exceptions inside `192.0.0.0/24` and `2001::/23`, plus shared IPv6
     /// transitional guards (`::/96` and SIIT `::ffff:0:0:0/96`).
     pub const CATBIRD: Self = Self {
-        allow_iana_192_0_0_exceptions: false,
-        block_iana_2001_23_with_exceptions: false,
+        allow_iana_192_0_0_exceptions: true,
+        block_iana_2001_23_with_exceptions: true,
     };
 
     /// Existing `circle-appview` IP policy: permits IANA globally-reachable
@@ -303,29 +303,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipv4_policy_preserves_catbird_and_circle_appview_differences() {
-        // Circle AppView permits IANA exceptions 192.0.0.9 and 192.0.0.10.
-        assert!(!is_private_ipv4_with_policy(
-            &"192.0.0.9".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv4_with_policy(
-            &"192.0.0.10".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(is_private_ipv4_with_policy(
-            &"192.0.0.1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
+    fn ipv4_policy_preserves_iana_exceptions_and_strict_option() {
+        let strict_policy = IpPolicy {
+            allow_iana_192_0_0_exceptions: false,
+            block_iana_2001_23_with_exceptions: false,
+        };
 
-        // Catbird blocks all of 192.0.0.0/24.
+        // Both Catbird and Circle AppView permit IANA exceptions 192.0.0.9 and 192.0.0.10.
+        for policy in [IpPolicy::CATBIRD, IpPolicy::CIRCLE_APPVIEW] {
+            assert!(!is_private_ipv4_with_policy(
+                &"192.0.0.9".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv4_with_policy(
+                &"192.0.0.10".parse().unwrap(),
+                policy
+            ));
+            assert!(is_private_ipv4_with_policy(
+                &"192.0.0.1".parse().unwrap(),
+                policy
+            ));
+        }
+
+        // Strict policy blocks all of 192.0.0.0/24.
         assert!(is_private_ipv4_with_policy(
             &"192.0.0.9".parse().unwrap(),
-            IpPolicy::CATBIRD
+            strict_policy
         ));
         assert!(is_private_ipv4_with_policy(
             &"192.0.0.10".parse().unwrap(),
-            IpPolicy::CATBIRD
+            strict_policy
         ));
 
         for policy in [IpPolicy::CATBIRD, IpPolicy::CIRCLE_APPVIEW] {
@@ -427,56 +434,62 @@ mod tests {
             ));
         }
 
-        // Circle AppView blocks non-global 2001::/23 except the 7 named IANA ranges.
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:1::1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:1::2".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:1::3".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:3::1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:4:112::1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:20::1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(!is_private_ipv6_with_policy(
-            &"2001:30::1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(is_private_ipv6_with_policy(
-            &"2001:2:1::".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
-        assert!(is_private_ipv6_with_policy(
-            &"2001:10::1".parse().unwrap(),
-            IpPolicy::CIRCLE_APPVIEW
-        ));
+        // Both Catbird and Circle AppView block non-global 2001::/23 except the 7 named IANA ranges.
+        for policy in [IpPolicy::CATBIRD, IpPolicy::CIRCLE_APPVIEW] {
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:1::1".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:1::2".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:1::3".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:3::1".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:4:112::1".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:20::1".parse().unwrap(),
+                policy
+            ));
+            assert!(!is_private_ipv6_with_policy(
+                &"2001:30::1".parse().unwrap(),
+                policy
+            ));
+            assert!(is_private_ipv6_with_policy(
+                &"2001:2:1::".parse().unwrap(),
+                policy
+            ));
+            assert!(is_private_ipv6_with_policy(
+                &"2001:10::1".parse().unwrap(),
+                policy
+            ));
+        }
 
-        // Catbird preserves its existing 2001:2::/48 boundary behavior outside Teredo.
+        // Legacy 2001:2::/48-only option still works when block_iana_2001_23_with_exceptions is false.
+        let legacy_2001_policy = IpPolicy {
+            allow_iana_192_0_0_exceptions: false,
+            block_iana_2001_23_with_exceptions: false,
+        };
         assert!(!is_private_ipv6_with_policy(
             &"2001:2:1::".parse().unwrap(),
-            IpPolicy::CATBIRD
+            legacy_2001_policy
         ));
         assert!(!is_private_ipv6_with_policy(
             &"2001:1:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
-            IpPolicy::CATBIRD
+            legacy_2001_policy
         ));
         assert!(!is_private_ipv6_with_policy(
             &"2001:3::".parse().unwrap(),
-            IpPolicy::CATBIRD
+            legacy_2001_policy
         ));
     }
 

@@ -14,6 +14,15 @@
 
 ## Build, Lint & Test
 
+Run the single Jujutsu-compatible pre-push check script before `jj git push` (runs `gitleaks` on local changes, sibling provenance, `cargo fmt`, and `cargo clippy --locked`):
+
+```bash
+./scripts/check.sh            # checks both catbird and circle-appview
+./scripts/check.sh catbird    # or target a single service
+```
+
+Individual commands:
+
 ```bash
 # Static checks enforced by CI (no database, Redis, or sibling checkouts required)
 find catbird circle-appview -path '*/target' -prune -o -type f -name '*.rs' -print0 | sort -z | xargs -0 rustfmt --edition 2021 --check
