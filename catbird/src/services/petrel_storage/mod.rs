@@ -38,6 +38,8 @@ struct SessionBinding {
     erasure: String,
 }
 
+type BeforeMirrorWriteHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct RedisSessionSecrets {
     conn: ConnectionManager,
@@ -47,6 +49,7 @@ pub struct RedisSessionSecrets {
     ttl: u64,
     erasure_prefix: String,
     binding: Option<SessionBinding>,
+    before_mirror_write: Option<BeforeMirrorWriteHook>,
 }
 
 /// Why a session could not be loaded for use.
@@ -166,9 +169,11 @@ if #KEYS == 4 then
   if redis.call('EXISTS',KEYS[3],KEYS[4]) ~= 0 then return -1 end
   local old = redis.call('GET',KEYS[2])
   if not old or old ~= redis.call('HGET',KEYS[1],'nest.mirror') then return -1 end
-  if ARGV[6] ~= '' and old ~= ARGV[6] then return 0 end
+  if ARGV[2] ~= '*' and (redis.call('HGET',KEYS[1],ARGV[1]) or '') ~= ARGV[2] then return 0 end
+  if ARGV[6] ~= '' and old ~= ARGV[6] then return 2 end
+elseif ARGV[2] ~= '*' and (redis.call('HGET',KEYS[1],ARGV[1]) or '') ~= ARGV[2] then
+  return 0
 end
-if ARGV[2] ~= '*' and (redis.call('HGET',KEYS[1],ARGV[1]) or '') ~= ARGV[2] then return 0 end
 if ARGV[3] == '' then
   redis.call('HDEL',KEYS[1],ARGV[1])
 else
@@ -258,7 +263,17 @@ impl RedisSessionSecrets {
                 retired: store.retired_key(session_id),
                 erasure: store.account_erasure_key(did.as_str()),
             }),
+            before_mirror_write: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_before_mirror_write_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        self.before_mirror_write = Some(Arc::new(hook));
+        self
     }
 
     pub fn flow_store(store: &RedisAuthStore, route: &str) -> Result<SessionStore, StoreError> {
@@ -274,6 +289,7 @@ impl RedisSessionSecrets {
             ttl: 600,
             erasure_prefix: format!("{}account_erasure:", store.key_prefix()),
             binding: None,
+            before_mirror_write: None,
         };
         backend.typed()
     }
@@ -499,52 +515,8 @@ impl RedisSessionSecrets {
             .ok_or_else(|| StoreError::Unavailable("session was retired".into()))?;
         let (json, _, _) = open_v2_with_metadata(&self.key, &current, "session", &b.mirror)
             .map_err(|_| corrupt("invalid v2 mirror"))?;
-        let mut value: Value =
-            serde_json::from_str(&json).map_err(|_| corrupt("invalid v2 session JSON"))?;
-        let old: LegacySessionV2 =
-            serde_json::from_value(value.clone()).map_err(|_| corrupt("invalid v2 grant"))?;
-        let (bound, _) = old.to_petrel(record.session.created_at)?;
-        if old.session_id != b.id
-            || old.account_did != b.did
-            || bound.dpop_jkt != record.dpop_jkt
-            || bound.account.pds != record.account.pds
-            || bound.account.expected_issuer != record.account.expected_issuer
-        {
-            return Err(corrupt(
-                "replacement changed session authority or DPoP binding",
-            ));
-        }
-        if bound.session.member().is_some() && bound.session.member() != record.session.member() {
-            return Err(corrupt("replacement changed session member binding"));
-        }
-        if let Some(member) = record.session.member() {
-            if Did::parse(member).is_err() {
-                return Err(corrupt("replacement session has invalid member DID"));
-            }
-            value["member"] = Value::from(member);
-        }
-        value["access_token"] = Value::from(record.session.access_token());
-        value["refresh_token"] = Value::from(record.session.refresh_token());
-        value["expires_at"] = Value::from(expiry(&record)?.as_str());
-        value["scope"] = Value::from(record.session.scope());
-        value["scopes"] = Value::from(record.session.scope());
-        if bound.session.scope() != record.session.scope() {
-            value
-                .as_object_mut()
-                .ok_or_else(|| corrupt("invalid session object"))?
-                .remove("resolved_scopes");
-        }
-        if let Some(metadata) = record.account.authorization_server {
-            if let Some(token) = metadata.token_endpoint {
-                value["authserver_token_endpoint"] = token.into();
-            }
-            if let Some(revoke) = metadata.revocation_endpoint {
-                value["authserver_revocation_endpoint"] = revoke.into();
-            } else if let Some(obj) = value.as_object_mut() {
-                obj.remove("authserver_revocation_endpoint");
-            }
-        }
-        Ok((self.seal_mirror(b, &value.to_string())?, current))
+        let updated = apply_mirror_update(&json, b, &record)?;
+        Ok((self.seal_mirror(b, &updated)?, current))
     }
 
     async fn change(
@@ -557,50 +529,65 @@ impl RedisSessionSecrets {
             .map(|data| self.sealed(field, data))
             .transpose()?
             .unwrap_or_default();
-        let mut mirror = (String::new(), String::new());
-        if let Some(b) = &self.binding {
-            if field == format!("session.{}", b.did) {
-                mirror = match new {
-                    Some(data) => self.mirror_update(b, data).await?,
-                    None => ("delete".into(), String::new()),
-                };
-            }
-        }
+        let mirror_binding = self
+            .binding
+            .as_ref()
+            .filter(|b| field == format!("session.{}", b.did));
         // A completed temporary authorization flow also belongs in account erasure.
         let owner = new
             .and_then(|_| field.strip_prefix("session."))
             .filter(|suffix| self.binding.is_none() && suffix.starts_with("did:"));
-        let mut op = self.fields(&WRITE_FIELD_SCRIPT);
-        if let Some(did) = owner {
-            op.key(format!("{}{did}", self.erasure_prefix));
+        let sealed_owner = owner
+            .map(|did| self.sealed("nest.owner", did.as_bytes()))
+            .transpose()?
+            .unwrap_or_default();
+
+        // Retry a small fixed number of times when only the v2 mirror changed
+        // (e.g. a concurrent `update_session_handle`) while the field itself
+        // still matches `expected`.
+        const MAX_MIRROR_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_MIRROR_ATTEMPTS {
+            let mirror = match (mirror_binding, new) {
+                (Some(b), Some(data)) => self.mirror_update(b, data).await?,
+                (Some(_), None) => ("delete".into(), String::new()),
+                (None, _) => (String::new(), String::new()),
+            };
+            let mirrored = new.is_some() && !mirror.0.is_empty();
+            if mirrored {
+                if let Some(hook) = &self.before_mirror_write {
+                    hook().await;
+                }
+            }
+            let mut op = self.fields(&WRITE_FIELD_SCRIPT);
+            if let Some(did) = owner {
+                op.key(format!("{}{did}", self.erasure_prefix));
+            }
+            let result: i64 = op
+                .arg(field)
+                .arg(expected.unwrap_or("*"))
+                .arg(&encrypted)
+                .arg(self.ttl)
+                .arg(&mirror.0)
+                .arg(&mirror.1)
+                .arg(&sealed_owner)
+                .invoke_async(&mut self.conn.clone())
+                .await
+                .map_err(unavailable)?;
+            if result == 1 && mirrored {
+                PETREL_MIRROR_WRITES.inc();
+            }
+            match result {
+                1 => return Ok(true),
+                0 => return Ok(false),
+                2 => continue,
+                _ => {
+                    return Err(StoreError::Unavailable(
+                        "session retired or replaced".into(),
+                    ))
+                }
+            }
         }
-        let mirrored = new.is_some() && !mirror.0.is_empty();
-        let result: i64 = op
-            .arg(field)
-            .arg(expected.unwrap_or("*"))
-            .arg(encrypted)
-            .arg(self.ttl)
-            .arg(mirror.0)
-            .arg(mirror.1)
-            .arg(
-                owner
-                    .map(|did| self.sealed("nest.owner", did.as_bytes()))
-                    .transpose()?
-                    .unwrap_or_default(),
-            )
-            .invoke_async(&mut self.conn.clone())
-            .await
-            .map_err(unavailable)?;
-        if result == 1 && mirrored {
-            PETREL_MIRROR_WRITES.inc();
-        }
-        match result {
-            1 => Ok(true),
-            0 => Ok(false),
-            _ => Err(StoreError::Unavailable(
-                "session retired or replaced".into(),
-            )),
-        }
+        Err(StoreError::Unavailable("session mirror changed".into()))
     }
 }
 
@@ -714,5 +701,179 @@ impl SecretStore for RedisSessionSecrets {
             }
             Ok(())
         })
+    }
+}
+
+fn apply_mirror_update(
+    current_json: &str,
+    b: &SessionBinding,
+    record: &SessionRecord,
+) -> Result<String, StoreError> {
+    let mut value: Value =
+        serde_json::from_str(current_json).map_err(|_| corrupt("invalid v2 session JSON"))?;
+    let old: LegacySessionV2 =
+        serde_json::from_value(value.clone()).map_err(|_| corrupt("invalid v2 grant"))?;
+    let (bound, _) = old.to_petrel(record.session.created_at)?;
+    if old.session_id != b.id
+        || old.account_did != b.did
+        || bound.dpop_jkt != record.dpop_jkt
+        || bound.account.pds != record.account.pds
+        || bound.account.expected_issuer != record.account.expected_issuer
+    {
+        return Err(corrupt(
+            "replacement changed session authority or DPoP binding",
+        ));
+    }
+    if bound.session.member().is_some() && bound.session.member() != record.session.member() {
+        return Err(corrupt("replacement changed session member binding"));
+    }
+    if let Some(member) = record.session.member() {
+        if Did::parse(member).is_err() {
+            return Err(corrupt("replacement session has invalid member DID"));
+        }
+        value["member"] = Value::from(member);
+    }
+    value["access_token"] = Value::from(record.session.access_token());
+    value["refresh_token"] = Value::from(record.session.refresh_token());
+    value["expires_at"] = Value::from(expiry(record)?.as_str());
+    value["scope"] = Value::from(record.session.scope());
+    value["scopes"] = Value::from(record.session.scope());
+    if bound.session.scope() != record.session.scope() {
+        value
+            .as_object_mut()
+            .ok_or_else(|| corrupt("invalid session object"))?
+            .remove("resolved_scopes");
+    }
+    if let Some(handle) = &record.account.handle {
+        let trimmed = handle.as_str().trim();
+        if !trimmed.is_empty() && trimmed != b.did.as_str() {
+            value["handle"] = Value::from(trimmed);
+        }
+    }
+    if let Some(metadata) = &record.account.authorization_server {
+        if let Some(token) = &metadata.token_endpoint {
+            value["authserver_token_endpoint"] = Value::from(token.as_str());
+        }
+        if let Some(revoke) = &metadata.revocation_endpoint {
+            value["authserver_revocation_endpoint"] = Value::from(revoke.as_str());
+        } else if let Some(obj) = value.as_object_mut() {
+            obj.remove("authserver_revocation_endpoint");
+        }
+    }
+    Ok(value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+    use petrel::crypto::{base64url, DpopSigner, SoftwareDpopSigner};
+    use petrel::oauth::{Account, AuthorizationServerMetadata};
+    use petrel_core::Handle;
+    use serde_json::json;
+
+    #[test]
+    fn from_petrel_captures_handle_and_created_at() {
+        let did = Did::parse("did:plc:abcdefghijklmnopqrstuvwxyz").unwrap();
+        let scalar = [17u8; 32];
+        let public = SoftwareDpopSigner::from_bytes(&scalar)
+            .unwrap()
+            .public_jwk();
+        let jkt = public.thumbprint().unwrap();
+        let created_at_secs = 1_735_000_123u64;
+        let session = serde_json::from_value(json!({
+            "did": did,
+            "access_token": "tok-access-1",
+            "refresh_token": "tok-refresh-1",
+            "created_at": created_at_secs,
+            "expires_in": 3600,
+            "scope": "atproto transition:generic",
+        }))
+        .unwrap();
+        let metadata: AuthorizationServerMetadata = serde_json::from_value(json!({
+            "issuer": "https://auth.example",
+            "token_endpoint": "https://auth.example/oauth/token",
+        }))
+        .unwrap();
+        let record = SessionRecord {
+            account: Account {
+                did: did.clone(),
+                handle: Some(Handle::parse("alice.bsky.social").unwrap()),
+                pds: "https://pds.example".into(),
+                expected_issuer: Some("https://auth.example".into()),
+                authorization_server: Some(metadata),
+            },
+            session,
+            dpop_key_id: format!("nest-{jkt}"),
+            dpop_jkt: jkt,
+        };
+
+        let legacy = LegacySessionV2::from_petrel(&record, &scalar, "sess-123").unwrap();
+        assert_eq!(legacy.handle.as_deref(), Some("alice.bsky.social"));
+        assert_eq!(
+            legacy.created_at,
+            Some(DateTime::from_timestamp(created_at_secs as i64, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn mirror_update_preserves_handle_and_created_at_across_token_refresh() {
+        let did = Did::parse("did:plc:abcdefghijklmnopqrstuvwxyz").unwrap();
+        let scalar = [29u8; 32];
+        let key = SoftwareDpopSigner::from_bytes(&scalar)
+            .unwrap()
+            .public_jwk();
+        let created_at = DateTime::from_timestamp(1_735_000_000, 0).unwrap();
+        let original_json = json!({
+            "account_did": did.as_str(),
+            "session_id": "sess-refresh-1",
+            "host_url": "https://pds.example",
+            "authserver_url": "https://auth.example/",
+            "authserver_token_endpoint": "https://auth.example/token",
+            "scopes": "atproto transition:generic",
+            "scope": "atproto transition:generic",
+            "dpop_key": {"kty": "EC", "crv": "P-256", "x": key.x, "y": key.y, "d": base64url(&scalar)},
+            "dpop_authserver_nonce": "as-nonce",
+            "dpop_host_nonce": "rs-nonce",
+            "iss": "https://auth.example",
+            "sub": did.as_str(),
+            "aud": "https://pds.example",
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "token_type": "DPoP",
+            "expires_at": null,
+            "handle": "alice.bsky.social",
+            "created_at": created_at,
+            "oauth_profile": "catbird",
+        })
+        .to_string();
+
+        let old: LegacySessionV2 = serde_json::from_str(&original_json).unwrap();
+        let (mut refreshed_record, _) = old.to_petrel(1_735_003_600).unwrap();
+        let mut rec_val = serde_json::to_value(&refreshed_record).unwrap();
+        rec_val["session"]["access_token"] = "new-access".into();
+        rec_val["session"]["refresh_token"] = "new-refresh".into();
+        rec_val["session"]["expires_in"] = 1800.into();
+        refreshed_record = serde_json::from_value(rec_val).unwrap();
+
+        let binding = SessionBinding {
+            did: did.clone(),
+            id: "sess-refresh-1".into(),
+            mirror: "catbird:v2:session:mirror".into(),
+            retired: "catbird:v2:session:retired".into(),
+            erasure: "catbird:v2:session:erasure".into(),
+        };
+
+        let updated_json =
+            apply_mirror_update(&original_json, &binding, &refreshed_record).unwrap();
+        let updated: LegacySessionV2 = serde_json::from_str(&updated_json).unwrap();
+
+        assert_eq!(updated.token_set.access_token, "new-access");
+        assert_eq!(
+            updated.token_set.refresh_token.as_deref(),
+            Some("new-refresh")
+        );
+        assert_eq!(updated.handle.as_deref(), Some("alice.bsky.social"));
+        assert_eq!(updated.created_at, Some(created_at));
     }
 }

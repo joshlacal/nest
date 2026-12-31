@@ -99,5 +99,7 @@ pub fn grant(did: &str, bearer: &str, pds_url: &str) -> ClientSessionData {
         },
         resolved_scopes: None,
         requested_scopes: None,
+        handle: None,
+        created_at: None,
     }
 }

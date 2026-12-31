@@ -367,6 +367,8 @@ async fn par_requests_exact_partridge_space_scopes_and_old_scope_sessions_must_u
         },
         resolved_scopes: None,
         requested_scopes: None,
+        handle: None,
+        created_at: None,
     };
     let browser_nonce = "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8S9T0U1V";
 

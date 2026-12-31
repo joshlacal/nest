@@ -1105,7 +1105,7 @@ async fn process_oauth_callback(
     let did = session_data.account_did.as_str().to_string();
     let session_id = session_data.session_id.to_string();
     let pds_url = session_data.host_url.to_string();
-    drop(session_data);
+    let mut session_data = session_data;
 
     let push_registry = state.push_registry();
 
@@ -1127,6 +1127,23 @@ async fn process_oauth_callback(
         // 2. Resolve handle from DID using validated base and state.http_client
         let handle = resolve_handle_for_did(&state.http_client, &did, &pds_url).await;
         tracing::info!(did = %did, handle = %handle, "Resolved handle for DID");
+        if let Some(valid_handle) = parse_storable_handle(&handle) {
+            if session_data.handle.as_deref() != Some(valid_handle.as_str()) {
+                session_data.handle = Some(valid_handle);
+                if let Err(e) = oauth_client
+                    .store
+                    .upsert_session(session_data.clone())
+                    .await
+                {
+                    tracing::warn!(
+                        did = %did,
+                        error = %e,
+                        "Failed to persist resolved handle on OAuth session; continuing with login"
+                    );
+                }
+            }
+        }
+        drop(session_data);
 
         // 3. Complete mode-specific seal/exchange Redis operations and redirect builds BEFORE push activation
         let (cookie_jar_out, app_redirect) = if is_exchange_mode {
@@ -1496,6 +1513,16 @@ async fn cleanup_new_session(
     }
 }
 
+/// Parse a handle returned by a PDS or client and reject unparseable strings
+/// as well as the ATProto `handle.invalid` sentinel before persisting.
+fn parse_storable_handle(raw: &str) -> Option<String> {
+    let parsed = petrel_core::Handle::parse(raw.trim()).ok()?;
+    if parsed.is_invalid_sentinel() {
+        return None;
+    }
+    Some(parsed.as_str().to_owned())
+}
+
 async fn resolve_handle_for_did(http_client: &reqwest::Client, did: &str, pds_url: &str) -> String {
     if crate::services::validate_pds_url(pds_url).is_err() {
         return did.to_string();
@@ -1525,7 +1552,7 @@ async fn resolve_handle_for_did(http_client: &reqwest::Client, did: &str, pds_ur
                 Ok(json) => json
                     .get("handle")
                     .and_then(|h| h.as_str())
-                    .map(|s| s.to_string())
+                    .and_then(parse_storable_handle)
                     .unwrap_or_else(|| did.to_string()),
                 Err(_) => did.to_string(),
             }
@@ -1705,15 +1732,48 @@ pub async fn logout(
     ))
 }
 
-/// Get current session info
-pub async fn get_session(Extension(session): Extension<CatbirdSession>) -> Json<SessionInfo> {
-    Json(SessionInfo {
+async fn build_session_info(
+    http_client: &reqwest::Client,
+    auth_store: Option<&crate::services::RedisAuthStore>,
+    session: CatbirdSession,
+) -> SessionInfo {
+    let handle = if session.handle == session.did {
+        let resolved = resolve_handle_for_did(http_client, &session.did, &session.pds_url).await;
+        if let Some(valid_handle) = parse_storable_handle(&resolved) {
+            if let Some(store) = auth_store {
+                if let Err(err) = store
+                    .update_session_handle(&session.did, &session.id.to_string(), &valid_handle)
+                    .await
+                {
+                    tracing::warn!(
+                        did = %session.did,
+                        error = %err,
+                        "Failed to backfill resolved handle on legacy session"
+                    );
+                }
+            }
+            valid_handle
+        } else {
+            session.did.clone()
+        }
+    } else {
+        session.handle
+    };
+    SessionInfo {
         did: session.did,
-        handle: session.handle,
+        handle,
         created_at: session.created_at,
         granted_scopes: session.granted_scopes,
         member: session.member,
-    })
+    }
+}
+
+/// Get current session info
+pub async fn get_session(
+    State(state): State<Arc<AppState>>,
+    Extension(session): Extension<CatbirdSession>,
+) -> Json<SessionInfo> {
+    Json(build_session_info(&state.http_client, state.auth_store.as_deref(), session).await)
 }
 
 /// Consume an exchange code and return the session ID (ADR-014 confidential gateway exchange)
@@ -2397,6 +2457,7 @@ fn is_non_canonical_policy_nsid(lexicon: &str) -> bool {
         .iter()
         .chain(std::iter::once(&SERVICE_AUTH_NSID))
         .chain(std::iter::once(&"com.atproto.moderation.createReport"))
+        .chain(std::iter::once(&"com.atproto.identity.updateHandle"))
         .chain(CIRCLE_ENDPOINTS)
         .chain(INTEL_ENDPOINTS)
         .chain(crate::services::CHAT_ENDPOINTS)
@@ -2750,6 +2811,15 @@ pub async fn proxy_xrpc(
                         "Failed to apply moderation mutation to push state"
                     );
                 }
+                if let Err(err) = apply_handle_update(&state, &session, &lexicon, &body_bytes).await
+                {
+                    tracing::warn!(
+                        lexicon = %lexicon,
+                        user = %session.did,
+                        error = %err,
+                        "Failed to update persisted session handle after account rename"
+                    );
+                }
             }
 
             let mut response = Response::builder()
@@ -2802,6 +2872,15 @@ pub async fn proxy_xrpc(
                         user = %session.did,
                         error = %err,
                         "Failed to apply moderation mutation to push state"
+                    );
+                }
+                if let Err(err) = apply_handle_update(&state, &session, &lexicon, &body_bytes).await
+                {
+                    tracing::warn!(
+                        lexicon = %lexicon,
+                        user = %session.did,
+                        error = %err,
+                        "Failed to update persisted session handle after account rename"
                     );
                 }
             }
@@ -2904,6 +2983,34 @@ fn describe_json_shape(value: &Value, depth: usize) -> String {
 /// it, muting someone moments after their notification arrived would leave the
 /// "not muted" verdict just cached by that notification's own decision serving
 /// for the rest of the TTL, and their next notification would be delivered.
+/// Extract a validated handle from a `com.atproto.identity.updateHandle` request body.
+fn extract_updated_handle(lexicon: &str, request_body: &[u8]) -> Option<String> {
+    if lexicon != "com.atproto.identity.updateHandle" || request_body.is_empty() {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(request_body).ok()?;
+    let raw = body.get("handle")?.as_str()?;
+    parse_storable_handle(raw)
+}
+
+async fn apply_handle_update(
+    state: &Arc<AppState>,
+    session: &CatbirdSession,
+    lexicon: &str,
+    request_body: &[u8],
+) -> anyhow::Result<()> {
+    let Some(new_handle) = extract_updated_handle(lexicon, request_body) else {
+        return Ok(());
+    };
+    let Some(store) = state.auth_store.as_deref() else {
+        return Ok(());
+    };
+    store
+        .update_session_handle(&session.did, &session.id.to_string(), &new_handle)
+        .await?;
+    Ok(())
+}
+
 /// Whether `apply_moderation_mutation` needs to inspect `request_body` as JSON.
 /// Non-matching lexicons (including binary `com.atproto.repo.uploadBlob`) short-circuit
 /// before parsing so raw image/ciphertext bytes never trigger false JSON decode warnings.
@@ -4322,12 +4429,13 @@ mod atgrp_service_auth_tests {
     #[tokio::test]
     async fn get_session_passes_through_optional_member_did() {
         let (_, mut session) = test_state_and_session().await;
-        let Json(personal) = get_session(Extension(session.clone())).await;
+        let client = reqwest::Client::new();
+        let personal = build_session_info(&client, None, session.clone()).await;
         assert_eq!(personal.member, None);
 
         let member_did = "did:plc:memberaccount123456789ab".to_string();
         session.member = Some(member_did.clone());
-        let Json(group_info) = get_session(Extension(session)).await;
+        let group_info = build_session_info(&client, None, session).await;
         assert_eq!(group_info.member.as_deref(), Some(member_did.as_str()));
     }
 
@@ -4391,5 +4499,165 @@ mod atgrp_service_auth_tests {
         )
         .await
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod get_session_tests {
+    use super::build_session_info;
+    use crate::models::CatbirdSession;
+    use chrono::DateTime;
+    use uuid::Uuid;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sample_session(did: &str, handle: &str, pds_url: &str, created_at: i64) -> CatbirdSession {
+        let created = DateTime::from_timestamp(created_at, 0).unwrap();
+        CatbirdSession {
+            id: Uuid::new_v4(),
+            did: did.to_string(),
+            handle: handle.to_string(),
+            pds_url: pds_url.to_string(),
+            access_token: "access-token".to_string(),
+            refresh_token: "refresh-token".to_string(),
+            scopes: vec!["atproto".to_string()],
+            access_token_expires_at: created + chrono::Duration::hours(1),
+            created_at: created,
+            last_used_at: created,
+            granted_scopes: vec!["atproto".to_string()],
+            member: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_session_returns_persisted_handle_and_created_at_without_pds_call() {
+        let mock_pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.describeRepo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "handle": "should-not-be-called.bsky.social"
+            })))
+            .expect(0)
+            .mount(&mock_pds)
+            .await;
+
+        let did = "did:plc:newsession1234567890";
+        let created_at_secs = 1_735_000_500;
+        let session = sample_session(did, "alice.bsky.social", &mock_pds.uri(), created_at_secs);
+        let client = reqwest::Client::new();
+
+        let info = build_session_info(&client, None, session).await;
+
+        assert_eq!(info.did, did);
+        assert_eq!(info.handle, "alice.bsky.social");
+        assert_eq!(
+            info.created_at,
+            DateTime::from_timestamp(created_at_secs, 0).unwrap()
+        );
+        assert_eq!(info.granted_scopes, vec!["atproto".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn get_session_resolves_handle_from_pds_for_legacy_session_with_did_handle() {
+        let mock_pds = MockServer::start().await;
+        let did = "did:plc:legacysession123456";
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.describeRepo"))
+            .and(query_param("repo", did))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "handle": "legacy-user.bsky.social"
+            })))
+            .expect(1)
+            .mount(&mock_pds)
+            .await;
+
+        let created_at_secs = 1_735_000_900;
+        let session = sample_session(did, did, &mock_pds.uri(), created_at_secs);
+        let client = reqwest::Client::new();
+
+        let info = build_session_info(&client, None, session).await;
+
+        assert_eq!(info.did, did);
+        assert_eq!(info.handle, "legacy-user.bsky.social");
+        assert_eq!(
+            info.created_at,
+            DateTime::from_timestamp(created_at_secs, 0).unwrap()
+        );
+        assert_eq!(info.granted_scopes, vec!["atproto".to_string()]);
+    }
+
+    #[test]
+    fn extract_updated_handle_validates_lexicon_and_handle() {
+        use super::extract_updated_handle;
+
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.identity.updateHandle",
+                br#"{"handle":" alice-new.example.com "}"#
+            ),
+            Some("alice-new.example.com".to_string())
+        );
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.repo.createRecord",
+                br#"{"handle":"alice-new.example.com"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.identity.updateHandle",
+                br#"{"handle":"not a valid handle"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.identity.updateHandle",
+                br#"{"handle":"handle.invalid"}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_storable_handle_rejects_invalid_and_sentinel_values() {
+        use super::parse_storable_handle;
+
+        assert_eq!(
+            parse_storable_handle(" alice.bsky.social "),
+            Some("alice.bsky.social".to_string())
+        );
+        assert_eq!(parse_storable_handle("handle.invalid"), None);
+        assert_eq!(parse_storable_handle("HANDLE.INVALID"), None);
+        assert_eq!(parse_storable_handle("not a valid handle"), None);
+        assert_eq!(parse_storable_handle("did:plc:abc123"), None);
+        assert_eq!(parse_storable_handle(""), None);
+    }
+
+    #[tokio::test]
+    async fn get_session_rejects_invalid_and_sentinel_pds_handles() {
+        for bad_handle in ["handle.invalid", "HANDLE.INVALID", "not a valid handle"] {
+            let mock_pds = MockServer::start().await;
+            let did = "did:plc:rejectedhandle123456";
+            Mock::given(method("GET"))
+                .and(path("/xrpc/com.atproto.repo.describeRepo"))
+                .and(query_param("repo", did))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "handle": bad_handle
+                })))
+                .expect(1)
+                .mount(&mock_pds)
+                .await;
+
+            let session = sample_session(did, did, &mock_pds.uri(), 1_735_000_900);
+            let client = reqwest::Client::new();
+            let info = build_session_info(&client, None, session).await;
+
+            assert_eq!(
+                info.handle, did,
+                "rejected PDS handle {bad_handle:?} must fall back to DID"
+            );
+        }
     }
 }

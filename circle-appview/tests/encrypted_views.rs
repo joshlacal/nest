@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 
 use petrel_api::generated::app::bsky::actor::defs::ProfileViewBasic;
-use petrel_api::generated::app::bsky::feed::defs::ThreadViewPostReplies;
+use petrel_api::generated::app::bsky::feed::defs::{ThreadViewPostParent, ThreadViewPostReplies};
 use petrel_catbird::generated::blue::catbird::circle::defs::FeedItemPost;
 use petrel_catbird::generated::blue::catbird::circle::get_capabilities::Output as GetCapabilitiesOutput;
 use petrel_catbird::generated::blue::catbird::circle::get_feed::Output as GetFeedOutput;
@@ -911,6 +911,115 @@ async fn thread_includes_encrypted_replies_and_excludes_stale(pool: PgPool) {
         raw["thread"]["replies"][0]["post"]["record"]["keyVersion"],
         json!(2)
     );
+}
+
+/// Leave the owner out of the cached member list, as a host that lists only the members the
+/// owner added reports it.
+async fn unlist_owner(pool: &PgPool) {
+    sqlx::query("DELETE FROM circle_member_cache WHERE space_uri = $1 AND member_did = $2")
+        .bind(SPACE_URI)
+        .bind(OWNER_DID)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An owner the host leaves out of its member list still opens every thread of their Circle,
+/// including its replies and ancestors.
+#[sqlx::test(migrations = "./migrations")]
+async fn owner_missing_from_member_list_opens_threads(pool: PgPool) {
+    let setup = setup(&pool).await;
+    let (root_uri, _root) = ingest_thread_fixture(&setup).await;
+    unlist_owner(&pool).await;
+
+    let (status, body) = xrpc_get(
+        &setup,
+        OWNER_DID,
+        &setup.owner_key,
+        "blue.catbird.circle.getFeed",
+        &format!("space={}&includeEncrypted=true", url_encode(SPACE_URI)),
+    )
+    .await;
+    let feed: GetFeedOutput = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(feed.feed.len(), 1, "the feed shows the owner their post");
+
+    let thread = |uri: String| {
+        let setup = &setup;
+        async move {
+            let (status, body) = xrpc_get(
+                setup,
+                OWNER_DID,
+                &setup.owner_key,
+                "blue.catbird.circle.getPostThread",
+                &format!(
+                    "space={}&uri={}&includeEncrypted=true&depth=6&parentHeight=80",
+                    url_encode(SPACE_URI),
+                    url_encode(&uri)
+                ),
+            )
+            .await;
+            let text = String::from_utf8(body).unwrap();
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<GetPostThreadOutput>(&text).unwrap()
+        }
+    };
+
+    let std_root = format!("at://{OWNER_DID}/{POST}/{ROOT_RKEY}");
+    let root = thread(std_root.clone()).await;
+    assert_eq!(root.thread.post.uri.as_str(), std_root);
+    assert_eq!(root.thread.replies.unwrap().len(), 1);
+
+    let std_reply = format!("at://{BOB_DID}/{POST}/3l7replyaaaa1");
+    let reply = thread(std_reply.clone()).await;
+    assert_eq!(reply.thread.post.uri.as_str(), std_reply);
+    let Some(ThreadViewPostParent::ThreadViewPost(parent)) = reply.thread.parent else {
+        panic!("expected the root as the reply's parent");
+    };
+    assert_eq!(parent.post.uri.as_str(), std_root);
+
+    // Only ownership replaces the listing: an unlisted reader still gets nothing.
+    let (status, _) = xrpc_get(
+        &setup,
+        CHARLIE_DID,
+        &setup.charlie_key,
+        "blue.catbird.circle.getPostThread",
+        &format!(
+            "space={}&uri={}&includeEncrypted=true",
+            url_encode(SPACE_URI),
+            url_encode(&root_uri)
+        ),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+/// The same owner is told about likes and replies on their posts.
+#[sqlx::test(migrations = "./migrations")]
+async fn owner_missing_from_member_list_gets_notifications(pool: PgPool) {
+    let setup = setup(&pool).await;
+    unlist_owner(&pool).await;
+    ingest_thread_fixture(&setup).await;
+
+    let (status, body) = xrpc_get(
+        &setup,
+        OWNER_DID,
+        &setup.owner_key,
+        "blue.catbird.circle.listNotifications",
+        "",
+    )
+    .await;
+    let text = String::from_utf8(body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    let mut reasons: Vec<&str> = out["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["reason"].as_str().unwrap())
+        .collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["like", "reply"], "{text}");
 }
 
 /// Envelope thread nodes (root and replies) never carry a synthesized `embed`, even when a

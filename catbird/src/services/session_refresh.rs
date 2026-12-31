@@ -437,6 +437,8 @@ mod tests {
             },
             resolved_scopes: None,
             requested_scopes: None,
+            handle: None,
+            created_at: None,
         }
     }
 

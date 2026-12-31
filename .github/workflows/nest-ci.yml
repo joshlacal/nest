@@ -111,8 +111,10 @@ jobs:
           filters: |
             catbird_dockerfile:
               - 'catbird/Dockerfile'
+              - 'nest-security/**'
             circle_appview_dockerfile:
               - 'circle-appview/Dockerfile'
+              - 'nest-security/**'
 
       - name: Compute Dockerfile matrix
         id: matrix
@@ -164,6 +166,51 @@ jobs:
 
       - name: Run static checks
         uses: ./.github/actions/nest-static-checks
+
+  nest-security:
+    name: nest-security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout nest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: nest-security
+
+      - name: Fetch locked dependencies
+        working-directory: nest-security
+        run: cargo fetch --locked
+
+      - name: Clippy and test (default features)
+        working-directory: nest-security
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Clippy and test (dashmap feature)
+        working-directory: nest-security
+        run: |
+          cargo clippy --locked --all-targets --features dashmap -- -D warnings
+          cargo test --locked --features dashmap
 
   test:
     name: ${{ matrix.service }}
@@ -455,7 +502,7 @@ jobs:
 
   ci-gate:
     name: nest CI gate
-    needs: [security, changes, static-checks, test, provenance-selftest, circle-appview-shuttle, catbird-disposable-stores, dockerfile-changes, validate-dockerfiles]
+    needs: [security, changes, static-checks, nest-security, test, provenance-selftest, circle-appview-shuttle, catbird-disposable-stores, dockerfile-changes, validate-dockerfiles]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -465,6 +512,7 @@ jobs:
           SECURITY_RESULT: ${{ needs.security.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
+          NEST_SECURITY_RESULT: ${{ needs.nest-security.result }}
           TEST_RESULT: ${{ needs.test.result }}
           PROVENANCE_SELFTEST_RESULT: ${{ needs.provenance-selftest.result }}
           CIRCLE_APPVIEW_SHUTTLE_RESULT: ${{ needs.circle-appview-shuttle.result }}
@@ -473,7 +521,7 @@ jobs:
           DOCKERFILE_RESULT: ${{ needs.validate-dockerfiles.result }}
         run: |
           set -euo pipefail
-          echo "security=${SECURITY_RESULT} changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} provenance-selftest=${PROVENANCE_SELFTEST_RESULT} circle-appview-shuttle=${CIRCLE_APPVIEW_SHUTTLE_RESULT} catbird-disposable-stores=${CATBIRD_DISPOSABLE_STORES_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
+          echo "security=${SECURITY_RESULT} changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} nest-security=${NEST_SECURITY_RESULT} test=${TEST_RESULT} provenance-selftest=${PROVENANCE_SELFTEST_RESULT} circle-appview-shuttle=${CIRCLE_APPVIEW_SHUTTLE_RESULT} catbird-disposable-stores=${CATBIRD_DISPOSABLE_STORES_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
           if [ "$SECURITY_RESULT" != "success" ]; then
             echo "security job did not succeed: $SECURITY_RESULT" >&2
             exit 1
@@ -484,6 +532,10 @@ jobs:
           fi
           if [ "$STATIC_CHECKS_RESULT" != "success" ]; then
             echo "static-checks job did not succeed: $STATIC_CHECKS_RESULT" >&2
+            exit 1
+          fi
+          if [ "$NEST_SECURITY_RESULT" != "success" ]; then
+            echo "nest-security job did not succeed: $NEST_SECURITY_RESULT" >&2
             exit 1
           fi
           if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then

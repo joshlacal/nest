@@ -6,6 +6,9 @@ fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 mkdir "$fixture/nest"
 cp -R "$repo/scripts" "$fixture/nest/"
+mkdir -p "$fixture/nest/nest-security/src"
+cp "$repo/nest-security/Cargo.toml" "$fixture/nest/nest-security/"
+touch "$fixture/nest/nest-security/src/lib.rs"
 for service in catbird circle-appview; do
   mkdir -p "$fixture/nest/$service/src"
   cp "$repo/$service/"Cargo.{toml,lock} "$fixture/nest/$service/"

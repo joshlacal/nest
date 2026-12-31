@@ -463,12 +463,13 @@ impl SyncEngine {
         for (recipient, space_uri) in &recipients {
             let is_valid_recipient: Option<(String,)> = sqlx::query_as(
                 r#"
-                SELECT m.member_did FROM circle_member_cache m
-                JOIN circles c ON c.space_uri = m.space_uri AND c.deleted_at IS NULL AND c.app_access_granted = true
+                SELECT $2::TEXT FROM circles c
                 JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
-                WHERE m.space_uri = $1 AND m.member_did = $2 AND m.can_read = true
+                LEFT JOIN circle_member_cache m ON m.space_uri = c.space_uri AND m.member_did = $2 AND m.can_read = true
+                WHERE c.space_uri = $1 AND c.deleted_at IS NULL AND c.app_access_granted = true
+                  AND (c.authority_did = $2 OR m.member_did IS NOT NULL)
                   AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
-                  AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN (m.member_did, c.authority_did))
+                  AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN ($2, c.authority_did))
                 "#,
             )
             .bind(space_uri)
@@ -1205,8 +1206,8 @@ impl SyncEngine {
                             .await?;
 
                             if recipient != valid.author_did
-                                && author_is_member.is_some()
-                                && recipient_is_member.is_some()
+                                && (author_is_member.is_some() || valid.author_did == authority_did)
+                                && (recipient_is_member.is_some() || recipient == authority_did)
                             {
                                 let existing_notif: Option<(Uuid, String, String, String, String, Option<String>)> = sqlx::query_as(
                                     "SELECT id, recipient_did, space_uri, actor_did, reason, subject_uri FROM circle_notifications WHERE source_uri = $1",
@@ -1300,8 +1301,8 @@ impl SyncEngine {
                             .await?;
 
                             if recipient != valid.author_did
-                                && author_is_member.is_some()
-                                && recipient_is_member.is_some()
+                                && (author_is_member.is_some() || valid.author_did == authority_did)
+                                && (recipient_is_member.is_some() || recipient == authority_did)
                             {
                                 let existing_notif: Option<(Uuid, String, String, String, String, Option<String>)> = sqlx::query_as(
                                     "SELECT id, recipient_did, space_uri, actor_did, reason, subject_uri FROM circle_notifications WHERE source_uri = $1",

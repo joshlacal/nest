@@ -119,6 +119,7 @@ def split_jobs(wf_text):
 
 # 1. Shared composite actions
 assert_contains(static_action, "using: composite", "nest-static-checks composite runner")
+assert_contains(static_action, "find catbird circle-appview nest-security", "static-checks nest-security rustfmt scope")
 assert_contains(static_action, 'rustfmt --edition 2021 --check "${rust_files[@]}"', "static-checks rustfmt validation")
 assert_contains(static_action, 'shellcheck "${shell_scripts[@]}"', "static-checks shellcheck validation")
 assert_contains(static_action, "run: scripts/test/workflow-service-selection-test.sh", "static-checks workflow selection test")
@@ -145,9 +146,61 @@ ci_jobs = split_jobs(nest_ci)
 assert_not_contains(ci_jobs["changes"], "actions/checkout@", "checkout in nest-ci changes job")
 assert_contains(ci_jobs["static-checks"], "\n    name: Static checks\n", "nest-ci static-checks job name")
 assert_contains(ci_jobs["static-checks"], "uses: ./.github/actions/nest-static-checks", "nest-ci shared static-checks action")
+assert_contains(ci_jobs["nest-security"], "\n    name: nest-security\n", "nest-ci nest-security job name")
+assert_contains(
+    ci_jobs["nest-security"],
+    "toolchain: ${{ steps.rust-toolchain.outputs.channel }}",
+    "nest-ci nest-security pinned toolchain",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "working-directory: nest-security",
+    "nest-ci nest-security working directory",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo clippy --locked --all-targets -- -D warnings",
+    "nest-ci nest-security default clippy",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo test --locked\n",
+    "nest-ci nest-security default test",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo clippy --locked --all-targets --features dashmap -- -D warnings",
+    "nest-ci nest-security dashmap clippy",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo test --locked --features dashmap",
+    "nest-ci nest-security dashmap test",
+)
+assert_contains(ci_jobs["ci-gate"], "nest-security,", "nest-ci gate needs nest-security")
+assert_contains(
+    ci_jobs["ci-gate"],
+    "NEST_SECURITY_RESULT: ${{ needs.nest-security.result }}",
+    "nest-ci gate captures nest-security result",
+)
+assert_contains(
+    ci_jobs["ci-gate"],
+    'if [ "$NEST_SECURITY_RESULT" != "success" ]; then',
+    "nest-ci gate enforces nest-security success",
+)
 assert_contains(ci_jobs["test"], "\n    name: ${{ matrix.service }}\n", "nest-ci unprefixed service check job name")
 assert_contains(ci_jobs["test"], "uses: ./nest/.github/actions/nest-service-test", "nest-ci shared service-test action")
 assert_not_contains(ci_jobs["test"], "\n    uses:", "reusable workflow call in nest-ci test job")
+assert_contains(
+    ci_jobs["dockerfile-changes"],
+    "catbird_dockerfile:\n              - 'catbird/Dockerfile'\n              - 'nest-security/**'",
+    "nest-ci catbird dockerfile filter includes nest-security/**",
+)
+assert_contains(
+    ci_jobs["dockerfile-changes"],
+    "circle_appview_dockerfile:\n              - 'circle-appview/Dockerfile'\n              - 'nest-security/**'",
+    "nest-ci circle-appview dockerfile filter includes nest-security/**",
+)
 
 # 3. release-binaries.yml invariants
 on_block_rel = release_wf.split("\npermissions:", 1)[0]
@@ -250,11 +303,13 @@ git -C "$git_repo" config user.email "test@example.com"
 mkdir -p \
   "$git_repo/catbird/src" \
   "$git_repo/circle-appview/src" \
+  "$git_repo/nest-security/src" \
   "$git_repo/scripts" \
   "$git_repo/.github/workflows" \
   "$git_repo/.github/actions/nest-service-test"
 printf 'fn main() {}\n' > "$git_repo/catbird/src/main.rs"
 printf 'fn main() {}\n' > "$git_repo/circle-appview/src/main.rs"
+printf 'pub fn marker() {}\n' > "$git_repo/nest-security/src/lib.rs"
 printf 'PETREL_COMMIT=abc\n' > "$git_repo/scripts/canonical-sibling-provenance.conf"
 printf '#!/usr/bin/env bash\n' > "$git_repo/scripts/check-canonical-sibling-provenance.sh"
 printf 'name: ci\n' > "$git_repo/.github/workflows/nest-ci.yml"
@@ -276,6 +331,7 @@ make_commit() {
 
 catbird_only_sha=$(make_commit "catbird-only" "catbird/src/main.rs" "// gateway-only change")
 circle_only_sha=$(make_commit "circle-only" "circle-appview/src/main.rs" "// circle-only change")
+nest_security_only_sha=$(make_commit "nest-security-only" "nest-security/src/lib.rs" "// shared security crate change")
 docs_only_sha=$(make_commit "docs-only" "README.md" "# updated docs")
 provenance_conf_sha=$(make_commit "provenance-conf" "scripts/canonical-sibling-provenance.conf" "PETREL_COMMIT=def")
 provenance_script_sha=$(make_commit "provenance-script" "scripts/check-canonical-sibling-provenance.sh" "#!/usr/bin/env bash\n# updated")
@@ -392,6 +448,7 @@ both='["catbird","circle-appview"]'
 for case_spec in \
   "pr-gateway-only:$catbird_only_sha" \
   "pr-circle-only:$circle_only_sha" \
+  "pr-nest-security-only:$nest_security_only_sha" \
   "pr-docs-only:$docs_only_sha" \
   "pr-both-services:$both_sha"; do
   name=${case_spec%%:*}
@@ -413,6 +470,8 @@ assert_main_check_names "release-binaries/push-docs-only" '[]' "false" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$docs_only_sha"
 assert_main_check_names "release-binaries/push-both-services" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$both_sha"
+assert_main_check_names "release-binaries/push-nest-security-only" "$both" "true" \
+  EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$nest_security_only_sha"
 assert_main_check_names "release-binaries/push-provenance-conf" "$both" "true" \
   EVENT_NAME=push INPUT_SERVICES="" PUSH_BEFORE_SHA="$base_sha" PUSH_AFTER_SHA="$provenance_conf_sha"
 assert_main_check_names "release-binaries/push-provenance-script" "$both" "true" \
