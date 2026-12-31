@@ -214,13 +214,12 @@ pub async fn list_notifications(
         });
     }
 
-    let spaces: std::collections::HashSet<_> = notifications
-        .iter()
-        .map(|item| item.circle.uri.as_str())
-        .collect();
-    for space in spaces {
-        crate::access::check_member_access(state, space, recipient_did).await?;
-    }
+    crate::access::check_members_access(
+        state,
+        notifications.iter().map(|item| item.circle.uri.as_str()),
+        recipient_did,
+    )
+    .await?;
     crate::identity_events::require_active_accounts(
         &state.db,
         notifications.iter().map(|n| n.actor.did.as_str()),

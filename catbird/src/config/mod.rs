@@ -356,6 +356,9 @@ pub struct PushConfig {
     /// Max queue rows to lease per poll
     #[serde(default = "default_push_queue_batch_size")]
     pub queue_batch_size: u32,
+    /// Max queue rows processed concurrently per batch (default: 4; clamped at runtime to `(pool_max_connections - 1) / 2`, minimum 1, so active workers holding fence transactions across provider I/O cannot exhaust the pool waiting for a second connection)
+    #[serde(default = "default_push_worker_concurrency")]
+    pub worker_concurrency: usize,
     /// Max active devices per account (default: 10)
     #[serde(default = "default_max_active_devices_per_account")]
     pub max_active_devices_per_account: i64,
@@ -413,6 +416,7 @@ impl Default for PushConfig {
             verdict_ttl_seconds: default_push_verdict_ttl_seconds(),
             queue_poll_interval_ms: default_push_queue_poll_interval_ms(),
             queue_batch_size: default_push_queue_batch_size(),
+            worker_concurrency: default_push_worker_concurrency(),
             max_active_devices_per_account: default_max_active_devices_per_account(),
             max_inactive_devices_per_account: default_max_inactive_devices_per_account(),
             max_fanout_per_notification: default_max_fanout_per_notification(),
@@ -538,6 +542,12 @@ fn default_push_queue_poll_interval_ms() -> u64 {
 
 fn default_push_queue_batch_size() -> u32 {
     32
+}
+
+pub const PUSH_DB_MAX_CONNECTIONS: u32 = 16;
+
+fn default_push_worker_concurrency() -> usize {
+    4
 }
 
 fn default_max_active_devices_per_account() -> i64 {
@@ -1460,7 +1470,7 @@ impl AppState {
         let push_db = match config.push.database_url.as_deref() {
             Some(database_url) => {
                 let pool = PgPoolOptions::new()
-                    .max_connections(16)
+                    .max_connections(PUSH_DB_MAX_CONNECTIONS)
                     .connect(database_url)
                     .await?;
                 tracing::info!("Connected to Postgres push database");
