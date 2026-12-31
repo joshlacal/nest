@@ -103,12 +103,16 @@ impl SignInRequest {
 /// authorization server refuses the one before it with `invalid_scope`:
 ///
 /// 1. everything the app can use: the sign-in scopes, the Spaces scopes when the account's
-///    server implements Spaces, and `extra_sign_in_scopes`;
-/// 2. the same without `extra_sign_in_scopes`;
-/// 3. the same without the Spaces scopes, so a server that refuses only those still grants
-///    the extra ones;
-/// 4. the sign-in scopes alone;
-/// 5. the legacy scopes, for a server that does not know granular ones.
+///    server implements Spaces, and `extra_sign_in_scopes` (including the additive Atmosphere
+///    Groups and Partridge v2 scopes);
+/// 2. the prior baseline Spaces + extra scopes (without the additive Atmosphere Groups and
+///    Partridge v2 scopes), so a server that has not yet adopted them falls back immediately
+///    to the exact previous sign-in set;
+/// 3. the baseline Spaces scopes without extra scopes;
+/// 4. the sign-in scopes plus baseline extra scopes (without Spaces scopes), so a server that
+///    refuses only Spaces still grants the baseline extra ones;
+/// 5. the sign-in scopes alone;
+/// 6. the legacy scopes, for a server that does not know granular ones.
 ///
 /// A step equal to an earlier one is left out. For Catmos (`catmos-web`) the Spaces scopes
 /// are the encrypted-chat/Partridge ones declared in `catmos_oauth_upgrade_scopes` (no Circle
@@ -122,11 +126,24 @@ async fn sign_in_requests(
     raw_requested_scopes: Vec<String>,
     parsed_requested_scopes: &[crate::services::gateway_scope::Scope],
 ) -> Result<Vec<SignInRequest>, AppError> {
+    let strip_additive = |scopes: &[String]| -> Vec<String> {
+        scopes
+            .iter()
+            .filter(|s| {
+                !crate::config::ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str())
+                    || raw_requested_scopes.contains(*s)
+            })
+            .cloned()
+            .collect()
+    };
+
     let with_spaces = match spaces_sign_in_scopes(state, is_catmos, oauth_client, identifier).await
     {
         Some(spaces) => crate::config::derive_max_scopes(&raw_requested_scopes, &spaces),
         None => raw_requested_scopes.clone(),
     };
+    let baseline_spaces = strip_additive(&with_spaces);
+
     let takes_extra = !is_catmos
         && crate::services::oauth_authorize::is_granular_sign_in_scopes(parsed_requested_scopes);
     let with_extra = |scopes: &[String]| {
@@ -136,12 +153,28 @@ async fn sign_in_requests(
             scopes.to_vec()
         }
     };
+    let baseline_extra: Vec<String> = state
+        .config
+        .oauth
+        .extra_sign_in_scopes
+        .iter()
+        .filter(|s| !crate::config::ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    let with_baseline_extra = |scopes: &[String]| {
+        if takes_extra {
+            crate::config::derive_max_scopes(scopes, &baseline_extra)
+        } else {
+            scopes.to_vec()
+        }
+    };
 
     let mut lists: Vec<Vec<String>> = Vec::new();
     for list in [
         with_extra(&with_spaces),
-        with_spaces,
-        with_extra(&raw_requested_scopes),
+        with_baseline_extra(&baseline_spaces),
+        baseline_spaces,
+        with_baseline_extra(&raw_requested_scopes),
         raw_requested_scopes,
     ] {
         if !lists.contains(&list) {

@@ -1205,16 +1205,30 @@ pub fn default_spaces_sign_in_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
     ]
 }
 
+/// Additive Atmosphere Groups and Partridge v2 sign-in scopes tried in a separate widest-first
+/// PAR step so `invalid_scope` falls back directly to the prior baseline sign-in sets.
+pub const ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES: &[&str] = &[
+    crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE,
+    crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE,
+    crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
+];
+
 /// Default scopes added at sign-in on every server: handle changes, email and account status
-/// management, Web Tile publishing, and the Blacksky and Eurosky AppViews. Together with
-/// [`GRANULAR_INITIAL_SCOPES`] and [`default_spaces_sign_in_scopes`] this is every scope in
-/// [`default_optional_scopes`], so sign-in asks for everything the app can use and the
-/// progressive upgrade is left for sessions signed in before this and for servers that
-/// refused the wider request. Kept apart from [`GRANULAR_INITIAL_SCOPES`] so that such a
-/// server still gets the granular request before the legacy one.
+/// management, Web Tile publishing, the Blacksky and Eurosky AppViews, and Atmosphere Groups
+/// participation. Together with [`GRANULAR_INITIAL_SCOPES`] and [`default_spaces_sign_in_scopes`]
+/// this is every scope in [`default_optional_scopes`], so sign-in asks for everything the app
+/// can use and the progressive upgrade is left for sessions signed in before this and for
+/// servers that refused the wider request. Kept apart from [`GRANULAR_INITIAL_SCOPES`] so that
+/// such a server still gets the granular request before the legacy one.
 pub fn default_extra_sign_in_scopes() -> Vec<String> {
     vec![
         "identity:handle".to_string(),
@@ -1223,6 +1237,7 @@ pub fn default_extra_sign_in_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
         crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+        crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string(),
     ]
 }
 
@@ -3368,7 +3383,7 @@ mod spaces_sign_in_scope_tests {
             config.spaces_sign_in_scopes,
             default_spaces_sign_in_scopes()
         );
-        assert_eq!(config.spaces_sign_in_scopes.len(), 8);
+        assert_eq!(config.spaces_sign_in_scopes.len(), 12);
         assert!(!config.spaces_sign_in_scopes.iter().any(|s| s == "atproto"));
     }
 
@@ -3412,18 +3427,7 @@ mod spaces_sign_in_scope_tests {
             crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
         ];
         for scope in default_optional_scopes() {
-            if jit_atgrp_scopes.contains(&scope.as_str()) {
-                assert!(
-                    !requested.contains(&scope),
-                    "JIT-only scope should not be requested at initial sign-in: {scope}"
-                );
-                assert!(
-                    config.is_scope_allowed(&scope).unwrap(),
-                    "JIT-only scope must be allowed by max_scopes: {scope}"
-                );
-            } else {
-                assert!(requested.contains(&scope), "sign-in leaves out {scope}");
-            }
+            assert!(requested.contains(&scope), "sign-in leaves out {scope}");
         }
         // Verify exact parsing & normalization for all 5 Atmosphere Groups / Partridge v2 tokens.
         let parsed = OAuthConfig::parse_and_normalize_scopes(

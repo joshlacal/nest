@@ -2101,8 +2101,8 @@ async fn test_granular_login_par_invalid_scope_ends_with_legacy_scopes() {
         .collect();
     assert_eq!(
         par_reqs.len(),
-        3,
-        "Expected exactly 3 PAR requests (everything, granular, then legacy), got {}",
+        4,
+        "Expected exactly 4 PAR requests (widest, baseline extra, granular, then legacy), got {}",
         par_reqs.len()
     );
 
@@ -2113,12 +2113,23 @@ async fn test_granular_login_par_invalid_scope_ends_with_legacy_scopes() {
     let first_scopes: Vec<&str> = first_params["scope"].split_whitespace().collect();
     assert!(first_scopes
         .contains(&"include:app.bsky.authFullApp?aud=did:web:api.bsky.app%23bsky_appview"));
+    assert!(first_scopes.contains(&catbird::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE));
     assert!(first_scopes.contains(&"rpc:app.bsky.video.getUploadLimits?aud=*"));
     assert!(first_scopes.contains(&"rpc:app.bsky.video.uploadVideo?aud=*"));
     assert!(first_scopes.contains(&"rpc:com.atproto.moderation.createReport?aud=*"));
 
-    let second_params: std::collections::HashMap<String, String> =
+    let baseline_params: std::collections::HashMap<String, String> =
         url::form_urlencoded::parse(&par_reqs[1].body)
+            .into_owned()
+            .collect();
+    let baseline_scopes: BTreeSet<String> = baseline_params["scope"]
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(baseline_scopes, default_baseline_core_and_extra_scopes());
+
+    let second_params: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(&par_reqs[2].body)
             .into_owned()
             .collect();
     let second_scopes: BTreeSet<String> = second_params["scope"]
@@ -2128,7 +2139,7 @@ async fn test_granular_login_par_invalid_scope_ends_with_legacy_scopes() {
     assert_eq!(second_scopes, default_core_scopes());
 
     let third_params: std::collections::HashMap<String, String> =
-        url::form_urlencoded::parse(&par_reqs[2].body)
+        url::form_urlencoded::parse(&par_reqs[3].body)
             .into_owned()
             .collect();
     let third_scopes: BTreeSet<&str> = third_params["scope"].split_whitespace().collect();
@@ -2224,8 +2235,8 @@ async fn test_granular_login_par_invalid_scope_stops_after_legacy_retry() {
         .collect();
     assert_eq!(
         par_reqs.len(),
-        3,
-        "Must attempt the widest and granular PARs + at most 1 legacy retry"
+        4,
+        "Must attempt the widest, baseline extra, and granular PARs + at most 1 legacy retry"
     );
 }
 
@@ -2705,6 +2716,27 @@ fn default_core_and_extra_scopes() -> BTreeSet<String> {
     scopes
 }
 
+/// Prior baseline extra scopes without the additive Atmosphere Groups / Partridge v2 scopes.
+fn default_baseline_core_and_extra_scopes() -> BTreeSet<String> {
+    let mut scopes = default_core_scopes();
+    scopes.extend(
+        catbird::config::default_extra_sign_in_scopes()
+            .into_iter()
+            .filter(|s| {
+                !catbird::config::ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str())
+            }),
+    );
+    scopes
+}
+
+/// Prior baseline Spaces scopes without the additive Atmosphere Groups / Partridge v2 scopes.
+fn default_baseline_spaces_scopes() -> BTreeSet<String> {
+    catbird::config::default_spaces_sign_in_scopes()
+        .into_iter()
+        .filter(|s| !catbird::config::ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str()))
+        .collect()
+}
+
 /// Refuses, with `invalid_scope`, every PAR whose scope contains `refused`. The narrower rule
 /// and the priority put it ahead of the provider's accepting PAR mock.
 async fn mount_par_refusing(mock: &MockServer, refused: &'static str) {
@@ -2748,6 +2780,98 @@ async fn test_login_on_spaces_server_adds_encrypted_chat_scopes_byte_exact() {
     assert!(pars[0]
         .iter()
         .any(|s| s == catbird::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE));
+}
+
+#[tokio::test]
+async fn test_login_on_spaces_server_falls_back_to_baseline_when_additive_scope_refused() {
+    use catbird::models::oauth_upgrade::{
+        ATGRP_PARTICIPATE_SCOPE, CHAT_CHANNELS_SPACE_SCOPE, CHAT_WORKSPACE_SPACE_SCOPE,
+        PARTRIDGE_CONVERSATION_SPACE_SCOPE, PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
+        PARTRIDGE_MAILBOX_SPACE_SCOPE, PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+    };
+    let additive = [
+        ATGRP_PARTICIPATE_SCOPE,
+        CHAT_WORKSPACE_SPACE_SCOPE,
+        CHAT_CHANNELS_SPACE_SCOPE,
+        PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+        PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
+    ];
+    for refused in additive {
+        let mock = MockServer::start().await;
+        setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+        mount_spaces_probe(&mock, 400, json!({"error": "InvalidRequest"})).await;
+        mount_par_refusing(&mock, refused).await;
+        let (state, server, _upgrade_service, _redis) =
+            setup_test_server_with_provider(Some(&mock)).await;
+
+        let pars = login_par_scopes(&mock, &server).await;
+        assert_eq!(
+            pars.len(),
+            2,
+            "refusing {refused} must fall back directly in PAR #2"
+        );
+        for tok in additive {
+            assert!(pars[0].contains(tok), "PAR #1 missing {tok}");
+            assert!(
+                !pars[1].contains(tok),
+                "PAR #2 baseline must omit additive scope {tok}"
+            );
+        }
+        let mut expected_baseline = default_core_scopes();
+        expected_baseline.extend(
+            state
+                .config
+                .oauth
+                .extra_sign_in_scopes
+                .iter()
+                .filter(|s| !additive.contains(&s.as_str()))
+                .cloned(),
+        );
+        expected_baseline.extend(
+            state
+                .config
+                .oauth
+                .spaces_sign_in_scopes
+                .iter()
+                .filter(|s| !additive.contains(&s.as_str()))
+                .cloned(),
+        );
+        assert_eq!(
+            pars[1], expected_baseline,
+            "PAR #2 must match exact prior Spaces baseline when refusing {refused}"
+        );
+        assert!(pars[1].contains(PARTRIDGE_MAILBOX_SPACE_SCOPE));
+        assert!(pars[1].contains(PARTRIDGE_CONVERSATION_SPACE_SCOPE));
+    }
+}
+
+#[tokio::test]
+async fn test_login_on_non_spaces_server_falls_back_to_baseline_when_atgrp_refused() {
+    use catbird::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE;
+    let mock = MockServer::start().await;
+    setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
+    mount_par_refusing(&mock, ATGRP_PARTICIPATE_SCOPE).await;
+    let (state, server, _upgrade_service, _redis) =
+        setup_test_server_with_provider(Some(&mock)).await;
+
+    let pars = login_par_scopes(&mock, &server).await;
+    assert_eq!(
+        pars.len(),
+        2,
+        "non-Spaces server refusing atgrp must fall back in PAR #2"
+    );
+    assert!(pars[0].contains(ATGRP_PARTICIPATE_SCOPE));
+    let mut expected_baseline = default_core_scopes();
+    expected_baseline.extend(
+        state
+            .config
+            .oauth
+            .extra_sign_in_scopes
+            .iter()
+            .filter(|s| s.as_str() != ATGRP_PARTICIPATE_SCOPE)
+            .cloned(),
+    );
+    assert_eq!(pars[1], expected_baseline);
 }
 
 fn attach_default_catmos_client(
@@ -2915,14 +3039,18 @@ async fn test_login_spaces_scopes_rejected_with_invalid_scope_keeps_extra_scopes
         setup_test_server_with_provider(Some(&mock)).await;
 
     let pars = login_par_scopes(&mock, &server).await;
-    assert_eq!(pars.len(), 3, "two Spaces attempts, then one without them");
-    assert!(pars[..2]
+    assert_eq!(
+        pars.len(),
+        4,
+        "widest + two baseline Spaces attempts, then one without them"
+    );
+    assert!(pars[..3]
         .iter()
         .all(|par| par.iter().any(|s| s.starts_with("space:"))));
     assert_eq!(
-        pars[2],
-        default_core_and_extra_scopes(),
-        "refused Spaces scopes must not cost the extra scopes"
+        pars[3],
+        default_baseline_core_and_extra_scopes(),
+        "refused Spaces scopes must not cost the baseline extra scopes"
     );
 }
 
@@ -2937,9 +3065,9 @@ async fn test_login_spaces_and_extra_scopes_rejected_ends_with_granular_scopes()
         setup_test_server_with_provider(Some(&mock)).await;
 
     let pars = login_par_scopes(&mock, &server).await;
-    assert_eq!(pars.len(), 4, "each narrower request is tried once");
-    assert_eq!(pars[2], default_core_and_extra_scopes());
-    assert_eq!(pars[3], default_core_scopes());
+    assert_eq!(pars.len(), 5, "each narrower request is tried once");
+    assert_eq!(pars[3], default_baseline_core_and_extra_scopes());
+    assert_eq!(pars[4], default_core_scopes());
 }
 
 #[tokio::test]
@@ -2952,18 +3080,22 @@ async fn test_login_extra_scope_rejected_with_invalid_scope_keeps_granular_and_s
         setup_mock_oauth_provider(&mock, FIXED_TEST_DID, "atproto transition:generic").await;
         mount_spaces_probe(&mock, probe_status, probe_body).await;
         mount_par_refusing(&mock, "identity:handle").await;
-        let (state, server, _upgrade_service, _redis) =
+        let (_state, server, _upgrade_service, _redis) =
             setup_test_server_with_provider(Some(&mock)).await;
 
         let pars = login_par_scopes(&mock, &server).await;
         let mut expected = default_core_scopes();
         if spaces {
-            expected.extend(state.config.oauth.spaces_sign_in_scopes.iter().cloned());
+            expected.extend(default_baseline_spaces_scopes());
         }
-        assert_eq!(pars.len(), 2, "the widest request, then one without extras");
         assert_eq!(
-            pars[1], expected,
-            "a refused extra scope must not cost the granular or Spaces scopes"
+            pars.len(),
+            3,
+            "widest, baseline extra, then one without extras"
+        );
+        assert_eq!(
+            pars[2], expected,
+            "a refused extra scope must not cost the granular or baseline Spaces scopes"
         );
     }
 }
