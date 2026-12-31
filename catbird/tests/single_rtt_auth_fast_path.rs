@@ -389,7 +389,7 @@ async fn expiration_rejects_expired_session_and_unverified_reads_never_slide_ttl
     let (state, store) = build_disposable_state(3600, None).await;
     let short_ms: i64 = 30_000;
 
-    // 1. Corrupt ciphertext blob fails closed with 401 InvalidToken and never slides TTL.
+    // 1. Corrupt ciphertext blob fails closed with 503 TemporarilyUnavailable and never slides TTL.
     let did_corrupt = "did:plc:expirycorruptuser123";
     let sid_corrupt = Uuid::new_v4().to_string();
     store
@@ -420,10 +420,10 @@ async fn expiration_rejects_expired_session_and_unverified_reads_never_slide_ttl
         .expect("corrupt blob must fail closed");
     match err {
         AppError::AtprotoResponse { status, error, .. } => {
-            assert_eq!(status, StatusCode::UNAUTHORIZED);
-            assert_eq!(error, "InvalidToken");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error, "TemporarilyUnavailable");
         }
-        other => panic!("expected 401 InvalidToken for corrupt blob, got {other:?}"),
+        other => panic!("expected 503 TemporarilyUnavailable for corrupt blob, got {other:?}"),
     }
     assert_not_extended(
         &before_corrupt,
@@ -920,5 +920,151 @@ async fn revocation_rejects_retired_sessions_and_erased_accounts_immediately() {
             assert_eq!(error, "InvalidToken");
         }
         other => panic!("expected 401 InvalidToken after invalid_grant retirement, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_record_replacement_between_read_and_touch_retries_and_succeeds() {
+    let _guard = COUNTER_LOCK.lock().await;
+    let (base_state, store) = build_disposable_state(SESSION_INDEX_TTL_SECONDS, None).await;
+    let did = "did:plc:refreshcommitrace123";
+    let session_id = Uuid::new_v4().to_string();
+
+    store
+        .upsert_session(make_session(
+            did,
+            &session_id,
+            "https://pds.example.com",
+            "pre-refresh-access-token",
+            "nonce-before-refresh",
+            3600,
+        ))
+        .await
+        .expect("seed initial session");
+
+    let all_keys = session_keys(&store, did, &session_id);
+    let _ = shorten_ms(&store, &all_keys, 30_000).await;
+
+    // 1. Replace the session record between the read and the touch (as a concurrent
+    //    refresh commit does) on attempt 0; lookup_and_get_session must retry and
+    //    succeed with the new record while sliding all 4 TTLs.
+    let writer = store.clone();
+    let writer_sid = session_id.clone();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_hook = Arc::clone(&attempts);
+    let hooked_store = store.with_before_touch_hook(move |attempt| {
+        let writer = writer.clone();
+        let writer_sid = writer_sid.clone();
+        let attempts_hook = Arc::clone(&attempts_hook);
+        async move {
+            attempts_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                writer
+                    .upsert_session(make_session(
+                        did,
+                        &writer_sid,
+                        "https://pds.example.com",
+                        "post-refresh-access-token",
+                        "nonce-after-refresh",
+                        3600,
+                    ))
+                    .await
+                    .expect("simulate concurrent refresh commit");
+            }
+        }
+    });
+
+    let mut state = (*base_state).clone();
+    state.auth_store = Some(Arc::new(hooked_store));
+    let state = Arc::new(state);
+
+    let (session, dpop) = authenticate_session_headers(&state, &bearer_headers(&session_id))
+        .await
+        .expect("request must retry after concurrent refresh commit and succeed");
+    assert_eq!(session.did, did);
+    assert_eq!(session.id.to_string(), session_id);
+    assert_eq!(session.access_token, "post-refresh-access-token");
+    assert_eq!(dpop.dpop_host_nonce, "nonce-after-refresh");
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "initial touch must fail on stale blob and retry once with the new record"
+    );
+
+    let full_window_floor_ms = ((SESSION_INDEX_TTL_SECONDS - 30) * 1000) as i64;
+    for (key, ttl_ms) in all_keys.iter().zip(pttls(&store, &all_keys).await) {
+        assert!(
+            ttl_ms > full_window_floor_ms,
+            "successful retry must slide {key} back to configured TTL: got {ttl_ms}ms"
+        );
+    }
+
+    // 2. If the record keeps changing on every attempt past the retry bound, return
+    //    503 TemporarilyUnavailable instead of 401 InvalidToken so the client does not sign out.
+    let churn_writer = store.clone();
+    let churn_sid = session_id.clone();
+    let churn_store = store.with_before_touch_hook(move |attempt| {
+        let churn_writer = churn_writer.clone();
+        let churn_sid = churn_sid.clone();
+        async move {
+            churn_writer
+                .upsert_session(make_session(
+                    did,
+                    &churn_sid,
+                    "https://pds.example.com",
+                    &format!("churn-access-token-{attempt}"),
+                    &format!("nonce-churn-{attempt}"),
+                    3600,
+                ))
+                .await
+                .expect("simulate continuous concurrent refresh commits");
+        }
+    });
+    let mut churn_state = (*base_state).clone();
+    churn_state.auth_store = Some(Arc::new(churn_store));
+    let churn_state = Arc::new(churn_state);
+
+    let err = authenticate_session_headers(&churn_state, &bearer_headers(&session_id))
+        .await
+        .err()
+        .expect("exhausted concurrent modification retries must fail with 503");
+    match err {
+        AppError::AtprotoResponse { status, error, .. } => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error, "TemporarilyUnavailable");
+        }
+        other => panic!("expected 503 TemporarilyUnavailable on retry exhaustion, got {other:?}"),
+    }
+
+    // 3. If the session is retired between read and touch, the retry sees the retirement
+    //    and returns 401 InvalidToken.
+    let retire_writer = store.clone();
+    let retire_sid = session_id.clone();
+    let retire_store = store.with_before_touch_hook(move |attempt| {
+        let retire_writer = retire_writer.clone();
+        let retire_sid = retire_sid.clone();
+        async move {
+            if attempt == 0 {
+                retire_writer
+                    .delete_session(&Did::parse(did.to_string()).unwrap(), &retire_sid)
+                    .await
+                    .expect("simulate concurrent logout retirement");
+            }
+        }
+    });
+    let mut retire_state = (*base_state).clone();
+    retire_state.auth_store = Some(Arc::new(retire_store));
+    let retire_state = Arc::new(retire_state);
+
+    let err = authenticate_session_headers(&retire_state, &bearer_headers(&session_id))
+        .await
+        .err()
+        .expect("session retired between read and touch must fail closed with 401");
+    match err {
+        AppError::AtprotoResponse { status, error, .. } => {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(error, "InvalidToken");
+        }
+        other => panic!("expected 401 InvalidToken after concurrent retirement, got {other:?}"),
     }
 }

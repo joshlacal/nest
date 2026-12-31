@@ -351,6 +351,10 @@ pub struct VerifiedSessionLookup {
     pub is_v1: bool,
 }
 
+/// Maximum number of lookup + verified-touch attempts when a concurrent refresh
+/// replaces the session record between read and touch.
+const MAX_LOOKUP_TOUCH_ATTEMPTS: usize = 3;
+
 /// Failure category for [`RedisAuthStore::lookup_and_get_session`].
 #[derive(Debug, thiserror::Error)]
 pub enum SessionLookupError {
@@ -358,6 +362,8 @@ pub enum SessionLookupError {
     Redis(#[from] redis::RedisError),
     #[error("Invalid or corrupt session envelope: {0}")]
     InvalidEnvelope(String),
+    #[error("Session record was concurrently modified during lookup")]
+    ConcurrentModification,
 }
 
 /// Bounded in-memory cache of `hashed_session_key -> oauth_profile` (`"catbird"` | `"catmos"`).
@@ -487,6 +493,10 @@ pub(crate) fn deserialize_client_session_data(
     serde_json::from_value(val)
 }
 
+type BeforeTouchHook = std::sync::Arc<
+    dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Redis-backed gateway session and OAuth state store.
 ///
 /// Key schema:
@@ -502,6 +512,7 @@ pub struct RedisAuthStore {
     encryption_key: [u8; 32],
     reconcile_cursor: std::sync::Arc<std::sync::atomic::AtomicU64>,
     oauth_profile: String,
+    before_touch_hook: Option<BeforeTouchHook>,
 }
 
 impl RedisAuthStore {
@@ -546,6 +557,7 @@ impl RedisAuthStore {
             encryption_key,
             reconcile_cursor: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             oauth_profile: default_oauth_profile(),
+            before_touch_hook: None,
         })
     }
 
@@ -564,6 +576,7 @@ impl RedisAuthStore {
             encryption_key,
             reconcile_cursor: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             oauth_profile: default_oauth_profile(),
+            before_touch_hook: None,
         })
     }
 
@@ -583,7 +596,22 @@ impl RedisAuthStore {
             encryption_key: self.encryption_key,
             reconcile_cursor: self.reconcile_cursor.clone(),
             oauth_profile: normalized,
+            before_touch_hook: self.before_touch_hook.clone(),
         }
+    }
+
+    /// Attach an async hook invoked immediately before `touch_verified_session_with_keys`
+    /// during [`Self::lookup_and_get_session`]. Intended for deterministic concurrency tests.
+    #[doc(hidden)]
+    pub fn with_before_touch_hook<F, Fut>(&self, hook: F) -> Self
+    where
+        F: Fn(usize) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut cloned = self.clone();
+        cloned.before_touch_hook =
+            Some(std::sync::Arc::new(move |attempt| Box::pin(hook(attempt))));
+        cloned
     }
 
     pub fn oauth_profile(&self) -> &str {
@@ -787,7 +815,13 @@ impl RedisAuthStore {
     /// `upgrade_retired` and `account_erasure`, resolves the DID, and returns the encrypted
     /// session envelope. Decrypts and validates the envelope once, then executes
     /// `touch_verified_session_with_keys` to preserve the existing sliding-TTL lifetime
-    /// behavior on verified reads while failing closed on concurrent retirement or erasure.
+    /// behavior on verified reads.
+    ///
+    /// If the CAS touch fails (for example because a concurrent token refresh replaced the
+    /// session record between the read and the touch), retries the lookup up to
+    /// `MAX_LOOKUP_TOUCH_ATTEMPTS` times. Returns `Ok(None)` only when the record is missing,
+    /// retired, or erased; returns `Err(SessionLookupError::ConcurrentModification)` if the
+    /// record is still changing after the final attempt.
     pub async fn lookup_and_get_session(
         &self,
         session_id: &str,
@@ -795,90 +829,103 @@ impl RedisAuthStore {
         let hmac_fp = self.fingerprint(session_id);
         let hashed_index_key = format!("{}session_index:{}", self.key_prefix, hmac_fp);
         let hashed_retired_key = format!("{}upgrade_retired:{}", self.key_prefix, hmac_fp);
+        let hashed_fp_index_key = self.session_fp_index_key(session_id);
 
         let mut conn = self.redis.clone();
-        let raw: Option<(String, String)> = LOOKUP_AND_GET_SESSION_SCRIPT
-            .key(&hashed_index_key)
-            .key(&hashed_retired_key)
-            .arg(&self.key_prefix)
-            .arg(&hmac_fp)
-            .invoke_async(&mut conn)
-            .await?;
 
-        let Some((did_str, encrypted)) = raw else {
-            return Ok(None);
-        };
+        for attempt in 0..MAX_LOOKUP_TOUCH_ATTEMPTS {
+            let raw: Option<(String, String)> = LOOKUP_AND_GET_SESSION_SCRIPT
+                .key(&hashed_index_key)
+                .key(&hashed_retired_key)
+                .arg(&self.key_prefix)
+                .arg(&hmac_fp)
+                .invoke_async(&mut conn)
+                .await?;
 
-        let did = Did::parse(did_str.as_str()).map_err(|e| {
-            SessionLookupError::InvalidEnvelope(format!("invalid session DID: {e}"))
-        })?;
-        let hashed_session_key = format!("{}session:{}_{}", self.key_prefix, did.as_str(), hmac_fp);
+            let Some((did_str, encrypted)) = raw else {
+                return Ok(None);
+            };
 
-        SESSION_DECRYPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (json, metadata, is_v1) = open_v2_with_metadata(
-            &self.encryption_key,
-            &encrypted,
-            "session",
-            &hashed_session_key,
-        )
-        .map_err(|e| {
-            SessionLookupError::InvalidEnvelope(format!("Session decryption failed: {e}"))
-        })?;
-
-        if let Some(meta_did) = metadata.did {
-            if meta_did != did.as_str() {
-                return Err(SessionLookupError::InvalidEnvelope(
-                    "Session DID mismatch with envelope metadata".into(),
-                ));
-            }
-        }
-
-        let session: ClientSessionData = deserialize_client_session_data(&json).map_err(|e| {
-            SessionLookupError::InvalidEnvelope(format!("Session deserialization failed: {e}"))
-        })?;
-        let session = validate_session_identity(session, &did, session_id)
-            .map_err(|e| SessionLookupError::InvalidEnvelope(e.to_string()))?;
-
-        let oauth_profile = extract_oauth_profile_from_session_json(&json);
-
-        let hashed_fp_index_key = self.session_fp_index_key(session_id);
-        let did_idx_key = self.did_index_key(did.as_str());
-        let erasure_key = self.account_erasure_key(did.as_str());
-        let touched = self
-            .touch_verified_session_with_keys(
-                did.as_str(),
-                &hmac_fp,
-                &hashed_session_key,
-                &hashed_index_key,
-                &hashed_retired_key,
-                &hashed_fp_index_key,
-                &did_idx_key,
-                &erasure_key,
-                &encrypted,
-            )
-            .await
-            .map_err(|e| match e {
-                SessionStoreError::Other(inner) => match inner.downcast::<redis::RedisError>() {
-                    Ok(redis_error) => SessionLookupError::Redis(*redis_error),
-                    Err(other) => SessionLookupError::InvalidEnvelope(other.to_string()),
-                },
-                SessionStoreError::Serde(err) => {
-                    SessionLookupError::InvalidEnvelope(err.to_string())
-                }
+            let did = Did::parse(did_str.as_str()).map_err(|e| {
+                SessionLookupError::InvalidEnvelope(format!("invalid session DID: {e}"))
             })?;
-        if !touched {
+            let hashed_session_key =
+                format!("{}session:{}_{}", self.key_prefix, did.as_str(), hmac_fp);
+
+            SESSION_DECRYPT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (json, metadata, is_v1) = open_v2_with_metadata(
+                &self.encryption_key,
+                &encrypted,
+                "session",
+                &hashed_session_key,
+            )
+            .map_err(|e| {
+                SessionLookupError::InvalidEnvelope(format!("Session decryption failed: {e}"))
+            })?;
+
+            if let Some(meta_did) = metadata.did {
+                if meta_did != did.as_str() {
+                    return Err(SessionLookupError::InvalidEnvelope(
+                        "Session DID mismatch with envelope metadata".into(),
+                    ));
+                }
+            }
+
+            let session: ClientSessionData =
+                deserialize_client_session_data(&json).map_err(|e| {
+                    SessionLookupError::InvalidEnvelope(format!(
+                        "Session deserialization failed: {e}"
+                    ))
+                })?;
+            let session = validate_session_identity(session, &did, session_id)
+                .map_err(|e| SessionLookupError::InvalidEnvelope(e.to_string()))?;
+
+            let oauth_profile = extract_oauth_profile_from_session_json(&json);
+
+            if let Some(hook) = &self.before_touch_hook {
+                hook(attempt).await;
+            }
+
+            let did_idx_key = self.did_index_key(did.as_str());
+            let erasure_key = self.account_erasure_key(did.as_str());
+            let touched = self
+                .touch_verified_session_with_keys(
+                    did.as_str(),
+                    &hmac_fp,
+                    &hashed_session_key,
+                    &hashed_index_key,
+                    &hashed_retired_key,
+                    &hashed_fp_index_key,
+                    &did_idx_key,
+                    &erasure_key,
+                    &encrypted,
+                )
+                .await
+                .map_err(|e| match e {
+                    SessionStoreError::Other(inner) => {
+                        match inner.downcast::<redis::RedisError>() {
+                            Ok(redis_error) => SessionLookupError::Redis(*redis_error),
+                            Err(other) => SessionLookupError::InvalidEnvelope(other.to_string()),
+                        }
+                    }
+                    SessionStoreError::Serde(err) => {
+                        SessionLookupError::InvalidEnvelope(err.to_string())
+                    }
+                })?;
+            if touched {
+                cache_session_oauth_profile(&hashed_session_key, &oauth_profile);
+                return Ok(Some(VerifiedSessionLookup {
+                    did,
+                    session,
+                    oauth_profile,
+                    is_v1,
+                }));
+            }
+
             SESSION_OAUTH_PROFILE_CACHE.remove(&hashed_session_key);
-            return Ok(None);
         }
 
-        cache_session_oauth_profile(&hashed_session_key, &oauth_profile);
-
-        Ok(Some(VerifiedSessionLookup {
-            did,
-            session,
-            oauth_profile,
-            is_v1,
-        }))
+        Err(SessionLookupError::ConcurrentModification)
     }
 
     async fn touch_verified_session(

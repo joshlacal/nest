@@ -255,7 +255,15 @@ async fn resolve_oauth_session(
             SessionLookupError::Redis(redis_err) => AppError::Redis(redis_err),
             SessionLookupError::InvalidEnvelope(reason) => {
                 tracing::warn!(reason = %reason, "Session envelope validation failed");
-                AppError::InvalidSession
+                AppError::AuthTemporarilyUnavailable(
+                    "Authentication service is temporarily unavailable. Please retry.".into(),
+                )
+            }
+            SessionLookupError::ConcurrentModification => {
+                tracing::warn!("Session record changed concurrently during lookup");
+                AppError::AuthTemporarilyUnavailable(
+                    "Authentication service is temporarily unavailable. Please retry.".into(),
+                )
             }
         })?
         .ok_or(AppError::InvalidSession)?;
