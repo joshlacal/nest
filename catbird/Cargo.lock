@@ -630,7 +630,6 @@ dependencies = [
  "hyper-rustls 0.26.0",
  "ipnet",
  "jose-jwk",
- "lazy_static",
  "multibase",
  "p256 0.13.2",
  "petrel",
