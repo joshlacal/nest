@@ -452,13 +452,14 @@ jobs:
 
   ci-gate:
     name: nest CI gate
-    needs: [changes, static-checks, test, provenance-selftest, circle-appview-shuttle, catbird-disposable-stores, dockerfile-changes, validate-dockerfiles]
+    needs: [security, changes, static-checks, test, provenance-selftest, circle-appview-shuttle, catbird-disposable-stores, dockerfile-changes, validate-dockerfiles]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify required jobs succeeded or were skipped
         env:
+          SECURITY_RESULT: ${{ needs.security.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
           TEST_RESULT: ${{ needs.test.result }}
@@ -469,7 +470,11 @@ jobs:
           DOCKERFILE_RESULT: ${{ needs.validate-dockerfiles.result }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} provenance-selftest=${PROVENANCE_SELFTEST_RESULT} circle-appview-shuttle=${CIRCLE_APPVIEW_SHUTTLE_RESULT} catbird-disposable-stores=${CATBIRD_DISPOSABLE_STORES_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
+          echo "security=${SECURITY_RESULT} changes=${CHANGES_RESULT} static-checks=${STATIC_CHECKS_RESULT} test=${TEST_RESULT} provenance-selftest=${PROVENANCE_SELFTEST_RESULT} circle-appview-shuttle=${CIRCLE_APPVIEW_SHUTTLE_RESULT} catbird-disposable-stores=${CATBIRD_DISPOSABLE_STORES_RESULT} dockerfile-changes=${DOCKERFILE_CHANGES_RESULT} validate-dockerfiles=${DOCKERFILE_RESULT}"
+          if [ "$SECURITY_RESULT" != "success" ]; then
+            echo "security job did not succeed: $SECURITY_RESULT" >&2
+            exit 1
+          fi
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "changes job did not succeed: $CHANGES_RESULT" >&2
             exit 1

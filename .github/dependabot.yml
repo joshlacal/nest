@@ -10,25 +10,3 @@ updates:
       github-actions:
         patterns:
           - "*"
-
-  - package-ecosystem: "cargo"
-    directory: "/catbird"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    groups:
-      catbird-cargo:
-        patterns:
-          - "*"
-
-  - package-ecosystem: "cargo"
-    directory: "/circle-appview"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5
-    groups:
-      circle-appview-cargo:
-        patterns:
-          - "*"
