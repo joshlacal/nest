@@ -22,7 +22,10 @@ pub mod petrel_storage;
 pub mod proxy_response;
 pub mod push;
 pub(crate) mod redis_auth_store;
-pub use redis_auth_store::{fingerprint_id, SESSION_INDEX_TTL_SECONDS};
+pub use redis_auth_store::{
+    fingerprint_id, session_decrypt_count, SessionLookupError, VerifiedSessionLookup,
+    SESSION_INDEX_TTL_SECONDS,
+};
 pub mod redis_crypto;
 pub mod revocation;
 pub mod service_auth;

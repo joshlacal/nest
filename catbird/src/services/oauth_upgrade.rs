@@ -33,6 +33,17 @@ use super::redis_crypto::{open_v2_with_metadata, seal_v2_with_metadata, Envelope
 /// Fixed server-side callback URL for progressive OAuth scope upgrades
 pub const DEFAULT_UPGRADE_CALLBACK_URL: &str = "https://catbird.blue/oauth/permission-callback";
 
+/// Default canonical origin for progressive OAuth scope upgrades (Catbird native default)
+pub const DEFAULT_UPGRADE_CANONICAL_ORIGIN: &str = "https://catbird.blue";
+
+fn default_upgrade_redirect_to() -> String {
+    DEFAULT_UPGRADE_CALLBACK_URL.to_string()
+}
+
+fn default_upgrade_canonical_origin() -> String {
+    DEFAULT_UPGRADE_CANONICAL_ORIGIN.to_string()
+}
+
 /// Supported allowlisted progressive upgrade scopes
 pub const ALLOWED_UPGRADE_SCOPES: &[&str] = &[
     "identity:handle",
@@ -755,6 +766,10 @@ pub struct UpgradeFlowState {
     pub expected_old_session_blob: String,
     #[serde(default = "crate::services::redis_auth_store::default_oauth_profile")]
     pub oauth_profile: String,
+    #[serde(default = "default_upgrade_redirect_to")]
+    pub redirect_to: String,
+    #[serde(default = "default_upgrade_canonical_origin")]
+    pub canonical_origin: String,
 }
 
 /// Inactive candidate session staged in Redis prior to commit.
@@ -951,13 +966,20 @@ impl OAuthUpgradeService {
         )
     }
 
-    pub fn exchange_key(&self, old_session_id: &str, code: &str, browser_nonce: &str) -> String {
+    pub fn exchange_key(
+        &self,
+        old_session_id: &str,
+        code: &str,
+        browser_nonce: &str,
+        canonical_origin: &str,
+    ) -> String {
         format!(
-            "{}upgrade_exchange:{}:{}:{}",
+            "{}upgrade_exchange:{}:{}:{}:{}",
             self.key_prefix,
             self.fingerprint(old_session_id),
             self.fingerprint(code),
-            self.fingerprint(browser_nonce)
+            self.fingerprint(browser_nonce),
+            self.fingerprint(canonical_origin)
         )
     }
 
@@ -1005,7 +1027,7 @@ impl OAuthUpgradeService {
         &self.encryption_key
     }
 
-    /// Start a progressive OAuth upgrade flow.
+    /// Start a progressive OAuth upgrade flow using the default Catbird callback target and origin.
     ///
     /// Current grants retired from the current client registration are not
     /// carried into PAR. They are removed by the replacement session at commit;
@@ -1018,6 +1040,35 @@ impl OAuthUpgradeService {
         registered_max_scopes: &[String],
         additional_scopes: &[String],
         browser_nonce: &str,
+    ) -> Result<UpgradeStartResult, UpgradeError> {
+        self.start_upgrade_flow_with_redirect(
+            old_session_id,
+            old_did,
+            current_scopes,
+            registered_max_scopes,
+            additional_scopes,
+            browser_nonce,
+            &self.callback_url,
+            DEFAULT_UPGRADE_CANONICAL_ORIGIN,
+        )
+        .await
+    }
+
+    /// Start a progressive OAuth upgrade flow bound to a validated per-flow redirect target and canonical origin.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicitly passes per-flow redirect_to and canonical_origin alongside upgrade flow parameters"
+    )]
+    pub async fn start_upgrade_flow_with_redirect(
+        &self,
+        old_session_id: &str,
+        old_did: &str,
+        current_scopes: &[String],
+        registered_max_scopes: &[String],
+        additional_scopes: &[String],
+        browser_nonce: &str,
+        redirect_to: &str,
+        canonical_origin: &str,
     ) -> Result<UpgradeStartResult, UpgradeError> {
         if !is_valid_browser_nonce(browser_nonce) {
             return Err(UpgradeError::InvalidBrowserNonce);
@@ -1088,6 +1139,8 @@ impl OAuthUpgradeService {
             created_at: current_timestamp_secs(),
             expected_old_session_blob: old_sess_str,
             oauth_profile: oauth_profile.clone(),
+            redirect_to: redirect_to.to_string(),
+            canonical_origin: canonical_origin.to_string(),
         };
 
         let json = serde_json::to_string(&flow_state)?;
@@ -1134,26 +1187,28 @@ impl OAuthUpgradeService {
         Ok(UpgradeStartResult {
             state,
             requested_scopes,
-            callback_url: self.callback_url.clone(),
+            callback_url: redirect_to.to_string(),
             oauth_profile,
         })
     }
 
-    /// Read the OAuth client profile bound to a pending upgrade flow without consuming it.
-    pub async fn peek_flow_oauth_profile(&self, state: &str) -> String {
+    /// Read the OAuth client profile and redirect target bound to a pending upgrade flow without consuming it.
+    pub async fn peek_flow_metadata(&self, state: &str) -> Option<(String, String)> {
         let mut conn = self.redis.clone();
         let flow_k = self.flow_key(state);
-        let Ok(Some(encrypted)) = conn.get::<_, Option<String>>(&flow_k).await else {
-            return crate::services::redis_auth_store::default_oauth_profile();
-        };
-        let Ok((json, _, _)) =
-            open_v2_with_metadata(self.enc_key(), &encrypted, "upgrade_flow", &flow_k)
-        else {
-            return crate::services::redis_auth_store::default_oauth_profile();
-        };
-        serde_json::from_str::<UpgradeFlowState>(&json)
-            .map(|f| f.oauth_profile)
-            .unwrap_or_else(|_| crate::services::redis_auth_store::default_oauth_profile())
+        let encrypted = conn.get::<_, Option<String>>(&flow_k).await.ok()??;
+        let (json, _, _) =
+            open_v2_with_metadata(self.enc_key(), &encrypted, "upgrade_flow", &flow_k).ok()?;
+        let flow = serde_json::from_str::<UpgradeFlowState>(&json).ok()?;
+        Some((flow.oauth_profile, flow.redirect_to))
+    }
+
+    /// Read the OAuth client profile bound to a pending upgrade flow without consuming it.
+    pub async fn peek_flow_oauth_profile(&self, state: &str) -> String {
+        self.peek_flow_metadata(state)
+            .await
+            .map(|(profile, _)| profile)
+            .unwrap_or_else(crate::services::redis_auth_store::default_oauth_profile)
     }
 
     /// Clean up a cancelled or denied upgrade flow without touching the active session.
@@ -1396,6 +1451,7 @@ impl OAuthUpgradeService {
             &exchange_state.old_session_id,
             &exchange_code,
             &flow.browser_nonce,
+            &flow.canonical_origin,
         );
         let ex_meta = EnvelopeMetadata::new(
             "upgrade_exchange",
@@ -1434,17 +1490,23 @@ impl OAuthUpgradeService {
         })
     }
 
-    /// Exchange code + browser nonce for candidate session info (`POST /auth/upgrade/exchange`).
+    /// Exchange code + browser nonce + canonical origin for candidate session info (`POST /auth/upgrade/exchange`).
     ///
-    /// Uses composite key lookup so wrong bearer/nonce cannot consume legitimate records.
+    /// Uses composite key lookup so wrong bearer/nonce/origin cannot consume legitimate records.
     pub async fn exchange_candidate(
         &self,
         old_session_id: &str,
         exchange_code: &str,
         browser_nonce: &str,
+        canonical_origin: &str,
     ) -> Result<UpgradeExchangeResult, UpgradeError> {
         let mut conn = self.redis.clone();
-        let ex_key = self.exchange_key(old_session_id, exchange_code, browser_nonce);
+        let ex_key = self.exchange_key(
+            old_session_id,
+            exchange_code,
+            browser_nonce,
+            canonical_origin,
+        );
 
         let raw: Option<String> = conn.get_del(&ex_key).await?;
         let Some(encrypted) = raw else {
@@ -2728,6 +2790,8 @@ mod tests {
             created_at: 1700000000,
             expected_old_session_blob: "old_blob".to_string(),
             oauth_profile: "catbird".to_string(),
+            redirect_to: DEFAULT_UPGRADE_CALLBACK_URL.to_string(),
+            canonical_origin: DEFAULT_UPGRADE_CANONICAL_ORIGIN.to_string(),
         };
         let flow_json = serde_json::to_string(&flow_state).unwrap();
         let sealed = seal_v2_with_metadata(&TEST_KEY, &flow_json, &meta).unwrap();
@@ -2761,6 +2825,24 @@ mod tests {
             decrypted_meta.lineage.as_deref(),
             Some(computed_lineage_fp.as_str())
         );
+    }
+
+    #[test]
+    fn test_inflight_upgrade_flow_state_defaults_redirect_and_origin() {
+        let inflight_json = r#"{
+            "state": "upg_inflight_123",
+            "old_session_id": "550e8400-e29b-41d4-a716-446655440000",
+            "old_did": "did:plc:ragtjsm2j2vknq6z",
+            "requested_scopes": ["atproto", "identity:handle"],
+            "browser_nonce": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP1",
+            "created_at": 1700000000,
+            "expected_old_session_blob": "sealed_old_blob",
+            "oauth_profile": "catbird"
+        }"#;
+        let flow: UpgradeFlowState =
+            serde_json::from_str(inflight_json).expect("in-flight flow should deserialize");
+        assert_eq!(flow.redirect_to, DEFAULT_UPGRADE_CALLBACK_URL);
+        assert_eq!(flow.canonical_origin, DEFAULT_UPGRADE_CANONICAL_ORIGIN);
     }
 }
 
@@ -2929,9 +3011,12 @@ mod disposable_fence_tests {
         let pending = fixture.service.pending_upgrade_key(&old);
         let flow = fixture.service.flow_key("synthetic-flow");
         let candidate_key = fixture.service.candidate_key(&candidate);
-        let exchange = fixture
-            .service
-            .exchange_key(&old, "synthetic-code", "synthetic-nonce");
+        let exchange = fixture.service.exchange_key(
+            &old,
+            "synthetic-code",
+            "synthetic-nonce",
+            DEFAULT_UPGRADE_CANONICAL_ORIGIN,
+        );
         for key in [&retired, &fence, &pending, &flow, &candidate_key, &exchange] {
             fixture.keys.insert(key.clone());
         }

@@ -140,6 +140,14 @@ pub(crate) fn v3_prefix(prefix: &str) -> String {
     }
 }
 
+const CHECK_MIRROR: &str = r#"
+if redis.call('EXISTS',KEYS[3],KEYS[4]) ~= 0 then return {0} end
+local old=redis.call('GET',KEYS[2])
+if not old then return {0} end
+if old == redis.call('HGET',KEYS[1],'nest.mirror') then return {1,old} end
+return {2,old}
+"#;
+
 // An old binary, logout, or account erasure can invalidate the v3 copy.
 // Every operation by a cached client must observe those fences too.
 const READ_FIELD: &str = r#"
@@ -204,6 +212,15 @@ local ttl = redis.call('PTTL',KEYS[2])
 if ttl >= 0 then redis.call('PEXPIRE',KEYS[1],ttl) else redis.call('EXPIRE',KEYS[1],ARGV[3]) end
 return 1
 "#;
+
+static CHECK_MIRROR_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(CHECK_MIRROR));
+static READ_FIELD_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(READ_FIELD));
+static WRITE_FIELD_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(WRITE_FIELD));
+static CONVERT_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(CONVERT));
 
 /// Validate an encrypted v2 session without touching Redis. Returns whether
 /// its access token has already expired. Errors contain only reason categories.
@@ -358,16 +375,8 @@ impl RedisSessionSecrets {
         let mut conn = self.conn.clone();
         // Up to three retries if a concurrent reader rotated the encrypted v2 grant.
         for _ in 0..3 {
-            let script = redis::Script::new(
-                r#"
-              if redis.call('EXISTS',KEYS[3],KEYS[4]) ~= 0 then return {0} end
-              local old=redis.call('GET',KEYS[2])
-              if not old then return {0} end
-              if old == redis.call('HGET',KEYS[1],'nest.mirror') then return {1,old} end
-              return {2,old}"#,
-            );
             let (status, raw) = self.read_result(
-                self.fields(&script)
+                self.fields(&CHECK_MIRROR_SCRIPT)
                     .invoke_async(&mut conn)
                     .await
                     .map_err(unavailable)?,
@@ -414,8 +423,7 @@ impl RedisSessionSecrets {
             } else {
                 raw.clone()
             };
-            let script = redis::Script::new(CONVERT);
-            let mut op = self.fields(&script);
+            let mut op = self.fields(&CONVERT_SCRIPT);
             op.arg(&raw)
                 .arg(&mirror)
                 .arg(self.ttl)
@@ -471,9 +479,8 @@ impl RedisSessionSecrets {
     }
 
     async fn read(&self, field: &str) -> Result<Option<String>, StoreError> {
-        let script = redis::Script::new(READ_FIELD);
         let (status, value) = self.read_result(
-            self.fields(&script)
+            self.fields(&READ_FIELD_SCRIPT)
                 .arg(field)
                 .invoke_async(&mut self.conn.clone())
                 .await
@@ -534,7 +541,6 @@ impl RedisSessionSecrets {
             .map(|did| self.sealed("nest.owner", did.as_bytes()))
             .transpose()?
             .unwrap_or_default();
-        let script = redis::Script::new(WRITE_FIELD);
 
         // Retry a small fixed number of times when only the v2 mirror changed
         // (e.g. a concurrent `update_session_handle`) while the field itself
@@ -552,7 +558,7 @@ impl RedisSessionSecrets {
                     hook().await;
                 }
             }
-            let mut op = self.fields(&script);
+            let mut op = self.fields(&WRITE_FIELD_SCRIPT);
             if let Some(did) = owner {
                 op.key(format!("{}{did}", self.erasure_prefix));
             }

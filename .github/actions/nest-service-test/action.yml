@@ -28,7 +28,8 @@ runs:
     # The gateway's intel proxy end-to-end test starts a real catbird-intel
     # Bun server from ../../catbird-intel when the private sibling checkout is
     # available. catbird-intel is private on GitHub, so public CI clones it
-    # only when CATBIRD_INTEL_READ_TOKEN is configured.
+    # only when CATBIRD_INTEL_READ_TOKEN is configured (mandatory private E2E
+    # enforcement lives in the gated catbird-intel-e2e.yml workflow).
     - name: Check catbird-intel access token
       id: intel-token
       if: inputs.service == 'catbird'
@@ -38,13 +39,14 @@ runs:
       run: |
         if [ -n "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
           echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "CATBIRD_REQUIRE_INTEL_E2E=1" >> "$GITHUB_ENV"
         else
           echo "available=false" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Clone catbird-intel for the intel proxy end-to-end test
       if: inputs.service == 'catbird' && steps.intel-token.outputs.available == 'true'
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: joshlacal/catbird-intel
         path: catbird-intel
@@ -88,7 +90,7 @@ runs:
         components: clippy
 
     - name: Cache Rust dependencies
-      uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: nest/${{ inputs.service }}
 

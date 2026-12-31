@@ -226,71 +226,86 @@ pub async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-/// Resolve a session with automatic token refresh.
+/// Resolve a session using the combined Redis read fast path with lazy refresh.
 ///
-/// iOS sends only session_id. We use the session_index to look up the DID,
-/// then call SessionRegistry.get() which handles token refresh atomically
-/// using in-process DashMap mutex (no Redis distributed locks needed).
+/// 1. Executes `lookup_and_get_session`: one read-only Lua script checking
+///    `upgrade_retired` and `account_erasure`, resolving the DID, and fetching the
+///    encrypted envelope; one AES-256-GCM decryption and identity verification; and
+///    the verified sliding-TTL touch (preserving existing session lifetime behavior).
+/// 2. If the access token is fresh and valid (not v1, valid DPoP token, and `expires_at`
+///    beyond `PROACTIVE_REFRESH_MARGIN_SECS`), bypasses `run_detached` and
+///    `GatewayOAuth::refreshed` completely.
+/// 3. Otherwise falls through to `get_refreshed_session` on its own detached task so a
+///    dropped request never loses a single-use refresh token.
 async fn resolve_oauth_session(
     state: &AppState,
     auth_store: &crate::services::RedisAuthStore,
     session_id: &str,
 ) -> Result<(CatbirdSession, SessionDpopData), AppError> {
-    use petrel_core::Did;
+    use crate::services::redis_auth_store::SessionLookupError;
 
     // Strict UUID validation — reject malformed session IDs immediately
     let session_uuid = uuid::Uuid::parse_str(session_id).map_err(|_| AppError::InvalidSession)?;
 
-    // Step 1: Look up DID from session index
-    let did_str = auth_store
-        .lookup_did_for_session(session_id)
+    // Step 1: Single-RTT Redis lookup, retirement/erasure check, and envelope decryption
+    let lookup = auth_store
+        .lookup_and_get_session(session_id)
         .await
-        .map_err(AppError::Redis)?
+        .map_err(|e| match e {
+            SessionLookupError::Redis(redis_err) => AppError::Redis(redis_err),
+            SessionLookupError::InvalidEnvelope(reason) => {
+                tracing::warn!(reason = %reason, "Session envelope validation failed");
+                AppError::AuthTemporarilyUnavailable(
+                    "Authentication service is temporarily unavailable. Please retry.".into(),
+                )
+            }
+            SessionLookupError::ConcurrentModification => {
+                tracing::warn!("Session record changed concurrently during lookup");
+                AppError::AuthTemporarilyUnavailable(
+                    "Authentication service is temporarily unavailable. Please retry.".into(),
+                )
+            }
+        })?
         .ok_or(AppError::InvalidSession)?;
 
-    let did = Did::parse(did_str.as_str()).map_err(|_| AppError::InvalidSession)?;
+    let did = lookup.did;
+    let did_str = did.as_str().to_owned();
 
-    // Step 1b: Resolve which OAuth client profile owns this session so token refresh
-    // uses the matching confidential client metadata (`catbird` vs `catmos`).
-    // Fast-path: skip Redis + AES-256-GCM decryption when only one profile is configured
-    // or when the immutable session->profile mapping is already cached in memory
-    // (`get_refreshed_session` below still enforces authoritative Redis retirement/erasure).
-    let oauth_client = if state.catmos_oauth_client.is_none() {
-        state
-            .oauth_client
-            .as_ref()
-            .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?
+    // Step 2: Fast path when access token is fresh and valid; otherwise run detached refresh
+    let session_data = if !crate::services::session_refresh::session_needs_refresh(
+        &lookup.session,
+        lookup.is_v1,
+        Utc::now(),
+    ) {
+        lookup.session
     } else {
-        let oauth_profile = match auth_store.cached_session_oauth_profile(&did_str, session_id) {
-            Some(cached) => cached,
-            None => auth_store
-                .lookup_session_oauth_profile(&did_str, session_id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(crate::services::redis_auth_store::default_oauth_profile),
-        };
-        state
-            .oauth_client_for_profile(&oauth_profile)
-            .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?
-    };
-
-    // Step 2: Get the session, refreshing its tokens if they are about to expire. The read
-    // runs on its own task: a client that drops this request must not take a refresh in
-    // flight down with it (see `services::session_refresh`).
-    let session_data = crate::services::session_refresh::get_refreshed_session(
-        oauth_client,
-        did.as_str(),
-        session_id,
-    )
-    .await
-    .map_err(|e| {
-        if e.is_permanent() {
-            AppError::SessionExpired
+        let oauth_client = if state.catmos_oauth_client.is_none() {
+            state
+                .oauth_client
+                .as_ref()
+                .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?
         } else {
-            AppError::AuthTemporarilyUnavailable("Failed to refresh the session".into())
-        }
-    })?;
+            state
+                .oauth_client_for_profile(&lookup.oauth_profile)
+                .ok_or_else(|| AppError::Internal("OAuth client not configured".into()))?
+        };
+
+        // Run the refresh on its own task: a client that drops this request must not
+        // take a refresh in flight down with it (see `services::session_refresh`).
+        crate::services::session_refresh::get_refreshed_session(
+            oauth_client,
+            did.as_str(),
+            session_id,
+        )
+        .await
+        .map_err(|e| {
+            if e.is_permanent() {
+                AppError::SessionExpired
+            } else {
+                AppError::AuthTemporarilyUnavailable("Failed to refresh the session".into())
+            }
+        })?
+    };
 
     // Step 3: Convert ClientSessionData → CatbirdSession for backward compatibility
     let expires_at = session_data

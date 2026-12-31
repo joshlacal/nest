@@ -33,6 +33,8 @@ use labels::{
 
 /// Largest `queryLabels` page body we will read.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest non-2xx error body we will read when checking for wildcard refusal.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Page size requested from Ozone (the lexicon maximum is 250).
 const PAGE_LIMIT: usize = 250;
 /// Upper bound on `queryLabels` requests in one reconcile pass.
@@ -218,22 +220,18 @@ async fn query_bucket(
         .map_err(anyhow::Error::from)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body_bytes = crate::auth::read_bounded_response_bytes(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body_bytes);
         if status == reqwest::StatusCode::BAD_REQUEST && body.contains("wildcard") {
             return Err(ReconcileError::WildcardsDisabled);
         }
         return Err(anyhow::anyhow!("queryLabels returned HTTP {status}").into());
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len as usize > MAX_PAGE_BYTES)
-    {
-        return Err(anyhow::anyhow!("queryLabels page too large").into());
-    }
-    let body = response.bytes().await.map_err(anyhow::Error::from)?;
-    if body.len() > MAX_PAGE_BYTES {
-        return Err(anyhow::anyhow!("queryLabels page too large").into());
-    }
+    let body = crate::auth::read_bounded_response_bytes(response, MAX_PAGE_BYTES)
+        .await
+        .map_err(|e| anyhow::anyhow!("queryLabels page read failed: {e}"))?;
     let page: QueryLabelsOutput = serde_json::from_slice(&body).map_err(anyhow::Error::from)?;
     if page.labels.len() >= PAGE_LIMIT {
         return Ok(None);
@@ -361,4 +359,192 @@ pub async fn spawn_label_poller(
     let (tx, rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(run_label_poller(pool, http, cfg, rx));
     Some((handle, tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        query_bucket, ModerationLabelConfig, ReconcileError, MAX_ERROR_BODY_BYTES, MAX_PAGE_BYTES,
+    };
+    use crate::moderation::labels::LabelBucket;
+    use axum::{
+        body::Body,
+        http::{header, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    fn test_cfg(base_url: String) -> ModerationLabelConfig {
+        ModerationLabelConfig {
+            labeler_did: "did:plc:labelertest12345678901234".to_string(),
+            labeler_url: base_url,
+            enforced_labels: vec!["!takedown".to_string()],
+            poll_interval: Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn query_bucket_detects_wildcards_disabled_on_bounded_400() {
+        let app = Router::new().route(
+            "/xrpc/com.atproto.label.queryLabels",
+            get(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"InvalidRequest","message":"wildcard queries disabled"}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = test_cfg(format!("http://{addr}"));
+        let bucket = LabelBucket::Prefix("did:".to_string());
+        let err = query_bucket(&reqwest::Client::new(), &cfg, &bucket)
+            .await
+            .expect_err("400 wildcard refusal must return WildcardsDisabled");
+
+        assert!(
+            matches!(err, ReconcileError::WildcardsDisabled),
+            "expected WildcardsDisabled, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_bucket_caps_oversized_error_body_without_buffering_full_payload() {
+        let bytes_streamed = Arc::new(AtomicUsize::new(0));
+        let bytes_streamed_clone = bytes_streamed.clone();
+        let total_chunks = 256usize;
+        let chunk_size = 32 * 1024usize; // 8 MiB total
+
+        let app = Router::new().route(
+            "/xrpc/com.atproto.label.queryLabels",
+            get(move || {
+                let counter = bytes_streamed_clone.clone();
+                async move {
+                    let stream = futures_util::stream::unfold(0usize, move |sent| {
+                        let counter = counter.clone();
+                        async move {
+                            if sent >= total_chunks {
+                                return None;
+                            }
+                            let chunk = bytes::Bytes::from(vec![b'e'; chunk_size]);
+                            counter.fetch_add(chunk.len(), Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            Some((Ok::<_, std::io::Error>(chunk), sent + 1))
+                        }
+                    });
+                    (StatusCode::INTERNAL_SERVER_ERROR, Body::from_stream(stream)).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = test_cfg(format!("http://{addr}"));
+        let bucket = LabelBucket::Prefix("did:".to_string());
+        let err = query_bucket(&reqwest::Client::new(), &cfg, &bucket)
+            .await
+            .expect_err("500 response must return error");
+
+        assert!(matches!(err, ReconcileError::Other(_)));
+        let streamed = bytes_streamed.load(Ordering::SeqCst);
+        let full_body_bytes = total_chunks * chunk_size;
+        assert!(
+            streamed < full_body_bytes,
+            "oversized error body should abort early (streamed {streamed} of {full_body_bytes}, cap={MAX_ERROR_BODY_BYTES})"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_bucket_caps_oversized_chunked_200_response_at_max_page_bytes() {
+        let bytes_streamed = Arc::new(AtomicUsize::new(0));
+        let bytes_streamed_clone = bytes_streamed.clone();
+        let total_chunks = 256usize;
+        let chunk_size = 64 * 1024usize; // 16 MiB total > MAX_PAGE_BYTES (4 MiB)
+
+        let app = Router::new().route(
+            "/xrpc/com.atproto.label.queryLabels",
+            get(move || {
+                let counter = bytes_streamed_clone.clone();
+                async move {
+                    let stream = futures_util::stream::unfold(0usize, move |sent| {
+                        let counter = counter.clone();
+                        async move {
+                            if sent >= total_chunks {
+                                return None;
+                            }
+                            let chunk = bytes::Bytes::from(vec![b' '; chunk_size]);
+                            counter.fetch_add(chunk.len(), Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            Some((Ok::<_, std::io::Error>(chunk), sent + 1))
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Body::from_stream(stream),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = test_cfg(format!("http://{addr}"));
+        let bucket = LabelBucket::Prefix("did:".to_string());
+        let err = query_bucket(&reqwest::Client::new(), &cfg, &bucket)
+            .await
+            .expect_err("oversized chunked 200 response must be rejected");
+
+        assert!(matches!(err, ReconcileError::Other(_)));
+        let streamed = bytes_streamed.load(Ordering::SeqCst);
+        let full_body_bytes = total_chunks * chunk_size;
+        assert!(
+            streamed < full_body_bytes,
+            "oversized chunked 200 response should abort early (streamed {streamed} of {full_body_bytes}, cap={MAX_PAGE_BYTES})"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_bucket_accepts_valid_bounded_200_response() {
+        let app = Router::new().route(
+            "/xrpc/com.atproto.label.queryLabels",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"labels":[]}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = test_cfg(format!("http://{addr}"));
+        let bucket = LabelBucket::Prefix("did:".to_string());
+        let rows = query_bucket(&reqwest::Client::new(), &cfg, &bucket)
+            .await
+            .expect("valid 200 response should succeed");
+
+        assert_eq!(rows.as_ref().map(Vec::len), Some(0));
+    }
 }

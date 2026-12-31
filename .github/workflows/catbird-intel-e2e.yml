@@ -1,0 +1,122 @@
+name: catbird-intel E2E
+
+# Runs the mandatory live catbird-intel Bun end-to-end proxy test against the
+# private joshlacal/catbird-intel sibling repository.
+#
+# Gated at the job level so unprovisioned environments and fork pull requests
+# report `skipped` rather than failing public CI or substituting a fake
+# `success` result. Once CATBIRD_INTEL_READ_TOKEN is provisioned in repository
+# secrets, set repository variable CATBIRD_INTEL_E2E_ENABLED=true to enable
+# automatic enforcement on main and same-repo pull requests (or trigger via
+# workflow_dispatch). Whenever the job runs, it fails closed if the token or
+# private checkout is missing.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catbird-intel-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  # Debug info roughly triples the test target size and is not needed in CI.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CATBIRD_REQUIRE_INTEL_E2E: "1"
+
+jobs:
+  intel-e2e:
+    name: catbird-intel E2E
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.CATBIRD_INTEL_E2E_ENABLED == 'true' &&
+       (github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Require catbird-intel access token
+        env:
+          CATBIRD_INTEL_READ_TOKEN: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${CATBIRD_INTEL_READ_TOKEN:-}" ]; then
+            echo "::error::CATBIRD_INTEL_READ_TOKEN is required to run mandatory catbird-intel E2E verification."
+            cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ### catbird-intel E2E failed closed
+
+          `CATBIRD_INTEL_READ_TOKEN` is unset. Provision `CATBIRD_INTEL_READ_TOKEN` in repository secrets so the private `joshlacal/catbird-intel` checkout and live E2E proxy verification can run.
+          EOF
+            exit 1
+          fi
+
+      - name: Checkout nest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: nest
+          persist-credentials: false
+
+      - name: Clone pinned Petrel siblings
+        run: |
+          set -euo pipefail
+          conf=nest/scripts/canonical-sibling-provenance.conf
+          petrel=$(awk -F= '$1 == "PETREL_COMMIT" {print $2}' "$conf")
+          overlay=$(awk -F= '$1 == "PETREL_CATBIRD_COMMIT" {print $2}' "$conf")
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git Petrel
+          git -C Petrel checkout --detach "$petrel"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git PetrelCatbird
+          git -C PetrelCatbird checkout --detach "$overlay"
+
+      - name: Clone catbird-intel for the intel proxy end-to-end test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: joshlacal/catbird-intel
+          path: catbird-intel
+          token: ${{ secrets.CATBIRD_INTEL_READ_TOKEN }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install catbird-intel dependencies
+        working-directory: catbird-intel
+        run: bun install --frozen-lockfile
+
+      - name: Read rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' nest/rust-toolchain.toml | head -n1)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: nest/catbird
+
+      - name: Fetch locked dependencies
+        working-directory: nest/catbird
+        run: cargo fetch --locked
+
+      - name: Verify sibling provenance
+        run: nest/scripts/check-canonical-sibling-provenance.sh catbird
+
+      - name: Run mandatory catbird-intel live E2E test
+        working-directory: nest/catbird
+        run: cargo test --locked --test intel_xrpc_proxy_tests intel_proxy_end_to_end_live_es256_jwt_verified_by_catbird_intel -- --exact
