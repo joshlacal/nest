@@ -38,6 +38,8 @@ struct SessionBinding {
     erasure: String,
 }
 
+type BeforeMirrorWriteHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct RedisSessionSecrets {
     conn: ConnectionManager,
@@ -47,6 +49,7 @@ pub struct RedisSessionSecrets {
     ttl: u64,
     erasure_prefix: String,
     binding: Option<SessionBinding>,
+    before_mirror_write: Option<BeforeMirrorWriteHook>,
 }
 
 /// Why a session could not be loaded for use.
@@ -158,9 +161,11 @@ if #KEYS == 4 then
   if redis.call('EXISTS',KEYS[3],KEYS[4]) ~= 0 then return -1 end
   local old = redis.call('GET',KEYS[2])
   if not old or old ~= redis.call('HGET',KEYS[1],'nest.mirror') then return -1 end
-  if ARGV[6] ~= '' and old ~= ARGV[6] then return 0 end
+  if ARGV[2] ~= '*' and (redis.call('HGET',KEYS[1],ARGV[1]) or '') ~= ARGV[2] then return 0 end
+  if ARGV[6] ~= '' and old ~= ARGV[6] then return 2 end
+elseif ARGV[2] ~= '*' and (redis.call('HGET',KEYS[1],ARGV[1]) or '') ~= ARGV[2] then
+  return 0
 end
-if ARGV[2] ~= '*' and (redis.call('HGET',KEYS[1],ARGV[1]) or '') ~= ARGV[2] then return 0 end
 if ARGV[3] == '' then
   redis.call('HDEL',KEYS[1],ARGV[1])
 else
@@ -241,7 +246,17 @@ impl RedisSessionSecrets {
                 retired: store.retired_key(session_id),
                 erasure: store.account_erasure_key(did.as_str()),
             }),
+            before_mirror_write: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_before_mirror_write_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    {
+        self.before_mirror_write = Some(Arc::new(hook));
+        self
     }
 
     pub fn flow_store(store: &RedisAuthStore, route: &str) -> Result<SessionStore, StoreError> {
@@ -257,6 +272,7 @@ impl RedisSessionSecrets {
             ttl: 600,
             erasure_prefix: format!("{}account_erasure:", store.key_prefix()),
             binding: None,
+            before_mirror_write: None,
         };
         backend.typed()
     }
@@ -506,51 +522,66 @@ impl RedisSessionSecrets {
             .map(|data| self.sealed(field, data))
             .transpose()?
             .unwrap_or_default();
-        let mut mirror = (String::new(), String::new());
-        if let Some(b) = &self.binding {
-            if field == format!("session.{}", b.did) {
-                mirror = match new {
-                    Some(data) => self.mirror_update(b, data).await?,
-                    None => ("delete".into(), String::new()),
-                };
-            }
-        }
+        let mirror_binding = self
+            .binding
+            .as_ref()
+            .filter(|b| field == format!("session.{}", b.did));
         // A completed temporary authorization flow also belongs in account erasure.
         let owner = new
             .and_then(|_| field.strip_prefix("session."))
             .filter(|suffix| self.binding.is_none() && suffix.starts_with("did:"));
+        let sealed_owner = owner
+            .map(|did| self.sealed("nest.owner", did.as_bytes()))
+            .transpose()?
+            .unwrap_or_default();
         let script = redis::Script::new(WRITE_FIELD);
-        let mut op = self.fields(&script);
-        if let Some(did) = owner {
-            op.key(format!("{}{did}", self.erasure_prefix));
+
+        // Retry a small fixed number of times when only the v2 mirror changed
+        // (e.g. a concurrent `update_session_handle`) while the field itself
+        // still matches `expected`.
+        const MAX_MIRROR_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_MIRROR_ATTEMPTS {
+            let mirror = match (mirror_binding, new) {
+                (Some(b), Some(data)) => self.mirror_update(b, data).await?,
+                (Some(_), None) => ("delete".into(), String::new()),
+                (None, _) => (String::new(), String::new()),
+            };
+            let mirrored = new.is_some() && !mirror.0.is_empty();
+            if mirrored {
+                if let Some(hook) = &self.before_mirror_write {
+                    hook().await;
+                }
+            }
+            let mut op = self.fields(&script);
+            if let Some(did) = owner {
+                op.key(format!("{}{did}", self.erasure_prefix));
+            }
+            let result: i64 = op
+                .arg(field)
+                .arg(expected.unwrap_or("*"))
+                .arg(&encrypted)
+                .arg(self.ttl)
+                .arg(&mirror.0)
+                .arg(&mirror.1)
+                .arg(&sealed_owner)
+                .invoke_async(&mut self.conn.clone())
+                .await
+                .map_err(unavailable)?;
+            if result == 1 && mirrored {
+                PETREL_MIRROR_WRITES.inc();
+            }
+            match result {
+                1 => return Ok(true),
+                0 => return Ok(false),
+                2 => continue,
+                _ => {
+                    return Err(StoreError::Unavailable(
+                        "session retired or replaced".into(),
+                    ))
+                }
+            }
         }
-        let mirrored = new.is_some() && !mirror.0.is_empty();
-        let result: i64 = op
-            .arg(field)
-            .arg(expected.unwrap_or("*"))
-            .arg(encrypted)
-            .arg(self.ttl)
-            .arg(mirror.0)
-            .arg(mirror.1)
-            .arg(
-                owner
-                    .map(|did| self.sealed("nest.owner", did.as_bytes()))
-                    .transpose()?
-                    .unwrap_or_default(),
-            )
-            .invoke_async(&mut self.conn.clone())
-            .await
-            .map_err(unavailable)?;
-        if result == 1 && mirrored {
-            PETREL_MIRROR_WRITES.inc();
-        }
-        match result {
-            1 => Ok(true),
-            0 => Ok(false),
-            _ => Err(StoreError::Unavailable(
-                "session retired or replaced".into(),
-            )),
-        }
+        Err(StoreError::Unavailable("session mirror changed".into()))
     }
 }
 

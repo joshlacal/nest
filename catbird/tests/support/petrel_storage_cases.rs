@@ -862,3 +862,258 @@ async fn session_handle_and_created_at_survive_token_refresh_including_after_ren
     assert_eq!(stored2["handle"], "alice-renamed.example.com");
     assert_eq!(stored2["created_at"], created_at);
 }
+
+#[tokio::test]
+async fn token_refresh_keeps_rotated_refresh_token_and_new_handle_when_update_session_handle_races_mirror_write(
+) {
+    use petrel::{
+        oauth::{
+            ClientAuth, OAuthClient, OAuthConfig, OAuthIdentity, OAuthIdentityError,
+            OAuthIdentityResolver,
+        },
+        rt::BoxFuture,
+    };
+    use petrel_core::AtIdentifier;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, Request, ResponseTemplate,
+    };
+
+    struct Identity(OAuthIdentity);
+    impl OAuthIdentityResolver for Identity {
+        fn resolve_identity<'a>(
+            &'a self,
+            _: &'a AtIdentifier,
+            _: bool,
+        ) -> BoxFuture<'a, Result<OAuthIdentity, OAuthIdentityError>> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+
+    let provider = MockServer::start().await;
+    let uri = super::ISSUER;
+    let did = Did::parse(super::FIXED_TEST_DID).unwrap();
+    super::setup_mock_oauth_provider(&provider, did.as_str(), "atproto transition:generic").await;
+
+    // Single-use refresh token endpoint: consumes `test-refresh-one` once and issues `test-refresh-two`.
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let calls = accepted.clone();
+    let sub = did.to_string();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(move |req: &Request| {
+            let token = url::form_urlencoded::parse(&req.body)
+                .find(|(k, _)| k == "refresh_token")
+                .map(|(_, v)| v.into_owned());
+            let mut values = calls.lock().unwrap();
+            if values.is_empty() && token.as_deref() == Some("test-refresh-one") {
+                values.push(token.unwrap());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "token_type": "DPoP",
+                    "access_token": "test-access-two",
+                    "refresh_token": "test-refresh-two",
+                    "expires_in": 3600,
+                    "sub": sub,
+                    "scope": "atproto transition:generic"
+                }))
+            } else {
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"}))
+            }
+        })
+        .with_priority(1)
+        .mount(&provider)
+        .await;
+
+    let (state, server, _service, _redis) =
+        super::setup_test_server_with_provider(Some(&provider)).await;
+    let store = state.auth_store.clone().unwrap();
+    let mut conn = store.redis_connection();
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let created_at = "2026-01-15T12:34:56Z";
+    let mut original = grant(&did, &id, "catbird");
+    for field in ["authserver_url", "host_url", "iss", "aud"] {
+        original[field] = uri.into();
+    }
+    original["authserver_token_endpoint"] = format!("{uri}/oauth/token").into();
+    original["handle"] = "alice-initial.example.com".into();
+    original["created_at"] = created_at.into();
+    let (key, _) = install(&store, &did, &id, &original).await;
+    store.write_session_index(&id, did.as_str()).await.unwrap();
+
+    // Inject `update_session_handle` strictly between the mirror read (`mirror_update`)
+    // and the mirror write (`WRITE_FIELD`) on the first attempt of `change()`.
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_clone = hook_calls.clone();
+    let store_for_hook = store.clone();
+    let did_for_hook = did.as_str().to_owned();
+    let id_for_hook = id.clone();
+
+    let backend =
+        RedisSessionSecrets::new(&store, &did, &id).with_before_mirror_write_hook(move || {
+            let attempt = hook_calls_clone.fetch_add(1, Ordering::SeqCst);
+            let store = store_for_hook.clone();
+            let did = did_for_hook.clone();
+            let id = id_for_hook.clone();
+            Box::pin(async move {
+                if attempt == 0 {
+                    let updated = store
+                        .update_session_handle(&did, &id, "alice-renamed-mid-refresh.example.com")
+                        .await
+                        .unwrap();
+                    assert!(
+                        updated,
+                        "concurrent update_session_handle should succeed before WRITE_FIELD"
+                    );
+                }
+            })
+        });
+    let storage = backend.load_or_convert().await.unwrap().unwrap();
+
+    let cfg = OAuthConfig::new(
+        "http://localhost",
+        url::Url::parse("http://127.0.0.1/callback").unwrap(),
+        "atproto transition:generic",
+        ClientAuth::Public,
+    )
+    .unwrap()
+    .with_loopback_development();
+    let identity = Arc::new(Identity(OAuthIdentity {
+        did: did.clone(),
+        handle: None,
+        pds: url::Url::parse(uri).unwrap(),
+    }));
+    let client = OAuthClient::new(
+        super::petrel_fixture::transport(&provider),
+        identity,
+        storage.clone(),
+        cfg,
+    )
+    .unwrap();
+
+    let refreshed = client.refresh(&did, false).await.unwrap();
+    assert_eq!(refreshed.refresh_token(), Some("test-refresh-two"));
+    assert_eq!(refreshed.access_token(), "test-access-two");
+    assert_eq!(*accepted.lock().unwrap(), ["test-refresh-one"]);
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        2,
+        "change() should retry mirror_update once after concurrent update_session_handle"
+    );
+
+    // Verify both the rotated refresh token and the new handle are kept in the v2 mirror.
+    let cipher: String = conn.get(&key).await.unwrap();
+    let (plain, _, is_v1) =
+        open_v2_with_metadata(store.enc_key(), &cipher, "session", &key).unwrap();
+    assert!(!is_v1, "envelope version must remain v2");
+    let stored: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(stored["refresh_token"], "test-refresh-two");
+    assert_eq!(stored["access_token"], "test-access-two");
+    assert_eq!(stored["handle"], "alice-renamed-mid-refresh.example.com");
+    assert_eq!(stored["created_at"], created_at);
+
+    // Verify Petrel's v3 session record and `/auth/session` agree.
+    let v3_record = storage.get_session(&did).await.unwrap().unwrap();
+    assert_eq!(v3_record.session.refresh_token(), Some("test-refresh-two"));
+    let resp = server
+        .get("/auth/session")
+        .add_header(http::header::AUTHORIZATION, format!("Bearer {id}"))
+        .await;
+    resp.assert_status_ok();
+    let body: Value = resp.json();
+    assert_eq!(body["handle"], "alice-renamed-mid-refresh.example.com");
+    assert_eq!(body["created_at"], created_at);
+
+    // Verify that if the session field itself changes concurrently, CAS still returns Ok(false)
+    // and does not overwrite the winning refresh.
+    let current = storage.get_session(&did).await.unwrap().unwrap();
+    let mut stale_replacement = serde_json::to_value(&current).unwrap();
+    stale_replacement["session"]["refresh_token"] = "test-refresh-stale".into();
+    let stale_replacement = serde_json::from_value(stale_replacement).unwrap();
+    let mut winning_replacement = serde_json::to_value(&current).unwrap();
+    winning_replacement["session"]["refresh_token"] = "test-refresh-three".into();
+    let winning_replacement = serde_json::from_value(winning_replacement).unwrap();
+    assert!(storage
+        .compare_and_swap_session(&current, &winning_replacement)
+        .await
+        .unwrap());
+    assert!(!storage
+        .compare_and_swap_session(&current, &stale_replacement)
+        .await
+        .unwrap());
+    assert_eq!(
+        storage
+            .get_session(&did)
+            .await
+            .unwrap()
+            .unwrap()
+            .session
+            .refresh_token(),
+        Some("test-refresh-three")
+    );
+}
+
+#[tokio::test]
+async fn get_session_does_not_persist_rejected_pds_handle_in_redis() {
+    use wiremock::{
+        matchers::{method, path, query_param},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    for bad_handle in ["handle.invalid", "not a valid handle"] {
+        let pds = MockServer::start().await;
+        let pds_uri = pds.uri();
+        let issuer = super::ISSUER;
+        let did = Did::parse("did:plc:rejectedpds1111111111111").unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.describeRepo"))
+            .and(query_param("repo", did.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "handle": bad_handle
+            })))
+            .expect(1)
+            .mount(&pds)
+            .await;
+
+        let (state, server, _service, _redis) = super::setup_test_server().await;
+        let store = state.auth_store.as_ref().unwrap();
+        let mut conn = store.redis_connection();
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut legacy_grant = grant(&did, &id, "catbird");
+        legacy_grant["host_url"] = pds_uri.into();
+        legacy_grant["aud"] = pds.uri().into();
+        legacy_grant["authserver_url"] = issuer.into();
+        legacy_grant["iss"] = issuer.into();
+        legacy_grant["authserver_token_endpoint"] = format!("{issuer}/oauth/token").into();
+        legacy_grant["expires_at"] = "2035-01-01T00:00:00Z".into();
+        let (key, _) = install(store, &did, &id, &legacy_grant).await;
+        store.write_session_index(&id, did.as_str()).await.unwrap();
+
+        let resp = server
+            .get("/auth/session")
+            .add_header(http::header::AUTHORIZATION, format!("Bearer {id}"))
+            .await;
+        resp.assert_status_ok();
+        let body: Value = resp.json();
+        assert_eq!(
+            body["handle"],
+            did.as_str(),
+            "rejected handle {bad_handle:?} must fall back to DID"
+        );
+
+        let cipher: String = conn.get(&key).await.unwrap();
+        let (plain, _, _) =
+            open_v2_with_metadata(store.enc_key(), &cipher, "session", &key).unwrap();
+        let stored: Value = serde_json::from_str(&plain).unwrap();
+        assert!(
+            stored.get("handle").is_none(),
+            "rejected handle {bad_handle:?} must not be stored in Redis: {stored}"
+        );
+    }
+}

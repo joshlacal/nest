@@ -1094,18 +1094,20 @@ async fn process_oauth_callback(
         // 2. Resolve handle from DID using validated base and state.http_client
         let handle = resolve_handle_for_did(&state.http_client, &did, &pds_url).await;
         tracing::info!(did = %did, handle = %handle, "Resolved handle for DID");
-        if handle != did && session_data.handle.as_deref() != Some(handle.as_str()) {
-            session_data.handle = Some(handle.clone());
-            if let Err(e) = oauth_client
-                .store
-                .upsert_session(session_data.clone())
-                .await
-            {
-                tracing::warn!(
-                    did = %did,
-                    error = %e,
-                    "Failed to persist resolved handle on OAuth session; continuing with login"
-                );
+        if let Some(valid_handle) = parse_storable_handle(&handle) {
+            if session_data.handle.as_deref() != Some(valid_handle.as_str()) {
+                session_data.handle = Some(valid_handle);
+                if let Err(e) = oauth_client
+                    .store
+                    .upsert_session(session_data.clone())
+                    .await
+                {
+                    tracing::warn!(
+                        did = %did,
+                        error = %e,
+                        "Failed to persist resolved handle on OAuth session; continuing with login"
+                    );
+                }
             }
         }
         drop(session_data);
@@ -1454,6 +1456,16 @@ async fn cleanup_new_session(
     }
 }
 
+/// Parse a handle returned by a PDS or client and reject unparseable strings
+/// as well as the ATProto `handle.invalid` sentinel before persisting.
+fn parse_storable_handle(raw: &str) -> Option<String> {
+    let parsed = petrel_core::Handle::parse(raw.trim()).ok()?;
+    if parsed.is_invalid_sentinel() {
+        return None;
+    }
+    Some(parsed.as_str().to_owned())
+}
+
 async fn resolve_handle_for_did(http_client: &reqwest::Client, did: &str, pds_url: &str) -> String {
     if crate::services::validate_pds_url(pds_url).is_err() {
         return did.to_string();
@@ -1483,7 +1495,7 @@ async fn resolve_handle_for_did(http_client: &reqwest::Client, did: &str, pds_ur
                 Ok(json) => json
                     .get("handle")
                     .and_then(|h| h.as_str())
-                    .map(|s| s.to_string())
+                    .and_then(parse_storable_handle)
                     .unwrap_or_else(|| did.to_string()),
                 Err(_) => did.to_string(),
             }
@@ -1670,10 +1682,10 @@ async fn build_session_info(
 ) -> SessionInfo {
     let handle = if session.handle == session.did {
         let resolved = resolve_handle_for_did(http_client, &session.did, &session.pds_url).await;
-        if resolved != session.did {
+        if let Some(valid_handle) = parse_storable_handle(&resolved) {
             if let Some(store) = auth_store {
                 if let Err(err) = store
-                    .update_session_handle(&session.did, &session.id.to_string(), &resolved)
+                    .update_session_handle(&session.did, &session.id.to_string(), &valid_handle)
                     .await
                 {
                     tracing::warn!(
@@ -1683,8 +1695,10 @@ async fn build_session_info(
                     );
                 }
             }
+            valid_handle
+        } else {
+            session.did.clone()
         }
-        resolved
     } else {
         session.handle
     };
@@ -2883,9 +2897,8 @@ fn extract_updated_handle(lexicon: &str, request_body: &[u8]) -> Option<String> 
         return None;
     }
     let body: Value = serde_json::from_slice(request_body).ok()?;
-    let raw = body.get("handle")?.as_str()?.trim();
-    let parsed = petrel_core::Handle::parse(raw).ok()?;
-    Some(parsed.as_str().to_owned())
+    let raw = body.get("handle")?.as_str()?;
+    parse_storable_handle(raw)
 }
 
 async fn apply_handle_update(
@@ -4347,5 +4360,53 @@ mod get_session_tests {
             ),
             None
         );
+        assert_eq!(
+            extract_updated_handle(
+                "com.atproto.identity.updateHandle",
+                br#"{"handle":"handle.invalid"}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_storable_handle_rejects_invalid_and_sentinel_values() {
+        use super::parse_storable_handle;
+
+        assert_eq!(
+            parse_storable_handle(" alice.bsky.social "),
+            Some("alice.bsky.social".to_string())
+        );
+        assert_eq!(parse_storable_handle("handle.invalid"), None);
+        assert_eq!(parse_storable_handle("HANDLE.INVALID"), None);
+        assert_eq!(parse_storable_handle("not a valid handle"), None);
+        assert_eq!(parse_storable_handle("did:plc:abc123"), None);
+        assert_eq!(parse_storable_handle(""), None);
+    }
+
+    #[tokio::test]
+    async fn get_session_rejects_invalid_and_sentinel_pds_handles() {
+        for bad_handle in ["handle.invalid", "HANDLE.INVALID", "not a valid handle"] {
+            let mock_pds = MockServer::start().await;
+            let did = "did:plc:rejectedhandle123456";
+            Mock::given(method("GET"))
+                .and(path("/xrpc/com.atproto.repo.describeRepo"))
+                .and(query_param("repo", did))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "handle": bad_handle
+                })))
+                .expect(1)
+                .mount(&mock_pds)
+                .await;
+
+            let session = sample_session(did, did, &mock_pds.uri(), 1_735_000_900);
+            let client = reqwest::Client::new();
+            let info = build_session_info(&client, None, session).await;
+
+            assert_eq!(
+                info.handle, did,
+                "rejected PDS handle {bad_handle:?} must fall back to DID"
+            );
+        }
     }
 }
