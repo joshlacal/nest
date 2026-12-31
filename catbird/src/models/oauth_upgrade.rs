@@ -58,8 +58,8 @@ pub const BLACKSKY_APPVIEW_SCOPE: &str =
 pub const EUROSKY_APPVIEW_SCOPE: &str =
     "include:app.bsky.authFullApp?aud=did:web:api.eurosky.network%23bsky_appview";
 
-/// Atmosphere Groups (`org.atgrp`) participation permission set, requested just-in-time
-/// via progressive `/auth/upgrade` (kept out of initial sign-in until Stage 4a/4c).
+/// Atmosphere Groups (`org.atgrp`) participation permission set. Requested at sign-in, and
+/// through `/auth/upgrade` for sessions older than that or whose server refused it.
 pub const ATGRP_PARTICIPATE_SCOPE: &str = "include:org.atgrp.authParticipate";
 
 /// Read-only Atmosphere Groups workspace Space scope (self `skey`, any authority).

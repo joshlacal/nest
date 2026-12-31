@@ -2299,6 +2299,10 @@ async fn validate_client_service_auth_request(
                 Err(refuse())
             };
         }
+        // A group account can't found a workspace, so it can't get the token that asks to.
+        if lxm_val == "blue.catbird.chat.requestWorkspaceAdmission" && session.member.is_some() {
+            return Err(refuse());
+        }
         if lxm_val == "blue.catbird.push.registerKey"
             || lxm_val == "blue.catbird.chat.requestWorkspaceAdmission"
             || lxm_val == "com.atproto.moderation.createReport"
@@ -4490,6 +4494,22 @@ mod atgrp_service_auth_tests {
                 "expected '{rejected}' to be rejected"
             );
         }
+
+        let mut group_session = session.clone();
+        group_session.member = Some("did:plc:z72i7hdynmk6r22z27h6tvur".to_string());
+        assert!(
+            validate_client_service_auth_request(
+                &state,
+                &group_session,
+                &Method::GET,
+                Some(
+                    "aud=did:web:api.catbird.blue&lxm=blue.catbird.chat.requestWorkspaceAdmission"
+                )
+            )
+            .await
+            .is_err(),
+            "a group session must not get a workspace admission token"
+        );
 
         assert!(validate_client_service_auth_request(
             &state,

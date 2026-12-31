@@ -977,9 +977,10 @@ impl TryFrom<RawOAuthConfig> for OAuthConfig {
 ///
 /// The authorization server only grants scopes the client metadata declares, so each one
 /// must be in `max_scopes`. A list the operator set that breaks this is a startup error. The
-/// built-in default is dropped instead: a deployment that pins a narrower `max_scopes` keeps
-/// signing in with `initial_scopes` alone rather than failing to start. An environment
-/// variable set to nothing arrives as one empty entry and means "none".
+/// built-in default is narrowed instead, with a warning: a deployment that pins a `max_scopes`
+/// from before [`ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES`] keeps the rest of the default, and one
+/// that pins less than that signs in with `initial_scopes` alone rather than failing to start.
+/// An environment variable set to nothing arrives as one empty entry and means "none".
 fn resolve_added_sign_in_scopes(
     setting: &str,
     configured: Option<Vec<String>>,
@@ -1008,10 +1009,26 @@ fn resolve_added_sign_in_scopes(
             )),
             None => Ok(scopes),
         },
-        None => Ok(match first_undeclared(&defaults)? {
-            Some(_) => Vec::new(),
-            None => defaults,
-        }),
+        None => {
+            let Some(missing) = first_undeclared(&defaults)? else {
+                return Ok(defaults);
+            };
+            let baseline: Vec<String> = defaults
+                .into_iter()
+                .filter(|s| !ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str()))
+                .collect();
+            let kept = match first_undeclared(&baseline)? {
+                Some(_) => Vec::new(),
+                None => baseline,
+            };
+            tracing::warn!(
+                setting,
+                missing_scope = %missing,
+                kept_scope_count = kept.len(),
+                "OAuth max_scopes does not declare every default sign-in scope; asking for fewer"
+            );
+            Ok(kept)
+        }
     }
 }
 
@@ -3392,6 +3409,27 @@ mod spaces_sign_in_scope_tests {
         let config =
             OAuthConfig::try_from(raw(Some(vec!["identity:handle".to_string()]), None)).unwrap();
         assert!(config.spaces_sign_in_scopes.is_empty());
+    }
+
+    #[test]
+    fn a_max_scopes_pinned_before_workspaces_keeps_the_earlier_sign_in_scopes() {
+        let earlier = |scopes: Vec<String>| -> Vec<String> {
+            scopes
+                .into_iter()
+                .filter(|s| !ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str()))
+                .collect()
+        };
+        let config = OAuthConfig::try_from(raw(Some(earlier(default_max_scopes())), None)).unwrap();
+        assert_eq!(
+            config.spaces_sign_in_scopes,
+            earlier(default_spaces_sign_in_scopes())
+        );
+        assert_eq!(config.spaces_sign_in_scopes.len(), 8);
+        assert_eq!(
+            config.extra_sign_in_scopes,
+            earlier(default_extra_sign_in_scopes())
+        );
+        assert_eq!(config.extra_sign_in_scopes.len(), 6);
     }
 
     #[test]
