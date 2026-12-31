@@ -146,6 +146,48 @@ ci_jobs = split_jobs(nest_ci)
 assert_not_contains(ci_jobs["changes"], "actions/checkout@", "checkout in nest-ci changes job")
 assert_contains(ci_jobs["static-checks"], "\n    name: Static checks\n", "nest-ci static-checks job name")
 assert_contains(ci_jobs["static-checks"], "uses: ./.github/actions/nest-static-checks", "nest-ci shared static-checks action")
+assert_contains(ci_jobs["nest-security"], "\n    name: nest-security\n", "nest-ci nest-security job name")
+assert_contains(
+    ci_jobs["nest-security"],
+    "toolchain: ${{ steps.rust-toolchain.outputs.channel }}",
+    "nest-ci nest-security pinned toolchain",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "working-directory: nest-security",
+    "nest-ci nest-security working directory",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo clippy --locked --all-targets -- -D warnings",
+    "nest-ci nest-security default clippy",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo test --locked\n",
+    "nest-ci nest-security default test",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo clippy --locked --all-targets --features dashmap -- -D warnings",
+    "nest-ci nest-security dashmap clippy",
+)
+assert_contains(
+    ci_jobs["nest-security"],
+    "cargo test --locked --features dashmap",
+    "nest-ci nest-security dashmap test",
+)
+assert_contains(ci_jobs["ci-gate"], "nest-security,", "nest-ci gate needs nest-security")
+assert_contains(
+    ci_jobs["ci-gate"],
+    "NEST_SECURITY_RESULT: ${{ needs.nest-security.result }}",
+    "nest-ci gate captures nest-security result",
+)
+assert_contains(
+    ci_jobs["ci-gate"],
+    'if [ "$NEST_SECURITY_RESULT" != "success" ]; then',
+    "nest-ci gate enforces nest-security success",
+)
 assert_contains(ci_jobs["test"], "\n    name: ${{ matrix.service }}\n", "nest-ci unprefixed service check job name")
 assert_contains(ci_jobs["test"], "uses: ./nest/.github/actions/nest-service-test", "nest-ci shared service-test action")
 assert_not_contains(ci_jobs["test"], "\n    uses:", "reusable workflow call in nest-ci test job")
