@@ -697,6 +697,7 @@ impl OAuthService {
         &self,
         code: &str,
         state: &str,
+        iss: &str,
         _http_client: &reqwest::Client,
     ) -> Result<String, AppError> {
         // Look up pending state and mark it in-flight while the token exchange is in progress.
@@ -781,6 +782,17 @@ impl OAuthService {
                 "Authorization server issuer unknown; cannot build a client assertion".into(),
             )
         })?;
+        // RFC 9207 §2.4: verify the callback `iss` parameter matches the
+        // authorization server issuer recorded during login initiation using
+        // exact string comparison before making any token endpoint request.
+        if iss.is_empty() || iss != auth_server_iss {
+            tracing::warn!(
+                callback_iss = %iss,
+                expected_iss = %auth_server_iss,
+                "OAuth callback issuer does not match pending authorization server"
+            );
+            return Err(AppError::Unauthorized(AuthReason::AudienceMismatch));
+        }
         let iss_url = url::Url::parse(&auth_server_iss).map_err(|e| {
             AppError::InvalidRequest(format!("Invalid auth server issuer URL: {e}"))
         })?;
@@ -856,13 +868,14 @@ impl OAuthService {
         let token_data: TokenResponse = serde_json::from_slice(&body_bytes)
             .map_err(|e| AppError::Internal(format!("Token response parse error: {e}")))?;
 
-        // Enforce subject binding: token response subject, if provided, must match initiating user_did
-        if let Some(ref returned_sub) = token_data.sub {
-            if returned_sub != &pending.user_did {
+        // Enforce subject binding: token response must include `sub` matching the initiating user_did
+        match token_data.sub.as_deref() {
+            Some(returned_sub) if returned_sub == pending.user_did => {}
+            returned_sub => {
                 tracing::warn!(
-                    returned_sub = %returned_sub,
+                    returned_sub = ?returned_sub,
                     expected_did = %pending.user_did,
-                    "Token response subject does not match initiating OAuth state"
+                    "Token response subject is missing or does not match initiating OAuth state"
                 );
                 return Err(AppError::Unauthorized(crate::error::AuthReason::IdMismatch));
             }
@@ -2088,15 +2101,27 @@ pub async fn oauth_start_handler(
 pub struct OAuthCallbackQuery {
     pub code: String,
     pub state: String,
+    pub iss: String,
 }
 
 pub async fn oauth_callback_handler(
     State(state): State<AppState>,
-    Query(query): Query<OAuthCallbackQuery>,
+    query: Result<Query<OAuthCallbackQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Redirect, AppError> {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(_) => {
+            tracing::warn!(
+                error = "invalid_request",
+                "OAuth callback query missing required parameters or malformed"
+            );
+            let err_redirect = format!("{}?error=invalid_request", CALLBACK_DEEP_LINK);
+            return Ok(Redirect::temporary(&err_redirect));
+        }
+    };
     match state
         .oauth_service
-        .handle_callback(&query.code, &query.state, &state.http_client)
+        .handle_callback(&query.code, &query.state, &query.iss, &state.http_client)
         .await
     {
         Ok(redirect_url) => Ok(Redirect::temporary(&redirect_url)),
@@ -2638,7 +2663,7 @@ mod tests {
             .await;
 
         let res1 = service
-            .handle_callback("auth-code-1", &state_str, &http_client)
+            .handle_callback("auth-code-1", &state_str, &mock_server.uri(), &http_client)
             .await;
         assert!(
             res1.is_err(),
@@ -2670,7 +2695,7 @@ mod tests {
             .await;
 
         let res2 = service
-            .handle_callback("auth-code-1", &state_str, &http_client)
+            .handle_callback("auth-code-1", &state_str, &mock_server.uri(), &http_client)
             .await;
         assert!(
             res2.is_ok(),
@@ -2697,7 +2722,7 @@ mod tests {
 
         // 3. Third attempt (replay of same code and state) must fail
         let res3 = service
-            .handle_callback("auth-code-1", &state_str, &http_client)
+            .handle_callback("auth-code-1", &state_str, &mock_server.uri(), &http_client)
             .await;
         assert!(
             res3.is_err(),
@@ -3314,7 +3339,12 @@ mod tests {
 
         // Run handle_callback
         let cb_res = service
-            .handle_callback("code-test-123", &pending.state, &http_client)
+            .handle_callback(
+                "code-test-123",
+                &pending.state,
+                &mock_server.uri(),
+                &http_client,
+            )
             .await;
         assert!(
             cb_res.is_ok(),
@@ -3880,6 +3910,569 @@ mod tests {
             params.get("login_hint").map(String::as_str),
             Some(user_did),
             "PAR must include login_hint bound to the initiating user_did"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn handle_callback_rejects_missing_iss_without_token_exchange(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+
+        let state_str = "missing-iss-state".to_string();
+        let pending = PendingOAuthState {
+            state: state_str.clone(),
+            code_verifier: "verifier-missing-iss".to_string(),
+            user_did: "did:plc:missing-iss-user".to_string(),
+            pds_endpoint: mock_server.uri(),
+            token_endpoint: format!("{}/oauth/token", mock_server.uri()),
+            auth_server_iss: Some(mock_server.uri()),
+            created_at: Utc::now(),
+            in_flight: false,
+            dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+        };
+        service
+            .pending_states
+            .write()
+            .insert(state_str.clone(), pending);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "should-not-be-issued",
+                "sub": "did:plc:missing-iss-user"
+            })))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let err = service
+            .handle_callback("auth-code", &state_str, "", &http_client)
+            .await
+            .expect_err("Empty callback iss must be rejected");
+        assert!(
+            matches!(err, AppError::Unauthorized(AuthReason::AudienceMismatch)),
+            "Expected AudienceMismatch for empty iss, got: {err:?}"
+        );
+
+        let lock = service.pending_states.read();
+        let entry = lock
+            .get(&state_str)
+            .expect("Pending state must remain after iss rejection");
+        assert!(
+            !entry.in_flight,
+            "StateClaimGuard must release in_flight on iss rejection"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn handle_callback_rejects_mismatched_iss_variants_without_token_exchange(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+
+        let expected_iss = mock_server.uri();
+        let state_str = "mismatched-iss-state".to_string();
+        let pending = PendingOAuthState {
+            state: state_str.clone(),
+            code_verifier: "verifier-mismatched-iss".to_string(),
+            user_did: "did:plc:mismatched-iss-user".to_string(),
+            pds_endpoint: expected_iss.clone(),
+            token_endpoint: format!("{expected_iss}/oauth/token"),
+            auth_server_iss: Some(expected_iss.clone()),
+            created_at: Utc::now(),
+            in_flight: false,
+            dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+        };
+        service
+            .pending_states
+            .write()
+            .insert(state_str.clone(), pending);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "should-not-be-issued",
+                "sub": "did:plc:mismatched-iss-user"
+            })))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let trailing_slash_iss = format!("{expected_iss}/");
+        let wrong_scheme_iss = expected_iss.replacen("http://", "https://", 1);
+        let wrong_host_iss = "https://attacker.example.com".to_string();
+
+        for bad_iss in [&trailing_slash_iss, &wrong_scheme_iss, &wrong_host_iss] {
+            let err = service
+                .handle_callback("auth-code", &state_str, bad_iss, &http_client)
+                .await
+                .expect_err("Mismatched callback iss must be rejected");
+            assert!(
+                matches!(err, AppError::Unauthorized(AuthReason::AudienceMismatch)),
+                "Expected AudienceMismatch for iss={bad_iss}, got: {err:?}"
+            );
+
+            let lock = service.pending_states.read();
+            let entry = lock
+                .get(&state_str)
+                .expect("Pending state must remain after iss rejection");
+            assert!(
+                !entry.in_flight,
+                "StateClaimGuard must release in_flight after rejecting iss={bad_iss}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn handle_callback_rejects_missing_sub_in_token_response(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+
+        let user_did = "did:plc:missing-sub-user";
+        let state_str = "missing-sub-state".to_string();
+        let pending = PendingOAuthState {
+            state: state_str.clone(),
+            code_verifier: "verifier-missing-sub".to_string(),
+            user_did: user_did.to_string(),
+            pds_endpoint: mock_server.uri(),
+            token_endpoint: format!("{}/oauth/token", mock_server.uri()),
+            auth_server_iss: Some(mock_server.uri()),
+            created_at: Utc::now(),
+            in_flight: false,
+            dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+        };
+        service
+            .pending_states
+            .write()
+            .insert(state_str.clone(), pending);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "token-without-sub",
+                "refresh_token": "refresh-without-sub",
+                "expires_in": 3600
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let err = service
+            .handle_callback("auth-code", &state_str, &mock_server.uri(), &http_client)
+            .await
+            .expect_err("TokenResponse without sub must be rejected");
+        assert!(
+            matches!(err, AppError::Unauthorized(AuthReason::IdMismatch)),
+            "Expected IdMismatch when sub is missing, got: {err:?}"
+        );
+
+        assert!(
+            service.get_session(user_did).await.unwrap().is_none(),
+            "Session must not be persisted when sub is missing"
+        );
+        let lock = service.pending_states.read();
+        let entry = lock
+            .get(&state_str)
+            .expect("Pending state must remain after missing sub rejection");
+        assert!(
+            !entry.in_flight,
+            "StateClaimGuard must release in_flight on missing sub rejection"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn handle_callback_rejects_mismatched_sub_in_token_response(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+
+        let user_did = "did:plc:expected-sub-user";
+        let other_did = "did:plc:different-sub-user";
+        let state_str = "mismatched-sub-state".to_string();
+        let pending = PendingOAuthState {
+            state: state_str.clone(),
+            code_verifier: "verifier-mismatched-sub".to_string(),
+            user_did: user_did.to_string(),
+            pds_endpoint: mock_server.uri(),
+            token_endpoint: format!("{}/oauth/token", mock_server.uri()),
+            auth_server_iss: Some(mock_server.uri()),
+            created_at: Utc::now(),
+            in_flight: false,
+            dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+        };
+        service
+            .pending_states
+            .write()
+            .insert(state_str.clone(), pending);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "token-wrong-sub",
+                "refresh_token": "refresh-wrong-sub",
+                "expires_in": 3600,
+                "sub": other_did
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let err = service
+            .handle_callback("auth-code", &state_str, &mock_server.uri(), &http_client)
+            .await
+            .expect_err("TokenResponse with mismatched sub must be rejected");
+        assert!(
+            matches!(err, AppError::Unauthorized(AuthReason::IdMismatch)),
+            "Expected IdMismatch when sub differs, got: {err:?}"
+        );
+
+        assert!(
+            service.get_session(user_did).await.unwrap().is_none(),
+            "Session must not be persisted for expected DID when sub differs"
+        );
+        assert!(
+            service.get_session(other_did).await.unwrap().is_none(),
+            "Session must not be persisted for returned DID when sub differs"
+        );
+        let lock = service.pending_states.read();
+        let entry = lock
+            .get(&state_str)
+            .expect("Pending state must remain after mismatched sub rejection");
+        assert!(
+            !entry.in_flight,
+            "StateClaimGuard must release in_flight on mismatched sub rejection"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn handle_callback_succeeds_with_matching_iss_and_sub(pool: PgPool) {
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = OAuthService::with_transport(
+            pool,
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        );
+        let http_client = reqwest::Client::new();
+
+        let expected_iss = mock_server.uri();
+        let user_did = "did:plc:matching-iss-sub-user";
+        let state_str = "matching-iss-sub-state".to_string();
+        let pending = PendingOAuthState {
+            state: state_str.clone(),
+            code_verifier: "verifier-matching-iss-sub".to_string(),
+            user_did: user_did.to_string(),
+            pds_endpoint: expected_iss.clone(),
+            token_endpoint: format!("{expected_iss}/oauth/token"),
+            auth_server_iss: Some(expected_iss.clone()),
+            created_at: Utc::now(),
+            in_flight: false,
+            dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+        };
+        service
+            .pending_states
+            .write()
+            .insert(state_str.clone(), pending);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "matched-access-token",
+                "refresh_token": "matched-refresh-token",
+                "expires_in": 3600,
+                "sub": user_did
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let redirect_url = service
+            .handle_callback("auth-code", &state_str, &expected_iss, &http_client)
+            .await
+            .expect("Callback with matching iss and sub must succeed");
+        assert_eq!(redirect_url, CALLBACK_DEEP_LINK);
+
+        let session = service
+            .get_session(user_did)
+            .await
+            .unwrap()
+            .expect("Session must be persisted when iss and sub match");
+        assert_eq!(session.access_token, "matched-access-token");
+        assert_eq!(session.auth_server_iss, expected_iss);
+        assert!(
+            !service.pending_states.read().contains_key(&state_str),
+            "Pending state must be consumed after successful callback"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn oauth_callback_handler_verifies_success_and_keeps_untrusted_params_out_of_errors(
+        pool: PgPool,
+    ) {
+        use axum::body::to_bytes;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        setup_test_encryption_key();
+        let mock_server = MockServer::start().await;
+        let service = Arc::new(OAuthService::with_transport(
+            pool.clone(),
+            "http://127.0.0.1:3002".to_string(),
+            p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            None,
+            Arc::new(DefaultSpaceHostTransport::with_loopback(true)),
+        ));
+        let http_client = reqwest::Client::new();
+        let expected_iss = mock_server.uri();
+        let user_did = "did:plc:callback-handler-user";
+        let state_str = "callback-handler-state".to_string();
+
+        service.pending_states.write().insert(
+            state_str.clone(),
+            PendingOAuthState {
+                state: state_str.clone(),
+                code_verifier: "verifier-callback-handler".to_string(),
+                user_did: user_did.to_string(),
+                pds_endpoint: expected_iss.clone(),
+                token_endpoint: format!("{expected_iss}/oauth/token"),
+                auth_server_iss: Some(expected_iss.clone()),
+                created_at: Utc::now(),
+                in_flight: false,
+                dpop_key: p256::ecdsa::SigningKey::random(&mut rand::thread_rng()),
+            },
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "handler-access-token",
+                "refresh_token": "handler-refresh-token",
+                "expires_in": 3600,
+                "sub": user_did
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let did_resolver = Arc::new(DidResolver::new(
+            "https://plc.directory".into(),
+            http_client.clone(),
+        ));
+        let config = Arc::new(crate::config::Config {
+            host: "127.0.0.1".into(),
+            port: 3002,
+            database_url: "postgres://unused".into(),
+            service_did: "did:web:circles.catbird.blue#atproto_circles".into(),
+            plc_directory_url: "https://plc.directory".into(),
+            identity_relay_url: None,
+            public_appview_url: "https://public.api.bsky.app".into(),
+            circle_media_base_url: url::Url::parse("https://media.circles.catbird.blue").unwrap(),
+            appview_base_url: "http://127.0.0.1:3002".into(),
+            oauth_key_id: None,
+            oauth_signing_key_path: None,
+            oauth_signing_key_hex: None,
+            push_key_id: "did:web:circles.catbird.blue#push".into(),
+            push_signing_key_path: None,
+            push_signing_key_hex: None,
+        });
+        let app_state = AppState {
+            config,
+            db: pool.clone(),
+            http_client: http_client.clone(),
+            did_resolver,
+            credential_store: Arc::new(crate::access::CredentialStore::new()),
+            space_client: Arc::new(crate::space_client::SpaceClient::new()),
+            space_locks: Arc::new(crate::access::SpaceLockManager::new()),
+            member_refresh: Default::default(),
+            listing_resume: Default::default(),
+            profile_hydrator: Arc::new(crate::hydration::ProfileHydrator::new(
+                "https://public.api.bsky.app".into(),
+                http_client.clone(),
+            )),
+            oauth_service: service.clone(),
+            push_client: None,
+            story_halves: None,
+        };
+
+        let app = axum::Router::new()
+            .route("/oauth/callback", get(oauth_callback_handler))
+            .with_state(app_state);
+
+        // 1. Missing `iss` query param must redirect with a safe error and never leak untrusted params or extractor text
+        let missing_iss_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?code=untrusted-code-marker&state={state_str}"
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_iss_resp.status(),
+            axum::http::StatusCode::TEMPORARY_REDIRECT
+        );
+        let missing_iss_loc = missing_iss_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("Missing iss rejection must include Location header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let missing_iss_body = String::from_utf8(
+            to_bytes(missing_iss_resp.into_body(), 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_iss_loc,
+            format!("{CALLBACK_DEEP_LINK}?error=invalid_request")
+        );
+        assert!(missing_iss_body.is_empty());
+        assert!(!missing_iss_loc.contains("untrusted-code-marker"));
+        assert!(!missing_iss_loc.contains(&state_str));
+        assert!(!missing_iss_body.contains("missing field"));
+
+        // 2. Mismatched `iss` must redirect to access_denied and keep untrusted iss/code/state out of the response
+        let bad_iss_url = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("code", "untrusted-code-marker")
+            .append_pair("state", &state_str)
+            .append_pair("iss", "https://evil.example/untrusted-iss-marker")
+            .finish();
+        let bad_iss_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/oauth/callback?{bad_iss_url}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_iss_resp.status(),
+            axum::http::StatusCode::TEMPORARY_REDIRECT
+        );
+        let bad_iss_loc = bad_iss_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("Mismatched iss rejection must include Location header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bad_iss_body = String::from_utf8(
+            to_bytes(bad_iss_resp.into_body(), 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            bad_iss_loc,
+            format!("{CALLBACK_DEEP_LINK}?error=access_denied")
+        );
+        assert!(bad_iss_body.is_empty());
+        assert!(!bad_iss_loc.contains("evil.example"));
+        assert!(!bad_iss_loc.contains("untrusted-iss-marker"));
+        assert!(!bad_iss_loc.contains("untrusted-code-marker"));
+        assert!(!bad_iss_loc.contains("AudienceMismatch"));
+
+        // 3. Matching `iss` and matching `sub` succeeds through the HTTP handler
+        let ok_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("code", "valid-auth-code")
+            .append_pair("state", &state_str)
+            .append_pair("iss", &expected_iss)
+            .finish();
+        let ok_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/oauth/callback?{ok_query}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), axum::http::StatusCode::TEMPORARY_REDIRECT);
+        let ok_loc = ok_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .expect("Successful callback must include Location header")
+            .to_str()
+            .unwrap();
+        assert_eq!(ok_loc, CALLBACK_DEEP_LINK);
+
+        let session = service
+            .get_session(user_did)
+            .await
+            .unwrap()
+            .expect("Session must be persisted on successful HTTP callback");
+        assert_eq!(session.access_token, "handler-access-token");
+        assert!(!service.pending_states.read().contains_key(&state_str));
+    }
+
+    #[test]
+    fn oauth_callback_query_requires_iss_and_safe_error_redacts_auth_reasons() {
+        let missing_iss = serde_json::from_value::<OAuthCallbackQuery>(serde_json::json!({
+            "code": "abc",
+            "state": "xyz"
+        }));
+        assert!(
+            missing_iss.is_err(),
+            "OAuthCallbackQuery must reject payloads missing iss"
+        );
+
+        let valid = serde_json::from_value::<OAuthCallbackQuery>(serde_json::json!({
+            "code": "abc",
+            "state": "xyz",
+            "iss": "https://auth.example.com"
+        }))
+        .expect("OAuthCallbackQuery must deserialize code, state, and iss");
+        assert_eq!(valid.code, "abc");
+        assert_eq!(valid.state, "xyz");
+        assert_eq!(valid.iss, "https://auth.example.com");
+
+        assert_eq!(
+            safe_oauth_error(&AppError::Unauthorized(AuthReason::AudienceMismatch)),
+            "access_denied"
+        );
+        assert_eq!(
+            safe_oauth_error(&AppError::Unauthorized(AuthReason::IdMismatch)),
+            "access_denied"
         );
     }
 

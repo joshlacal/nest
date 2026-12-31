@@ -96,6 +96,9 @@ pub struct UpgradeStartRequest {
     pub additional_scopes: Vec<String>,
     /// Cryptographically random browser challenge nonce.
     pub browser_nonce: String,
+    /// Optional client callback URL to redirect to after upgrade consent.
+    #[serde(default)]
+    pub redirect_to: Option<String>,
 }
 
 impl UpgradeStartRequest {
@@ -209,8 +212,32 @@ mod tests {
         let req: UpgradeStartRequest =
             serde_json::from_str(json_str).expect("deserialize valid request");
         assert_eq!(req.additional_scopes, vec!["identity:handle"]);
+        assert!(req.redirect_to.is_none());
         assert!(req.is_structurally_valid());
         assert!(req.has_only_allowlisted_scopes());
+
+        // Optional redirect_to deserializes when present
+        let with_redirect_json = r#"{
+            "additional_scopes": ["identity:handle"],
+            "browser_nonce": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
+            "redirect_to": "https://catmos.catbird.blue/oauth/callback"
+        }"#;
+        let req_with_redirect: UpgradeStartRequest =
+            serde_json::from_str(with_redirect_json).expect("deserialize request with redirect_to");
+        assert_eq!(
+            req_with_redirect.redirect_to.as_deref(),
+            Some("https://catmos.catbird.blue/oauth/callback")
+        );
+
+        // Explicit null redirect_to deserializes to None
+        let with_null_redirect_json = r#"{
+            "additional_scopes": ["identity:handle"],
+            "browser_nonce": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
+            "redirect_to": null
+        }"#;
+        let req_null_redirect: UpgradeStartRequest = serde_json::from_str(with_null_redirect_json)
+            .expect("deserialize request with null redirect_to");
+        assert!(req_null_redirect.redirect_to.is_none());
 
         // Unknown fields rejected
         let invalid_json = r#"{
@@ -226,6 +253,7 @@ mod tests {
         let req = UpgradeStartRequest {
             additional_scopes: vec!["admin:all".to_string()],
             browser_nonce: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF".to_string(),
+            redirect_to: None,
         };
         assert!(req.is_structurally_valid());
         assert!(!req.has_only_allowlisted_scopes());
@@ -242,6 +270,7 @@ mod tests {
                 PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
             ],
             browser_nonce: nonce.clone(),
+            redirect_to: None,
         };
         assert!(req.is_structurally_valid());
         assert!(req.has_only_allowlisted_scopes());
@@ -263,6 +292,7 @@ mod tests {
             let req = UpgradeStartRequest {
                 additional_scopes: vec![retired.to_string()],
                 browser_nonce: nonce.clone(),
+                redirect_to: None,
             };
             assert!(!req.has_only_allowlisted_scopes(), "{retired}");
         }
@@ -355,12 +385,14 @@ mod tests {
         let exact_512 = UpgradeStartRequest {
             additional_scopes: vec!["s".repeat(MAX_SCOPE_LEN)],
             browser_nonce: nonce.clone(),
+            redirect_to: None,
         };
         assert!(exact_512.is_structurally_valid());
 
         let over_512 = UpgradeStartRequest {
             additional_scopes: vec!["s".repeat(MAX_SCOPE_LEN + 1)],
             browser_nonce: nonce.clone(),
+            redirect_to: None,
         };
         assert!(!over_512.is_structurally_valid());
 
@@ -368,6 +400,7 @@ mod tests {
         let arbitrary_mailbox_len = UpgradeStartRequest {
             additional_scopes: vec!["s".repeat(PARTRIDGE_MAILBOX_SPACE_SCOPE.len())],
             browser_nonce: nonce.clone(),
+            redirect_to: None,
         };
         assert!(!arbitrary_mailbox_len.is_structurally_valid());
 
@@ -379,6 +412,7 @@ mod tests {
                 MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
             ],
             browser_nonce: nonce.clone(),
+            redirect_to: None,
         };
         assert!(allowlisted_mailbox.is_structurally_valid());
         assert!(allowlisted_mailbox.has_only_allowlisted_scopes());
@@ -390,6 +424,7 @@ mod tests {
             let bare_req = UpgradeStartRequest {
                 additional_scopes: vec![bare_retired.to_string()],
                 browser_nonce: nonce.clone(),
+                redirect_to: None,
             };
             assert!(!bare_req.has_only_allowlisted_scopes(), "{bare_retired}");
         }

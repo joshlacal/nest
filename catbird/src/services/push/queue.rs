@@ -87,6 +87,10 @@ impl PushQueue {
         Self { db_pool }
     }
 
+    pub fn max_connections(&self) -> u32 {
+        self.db_pool.options().get_max_connections()
+    }
+
     pub async fn claim_ready(&self, batch_size: i64) -> Result<Vec<QueueRow>> {
         let rows = sqlx::query_as::<_, QueueRow>(
             r#"
@@ -285,6 +289,50 @@ impl PushQueue {
         .await?;
 
         Ok(row.and_then(|r| r.try_get::<i64, _>("lease_version").ok()))
+    }
+
+    /// Renew leases for multiple claimed-but-queued rows in a single CAS query.
+    /// Returns `(id, new_lease_version)` for each row whose lease was still valid
+    /// and successfully extended. Any omitted row has expired, been reclaimed, or
+    /// been deleted.
+    pub async fn extend_leases_batch(
+        &self,
+        leases: &[(i64, uuid::Uuid, i64)],
+        extension_seconds: i64,
+    ) -> Result<Vec<(i64, i64)>> {
+        if leases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = leases.iter().map(|(id, _, _)| *id).collect();
+        let tokens: Vec<uuid::Uuid> = leases.iter().map(|(_, token, _)| *token).collect();
+        let versions: Vec<i64> = leases.iter().map(|(_, _, version)| *version).collect();
+
+        let rows = sqlx::query(
+            r#"
+            UPDATE push_event_queue q
+            SET leased_until = NOW() + make_interval(secs => $4),
+                lease_version = q.lease_version + 1,
+                updated_at = NOW()
+            FROM UNNEST($1::bigint[], $2::uuid[], $3::bigint[]) AS req(id, lease_token, lease_version)
+            WHERE q.id = req.id
+              AND q.lease_token = req.lease_token
+              AND q.lease_version = req.lease_version
+              AND q.leased_until >= NOW()
+            RETURNING q.id, q.lease_version
+            "#,
+        )
+        .bind(&ids)
+        .bind(&tokens)
+        .bind(&versions)
+        .bind(extension_seconds as f64)
+        .fetch_all(&self.db_pool)
+        .await?;
+
+        let mut updated = Vec::with_capacity(rows.len());
+        for row in rows {
+            updated.push((row.try_get("id")?, row.try_get("lease_version")?));
+        }
+        Ok(updated)
     }
 
     pub async fn is_lease_valid(
