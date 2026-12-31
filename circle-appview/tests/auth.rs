@@ -992,6 +992,24 @@ fn complete_ipv6_and_ipv4_non_global_policy_coverage() {
         &"::ffff:192.168.1.1".parse::<Ipv6Addr>().unwrap()
     ));
 
+    // SIIT IPv4-translated (::ffff:0:0:0/96, RFC 2765)
+    assert!(is_private_ipv6(
+        &"::ffff:0:127.0.0.1".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(is_private_ipv6(
+        &"::ffff:0:169.254.169.254".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(is_private_ipv6(
+        &"::ffff:0:10.0.0.1".parse::<Ipv6Addr>().unwrap()
+    ));
+
+    // Deprecated IPv4-compatible (::/96, RFC 4291)
+    assert!(is_private_ipv6(&"::127.0.0.1".parse::<Ipv6Addr>().unwrap()));
+    assert!(is_private_ipv6(
+        &"::169.254.169.254".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(is_private_ipv6(&"::8.8.8.8".parse::<Ipv6Addr>().unwrap()));
+
     // Public globally reachable IPv6 addresses outside 2001::/23
     assert!(!is_private_ipv6(&"2600::1".parse::<Ipv6Addr>().unwrap()));
     assert!(!is_private_ipv6(
@@ -2471,7 +2489,12 @@ async fn oauth_callback_preserves_victim_session_and_enforces_subject_binding(po
         .insert(state_attack.clone(), pending_attack);
 
     let res = service
-        .handle_callback("auth-code-attack", &state_attack, &http_client)
+        .handle_callback(
+            "auth-code-attack",
+            &state_attack,
+            &fixture.base_url,
+            &http_client,
+        )
         .await;
     assert!(
         res.is_err(),
@@ -2513,7 +2536,12 @@ async fn oauth_callback_preserves_victim_session_and_enforces_subject_binding(po
         .insert(state_alice.clone(), pending_alice);
 
     let res_alice = service
-        .handle_callback("auth-code-alice", &state_alice, &http_client)
+        .handle_callback(
+            "auth-code-alice",
+            &state_alice,
+            &fixture.base_url,
+            &http_client,
+        )
         .await;
     assert!(res_alice.is_ok(), "Matching sub callback must succeed");
 
@@ -2524,7 +2552,7 @@ async fn oauth_callback_preserves_victim_session_and_enforces_subject_binding(po
         .expect("Alice session must exist");
     assert_eq!(loaded_alice.access_token, "alice-access-token");
 
-    // 3. Absent `sub` (None) succeeds and uses pending user_did
+    // 3. Absent `sub` (None) must be rejected and must not create a session
     let state_bob = "state-bob-absent-sub-3".to_string();
     let pending_bob = PendingOAuthState {
         state: state_bob.clone(),
@@ -2543,19 +2571,22 @@ async fn oauth_callback_preserves_victim_session_and_enforces_subject_binding(po
         .insert(state_bob.clone(), pending_bob);
 
     let res_bob = service
-        .handle_callback("auth-code-bob", &state_bob, &http_client)
+        .handle_callback("auth-code-bob", &state_bob, &fixture.base_url, &http_client)
         .await;
     assert!(
-        res_bob.is_ok(),
-        "Absent sub callback must succeed and bind to pending user_did"
+        matches!(
+            res_bob,
+            Err(circle_appview::error::AppError::Unauthorized(
+                circle_appview::error::AuthReason::IdMismatch
+            ))
+        ),
+        "Absent sub callback must be rejected with IdMismatch, got: {res_bob:?}"
     );
 
-    let loaded_bob = service
-        .get_session(bob_did)
-        .await
-        .unwrap()
-        .expect("Bob session must exist");
-    assert_eq!(loaded_bob.access_token, "bob-access-token");
+    assert!(
+        service.get_session(bob_did).await.unwrap().is_none(),
+        "Bob session must not be stored when token response omits sub"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2643,7 +2674,12 @@ async fn oauth_provider_origin_mismatch_and_proof_header_absence(pool: PgPool) {
         .insert(state_attack.clone(), pending_attack);
 
     let cb_res = service
-        .handle_callback("auth-code", &state_attack, &http_client)
+        .handle_callback(
+            "auth-code",
+            &state_attack,
+            &pds_fixture.base_url,
+            &http_client,
+        )
         .await;
     assert!(
         cb_res.is_err(),

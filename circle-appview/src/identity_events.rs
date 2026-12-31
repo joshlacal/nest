@@ -76,7 +76,7 @@ pub async fn is_healthy(pool: &PgPool, relay_url: &str) -> Result<bool, AppError
         .bind(relay_url).bind(HEALTH_SECS as f64).fetch_optional(pool).await?.unwrap_or(false))
 }
 
-/// [`require_active_account`] for every DID in `dids`, in two queries instead
+/// [`require_active_account`] for every DID in `dids`, in one query instead
 /// of two per DID. Returns the error the first failing DID (in input order)
 /// would have produced, so callers that looped over the single check behave
 /// the same.
@@ -93,40 +93,35 @@ where
     if ordered.is_empty() {
         return Ok(());
     }
-    let statuses: std::collections::HashMap<String, (bool, Option<String>)> =
-        sqlx::query_as::<_, (String, bool, Option<String>)>(
-            "SELECT did, active, status FROM circle_account_status WHERE did = ANY($1)",
-        )
-        .bind(&ordered)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|(did, active, status)| (did, (active, status)))
-        .collect();
-    let restricted: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT did FROM moderation_account_labels \
-          WHERE did = ANY($1) AND NOT neg AND (exp IS NULL OR exp > $2)",
+    let rows: Vec<(String, Option<bool>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT u.did, s.active, s.status, \
+                EXISTS(SELECT 1 FROM moderation_account_labels l \
+                        WHERE l.did = u.did AND NOT l.neg AND (l.exp IS NULL OR l.exp > $2)) AS restricted \
+           FROM unnest($1::text[]) AS u(did) \
+      LEFT JOIN circle_account_status s ON s.did = u.did",
     )
     .bind(&ordered)
     .bind(chrono::Utc::now())
     .fetch_all(pool)
-    .await?
-    .into_iter()
-    .collect();
+    .await?;
+    let statuses: std::collections::HashMap<String, (Option<bool>, Option<String>, bool)> = rows
+        .into_iter()
+        .map(|(did, active, status, restricted)| (did, (active, status, restricted)))
+        .collect();
     for did in &ordered {
-        match statuses.get(did) {
-            Some((false, Some(status))) if status == "deleted" => {
-                return Err(AppError::AccessRemoved("Account deleted".into()))
+        if let Some((active, status, restricted)) = statuses.get(did) {
+            match (active, status.as_deref(), *restricted) {
+                (Some(false), Some("deleted"), _) => {
+                    return Err(AppError::AccessRemoved("Account deleted".into()))
+                }
+                (Some(false), _, _) => {
+                    return Err(AppError::Forbidden(
+                        "Account temporarily unavailable".into(),
+                    ))
+                }
+                (_, _, true) => return Err(AppError::Forbidden("Account unavailable".into())),
+                _ => {}
             }
-            Some((false, _)) => {
-                return Err(AppError::Forbidden(
-                    "Account temporarily unavailable".into(),
-                ))
-            }
-            _ if restricted.contains(did) => {
-                return Err(AppError::Forbidden("Account unavailable".into()))
-            }
-            _ => {}
         }
     }
     Ok(())

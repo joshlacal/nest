@@ -22,15 +22,40 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::services::petrel_storage::ClientSessionData;
+use crate::services::petrel_storage::{ClientSessionData, OAuthTokenType};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use petrel_core::Did;
 use tokio::sync::Notify;
 
 use crate::config::GatewayOAuth;
+
+/// Proactive refresh margin matching Petrel's maximum 60-second refresh window.
+/// Tokens expiring within this window (or missing/unparseable expiry, or legacy v1)
+/// fall through to the detached refresh path.
+pub const PROACTIVE_REFRESH_MARGIN_SECS: i64 = 60;
+
+/// Returns `true` when the decrypted session must fall through to the detached
+/// Petrel refresh/conversion path rather than using the single-RTT read fast path.
+pub fn session_needs_refresh(session: &ClientSessionData, is_v1: bool, now: DateTime<Utc>) -> bool {
+    if is_v1
+        || session.token_set.token_type != OAuthTokenType::DPoP
+        || session.token_set.access_token.is_empty()
+    {
+        return true;
+    }
+    let Some(ref expires_at_dt) = session.token_set.expires_at else {
+        return true;
+    };
+    let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_at_dt.as_str()) else {
+        return true;
+    };
+    let refresh_deadline = now + ChronoDuration::seconds(PROACTIVE_REFRESH_MARGIN_SECS);
+    expires_at.with_timezone(&Utc) <= refresh_deadline
+}
 
 /// Why a session could not be read.
 #[derive(Debug)]
@@ -73,7 +98,13 @@ impl std::error::Error for SessionReadError {}
 
 /// Detached work still running, and a wake-up for whoever waits for it to end.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static DETACHED_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
 static IDLE: Notify = Notify::const_new();
+
+/// Total number of detached tasks spawned via [`run_detached`] in this process.
+pub fn detached_spawn_count() -> u64 {
+    DETACHED_SPAWN_COUNT.load(Ordering::Relaxed)
+}
 
 /// Counts one piece of detached work from the moment it is handed over until it ends,
 /// finished or not.
@@ -102,6 +133,7 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    DETACHED_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
     let in_flight = InFlight::begin();
     tokio::spawn(async move {
         let _in_flight = in_flight;
@@ -365,5 +397,104 @@ mod tests {
             .unwrap()
             .0
             .contains(".refreshed(&did, &session_id)"));
+    }
+
+    fn make_session(
+        expires_at: Option<DateTime<Utc>>,
+        token_type: OAuthTokenType,
+        access_token: &str,
+    ) -> ClientSessionData {
+        use crate::services::petrel_storage::{DpopClientData, TokenSet};
+        use petrel_oauth_scopes::ScopeSet;
+        let did = Did::parse("did:plc:refreshmargincheck1234".to_string()).unwrap();
+        let secret = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let dpop_key = jose_jwk::Key::from(&jose_jwk::crypto::Key::from(secret));
+        ClientSessionData {
+            account_did: did.clone(),
+            session_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            host_url: url::Url::parse("https://pds.example.com").unwrap(),
+            authserver_url: "https://pds.example.com".into(),
+            authserver_token_endpoint: "https://pds.example.com/oauth/token".into(),
+            authserver_revocation_endpoint: None,
+            scopes: ScopeSet::parse("atproto").unwrap(),
+            dpop_data: DpopClientData {
+                dpop_key,
+                dpop_authserver_nonce: String::new(),
+                dpop_host_nonce: String::new(),
+            },
+            token_set: TokenSet {
+                iss: "https://pds.example.com".into(),
+                sub: did,
+                aud: "https://pds.example.com".into(),
+                scope: Some("atproto".into()),
+                refresh_token: Some("rt-1".into()),
+                access_token: access_token.into(),
+                token_type,
+                expires_at: expires_at.map(|dt| {
+                    petrel_core::Datetime::parse(dt.to_rfc3339()).expect("valid rfc3339")
+                }),
+            },
+            resolved_scopes: None,
+            requested_scopes: None,
+        }
+    }
+
+    #[test]
+    fn session_needs_refresh_respects_margin_and_conversion_guards() {
+        let now = Utc::now();
+
+        // Fresh v2 DPoP token well past the 60s proactive refresh margin -> fast path.
+        let fresh = make_session(
+            Some(now + ChronoDuration::seconds(PROACTIVE_REFRESH_MARGIN_SECS + 120)),
+            OAuthTokenType::DPoP,
+            "at-fresh",
+        );
+        assert!(!session_needs_refresh(&fresh, false, now));
+
+        // Legacy v1 envelope always falls through for conversion.
+        assert!(session_needs_refresh(&fresh, true, now));
+
+        // At exact boundary (expires_at == now + margin) -> needs refresh.
+        let boundary = make_session(
+            Some(now + ChronoDuration::seconds(PROACTIVE_REFRESH_MARGIN_SECS)),
+            OAuthTokenType::DPoP,
+            "at-boundary",
+        );
+        assert!(session_needs_refresh(&boundary, false, now));
+
+        // Inside margin (expires in 15s) -> needs refresh.
+        let near_expiry = make_session(
+            Some(now + ChronoDuration::seconds(15)),
+            OAuthTokenType::DPoP,
+            "at-near",
+        );
+        assert!(session_needs_refresh(&near_expiry, false, now));
+
+        // Already expired -> needs refresh.
+        let expired = make_session(
+            Some(now - ChronoDuration::seconds(5)),
+            OAuthTokenType::DPoP,
+            "at-expired",
+        );
+        assert!(session_needs_refresh(&expired, false, now));
+
+        // Missing expires_at -> needs refresh.
+        let missing_expiry = make_session(None, OAuthTokenType::DPoP, "at-no-exp");
+        assert!(session_needs_refresh(&missing_expiry, false, now));
+
+        // Non-DPoP token or empty access_token -> falls through.
+        let bearer_type = make_session(
+            Some(now + ChronoDuration::hours(1)),
+            OAuthTokenType::Bearer,
+            "at-bearer",
+        );
+        assert!(session_needs_refresh(&bearer_type, false, now));
+
+        let empty_token = make_session(
+            Some(now + ChronoDuration::hours(1)),
+            OAuthTokenType::DPoP,
+            "",
+        );
+        assert!(session_needs_refresh(&empty_token, false, now));
     }
 }

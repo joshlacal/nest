@@ -15,7 +15,7 @@ use axum::{
 use dashmap::DashMap;
 use serde_json::json;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -40,11 +40,61 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// Default maximum number of distinct keys tracked in a [`RateLimiter`] map.
+pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
+
+/// Interval between background cleanup sweeps for expired rate-limit entries.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Rate limit entry tracking requests for a key
 #[derive(Debug, Clone)]
 struct RateLimitEntry {
     count: u32,
     window_start: Instant,
+    window: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowClass {
+    Auth,
+    Deliver,
+    Session,
+    Ip,
+    Other,
+}
+
+impl OverflowClass {
+    const COUNT: usize = 5;
+
+    fn from_key(key: &str) -> Self {
+        if key.starts_with("auth:") {
+            Self::Auth
+        } else if key.starts_with("deliver:") {
+            Self::Deliver
+        } else if key.starts_with("session:") {
+            Self::Session
+        } else if key.starts_with("ip:") {
+            Self::Ip
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Auth => 0,
+            Self::Deliver => 1,
+            Self::Session => 2,
+            Self::Ip => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct OverflowState {
+    entries: [Option<RateLimitEntry>; OverflowClass::COUNT],
+    last_prune: Option<Instant>,
 }
 
 /// In-memory rate limiter state
@@ -52,9 +102,17 @@ struct RateLimitEntry {
 /// NOTE: This is per-instance only. For horizontal scaling behind a load balancer,
 /// migrate to a Redis-backed sliding window or GCRA algorithm so rate limits
 /// are shared across all Nest instances.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RateLimiter {
     entries: DashMap<String, RateLimitEntry>,
+    max_entries: usize,
+    overflow: Mutex<OverflowState>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::with_max_entries(DEFAULT_MAX_ENTRIES)
+    }
 }
 
 impl RateLimiter {
@@ -62,37 +120,35 @@ impl RateLimiter {
         Self::default()
     }
 
-    /// Check if a request should be allowed for the given key
-    /// Returns Ok(remaining) if allowed, Err(retry_after_secs) if rate limited
-    pub async fn check(&self, key: &str, config: &RateLimitConfig) -> Result<u32, u64> {
-        let now = Instant::now();
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            if now.duration_since(entry.window_start) >= config.window {
-                entry.count = 0;
-                entry.window_start = now;
-            }
-            if entry.count >= config.max_requests {
-                let retry_after = config
-                    .window
-                    .as_secs()
-                    .saturating_sub(now.duration_since(entry.window_start).as_secs());
-                return Err(retry_after.max(1));
-            }
-            entry.count += 1;
-            return Ok(config.max_requests - entry.count);
+    /// Create a rate limiter with an explicit maximum number of tracked keys.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            entries: DashMap::new(),
+            max_entries,
+            overflow: Mutex::new(OverflowState::default()),
         }
+    }
 
-        let mut entry = self
-            .entries
-            .entry(key.to_string())
-            .or_insert(RateLimitEntry {
-                count: 0,
-                window_start: now,
-            });
+    /// Current number of tracked keys in the limiter map.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns true if no keys are currently tracked in the limiter map.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn check_entry(
+        entry: &mut RateLimitEntry,
+        now: Instant,
+        config: &RateLimitConfig,
+    ) -> Result<u32, u64> {
         if now.duration_since(entry.window_start) >= config.window {
             entry.count = 0;
             entry.window_start = now;
         }
+        entry.window = config.window;
         if entry.count >= config.max_requests {
             let retry_after = config
                 .window
@@ -104,11 +160,80 @@ impl RateLimiter {
         Ok(config.max_requests - entry.count)
     }
 
+    /// Check if a request should be allowed for the given key
+    /// Returns Ok(remaining) if allowed, Err(retry_after_secs) if rate limited
+    pub async fn check(&self, key: &str, config: &RateLimitConfig) -> Result<u32, u64> {
+        let now = Instant::now();
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            return Self::check_entry(&mut entry, now, config);
+        }
+
+        // Serialize slow-path admission so concurrent insertions cannot push
+        // `self.entries.len()` past `self.max_entries`.
+        let mut state = self
+            .overflow
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Re-check after acquiring the admission lock in case another task inserted this key.
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            return Self::check_entry(&mut entry, now, config);
+        }
+
+        if self.entries.len() >= self.max_entries {
+            let min_interval = (config.window / 2).min(Duration::from_secs(1));
+            let should_prune = match state.last_prune {
+                Some(prev) if now.duration_since(prev) < min_interval => false,
+                _ => {
+                    state.last_prune = Some(now);
+                    true
+                }
+            };
+            if should_prune {
+                self.entries
+                    .retain(|_, entry| now.duration_since(entry.window_start) < entry.window);
+            }
+            if self.entries.len() >= self.max_entries {
+                let class = OverflowClass::from_key(key);
+                let entry = state.entries[class.index()].get_or_insert(RateLimitEntry {
+                    count: 0,
+                    window_start: now,
+                    window: config.window,
+                });
+                return Self::check_entry(entry, now, config);
+            }
+        }
+
+        let mut entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert(RateLimitEntry {
+                count: 0,
+                window_start: now,
+                window: config.window,
+            });
+        Self::check_entry(&mut entry, now, config)
+    }
+
     /// Periodically clean up expired entries to prevent memory growth
     pub async fn cleanup(&self, max_age: Duration) {
         let now = Instant::now();
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.window_start) < max_age);
+        self.entries.retain(|_, entry| {
+            let age = now.duration_since(entry.window_start);
+            age < max_age && age < entry.window
+        });
+        let mut state = self
+            .overflow
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in &mut state.entries {
+            if slot.as_ref().is_some_and(|e| {
+                let age = now.duration_since(e.window_start);
+                age >= max_age || age >= e.window
+            }) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -333,7 +458,7 @@ impl RateLimitState {
     /// Start background cleanup task
     pub fn start_cleanup_task(self: Arc<Self>) {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(300)); // Every 5 minutes
+            let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
             loop {
                 interval.tick().await;
                 self.session_limiter.cleanup(Duration::from_secs(120)).await;
@@ -406,6 +531,25 @@ pub fn extract_client_ip(req: &Request<Body>, trusted_proxies: &[ipnet::IpNet]) 
     Some(peer)
 }
 
+/// Format the address portion of a rate-limit key.
+///
+/// IPv6 addresses are normalized to their `/64` prefix so a single network cannot
+/// consume many entries in the bounded limiter map. IPv4 addresses and IPv4-mapped
+/// IPv6 addresses (`::ffff:a.b.c.d`) retain their exact IPv4 address.
+fn rate_limit_ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let [a, b, c, d, _, _, _, _] = v6.segments();
+            let prefix = Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0);
+            format!("{prefix}/64")
+        }
+    }
+}
+
 /// Extract session fingerprint from request for rate limiting.
 /// Hashes the raw token to prevent logging or exposing replayable credentials.
 pub fn extract_session_for_rate_limit(req: &Request<Body>) -> Option<String> {
@@ -460,7 +604,7 @@ pub async fn session_rate_limit(
         None => {
             // No session - use IP as fallback
             match extract_client_ip(&req, &rate_limit.trusted_proxies) {
-                Some(ip) => format!("ip:{}", ip),
+                Some(ip) => format!("ip:{}", rate_limit_ip_key(ip)),
                 None => "unknown".to_string(),
             }
         }
@@ -491,7 +635,7 @@ pub async fn ip_rate_limit(
     next: Next,
 ) -> Response {
     let key = match extract_client_ip(&req, &rate_limit.trusted_proxies) {
-        Some(ip) => format!("auth:{}", ip),
+        Some(ip) => format!("auth:{}", rate_limit_ip_key(ip)),
         None => "auth:unknown".to_string(),
     };
 
@@ -538,7 +682,7 @@ pub async fn push_deliver_ip_rate_limit(
     next: Next,
 ) -> Response {
     let key = match extract_client_ip(&req, &rate_limit.trusted_proxies) {
-        Some(ip) => format!("deliver:{}", ip),
+        Some(ip) => format!("deliver:{}", rate_limit_ip_key(ip)),
         None => "deliver:unknown".to_string(),
     };
 
@@ -675,6 +819,279 @@ mod tests {
         assert_eq!(ip, IpAddr::from([198, 51, 100, 1]));
     }
 
+    #[tokio::test]
+    async fn test_rate_limiter_enforces_max_entries_and_overflow_bucket() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let config = RateLimitConfig {
+            max_requests: 2,
+            window: Duration::from_secs(60),
+        };
+
+        assert!(limiter.is_empty());
+
+        // Fill up to capacity with two distinct keys
+        assert!(limiter.check("ip:1", &config).await.is_ok());
+        assert!(limiter.check("ip:2", &config).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+        assert!(!limiter.is_empty());
+
+        // Additional unique keys must not grow the map past max_entries and share overflow bucket
+        assert!(limiter.check("ip:3", &config).await.is_ok());
+        assert!(limiter.check("ip:4", &config).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Overflow bucket is now exhausted (max_requests = 2)
+        assert!(limiter.check("ip:5", &config).await.is_err());
+        assert_eq!(limiter.len(), 2);
+
+        // Existing tracked keys still retain their own budgets
+        assert!(limiter.check("ip:1", &config).await.is_ok());
+        assert!(limiter.check("ip:1", &config).await.is_err());
+
+        // Zero-capacity limiter routes everything through the overflow bucket without growing
+        let zero_cap = RateLimiter::with_max_entries(0);
+        assert!(zero_cap.check("ip:a", &config).await.is_ok());
+        assert!(zero_cap.check("ip:b", &config).await.is_ok());
+        assert!(zero_cap.check("ip:c", &config).await.is_err());
+        assert!(zero_cap.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_prunes_expired_entries_at_capacity() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let config = RateLimitConfig {
+            max_requests: 2,
+            window: Duration::from_millis(30),
+        };
+
+        assert!(limiter.check("ip:1", &config).await.is_ok());
+        assert!(limiter.check("ip:2", &config).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Wait for entries to expire
+        tokio::time::sleep(Duration::from_millis(45)).await;
+
+        // Next unique key should prune expired entries and be inserted normally
+        assert!(limiter.check("ip:3", &config).await.is_ok());
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_cleanup_expires_entries_and_overflow() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let short_window = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_millis(25),
+        };
+        let long_window = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+        };
+
+        assert!(limiter.check("short", &short_window).await.is_ok());
+        assert!(limiter.check("long", &long_window).await.is_ok());
+        // Saturate overflow bucket with a short-window request
+        assert!(limiter.check("overflow-1", &short_window).await.is_ok());
+        assert!(limiter.check("overflow-2", &short_window).await.is_err());
+        assert_eq!(limiter.len(), 2);
+
+        // Wait for short_window to expire, then run cleanup with a larger max_age
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        limiter.cleanup(Duration::from_secs(120)).await;
+
+        // "short" was evicted by its own window, while "long" remains
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.check("long", &long_window).await.is_err());
+
+        // Refill capacity and confirm the expired overflow bucket was cleared by cleanup
+        assert!(limiter.check("short-2", &long_window).await.is_ok());
+        assert_eq!(limiter.len(), 2);
+        assert!(limiter.check("overflow-3", &short_window).await.is_ok());
+
+        // Calling cleanup with a tight max_age also evicts long-window entries
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        limiter.cleanup(Duration::from_millis(10)).await;
+        assert!(limiter.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_handles_configuration_changes() {
+        let limiter = RateLimiter::with_max_entries(4);
+
+        // 1. Lowering max_requests blocks immediately; raising max_requests allows more requests
+        let initial = RateLimitConfig {
+            max_requests: 4,
+            window: Duration::from_secs(60),
+        };
+        assert_eq!(limiter.check("key", &initial).await, Ok(3));
+        assert_eq!(limiter.check("key", &initial).await, Ok(2));
+
+        let stricter = RateLimitConfig {
+            max_requests: 2,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("key", &stricter).await.is_err());
+
+        let looser = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        assert_eq!(limiter.check("key", &looser).await, Ok(2));
+
+        // 2. Lengthening window updates entry.window so cleanup does not prematurely evict it
+        let short_cfg = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_millis(25),
+        };
+        let long_cfg = RateLimitConfig {
+            max_requests: 5,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("extended", &short_cfg).await.is_ok());
+        assert!(limiter.check("extended", &long_cfg).await.is_ok());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        limiter.cleanup(Duration::from_secs(120)).await;
+        // Count should still be 2 (not evicted after 25ms), so 3rd request leaves 2 remaining
+        assert_eq!(limiter.check("extended", &long_cfg).await, Ok(2));
+
+        // 3. Shortening window expires an already-aged entry and updates entry.window for cleanup
+        let aged_long = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("shortened", &aged_long).await.is_ok());
+        assert!(limiter.check("shortened", &aged_long).await.is_err());
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let shortened = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_millis(20),
+        };
+        // Elapsed age (35ms) >= new window (20ms), so the window resets and allows the request
+        assert_eq!(limiter.check("shortened", &shortened).await, Ok(0));
+        // Waiting past the new shorter window causes cleanup to evict it
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        limiter.cleanup(Duration::from_secs(120)).await;
+        // "shortened" was evicted, leaving only "key" and "extended"
+        assert_eq!(limiter.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_concurrent_insertions_at_capacity() {
+        let max_entries = 8;
+        let total_tasks = 64;
+        let overflow_budget = 5;
+        let limiter = Arc::new(RateLimiter::with_max_entries(max_entries));
+        let config = RateLimitConfig {
+            max_requests: overflow_budget,
+            window: Duration::from_secs(60),
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(total_tasks));
+
+        let mut handles = Vec::with_capacity(total_tasks);
+        for i in 0..total_tasks {
+            let limiter = Arc::clone(&limiter);
+            let config = config.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                limiter.check(&format!("client:{i}"), &config).await.is_ok()
+            }));
+        }
+
+        let mut allowed = 0usize;
+        for handle in handles {
+            if handle.await.unwrap() {
+                allowed += 1;
+            }
+        }
+
+        // Map size must strictly respect max_entries under concurrent insertions
+        assert_eq!(limiter.len(), max_entries);
+        // Exactly max_entries distinct keys get their own bucket (1 request each) and
+        // the remaining keys share the overflow bucket (allowed up to overflow_budget times)
+        assert_eq!(allowed, max_entries + overflow_budget as usize);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_overflow_isolates_key_classes() {
+        let limiter = RateLimiter::with_max_entries(2);
+        let auth_config = RateLimitConfig {
+            max_requests: 20,
+            window: Duration::from_secs(60),
+        };
+
+        // Fill the limiter to capacity
+        assert!(limiter
+            .check("deliver:seed-1", &PUSH_DELIVER_IP_LIMIT)
+            .await
+            .is_ok());
+        assert!(limiter
+            .check("deliver:seed-2", &PUSH_DELIVER_IP_LIMIT)
+            .await
+            .is_ok());
+        assert_eq!(limiter.len(), 2);
+
+        // Send more than 20 overflow `deliver:` requests; they must use the `deliver:` overflow slot
+        for i in 0..25 {
+            let res = limiter
+                .check(&format!("deliver:overflow-{i}"), &PUSH_DELIVER_IP_LIMIT)
+                .await;
+            assert!(
+                res.is_ok(),
+                "overflow deliver request {i} should be allowed"
+            );
+        }
+        assert_eq!(limiter.len(), 2);
+
+        // A new `auth:` key must still be allowed in its own overflow slot
+        assert_eq!(
+            limiter.check("auth:new-client", &auth_config).await,
+            Ok(auth_config.max_requests - 1)
+        );
+        assert_eq!(limiter.len(), 2);
+
+        // Exhausting `session:` overflow must not affect `ip:` overflow either
+        let small = RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+        };
+        assert!(limiter.check("session:overflow-1", &small).await.is_ok());
+        assert!(limiter.check("session:overflow-2", &small).await.is_err());
+        assert!(limiter.check("ip:overflow-1", &small).await.is_ok());
+        assert!(limiter.check("ip:overflow-2", &small).await.is_err());
+    }
+
+    #[test]
+    fn test_rate_limit_ip_key_ipv4() {
+        let ip1: IpAddr = "203.0.113.195".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.196".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(ip1), "203.0.113.195");
+        assert_eq!(rate_limit_ip_key(ip2), "203.0.113.196");
+        assert_ne!(rate_limit_ip_key(ip1), rate_limit_ip_key(ip2));
+    }
+
+    #[test]
+    fn test_rate_limit_ip_key_ipv4_mapped_ipv6() {
+        let mapped1: IpAddr = "::ffff:203.0.113.195".parse().unwrap();
+        let mapped2: IpAddr = "::ffff:203.0.113.196".parse().unwrap();
+        let native_v4: IpAddr = "203.0.113.195".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(mapped1), "203.0.113.195");
+        assert_eq!(rate_limit_ip_key(mapped1), rate_limit_ip_key(native_v4));
+        assert_eq!(rate_limit_ip_key(mapped2), "203.0.113.196");
+        assert_ne!(rate_limit_ip_key(mapped1), rate_limit_ip_key(mapped2));
+    }
+
+    #[test]
+    fn test_rate_limit_ip_key_ipv6_uses_64_prefix() {
+        let host_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let host_b: IpAddr = "2001:db8:abcd:1234:5678:9abc:def0:1234".parse().unwrap();
+        let other_net: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        assert_eq!(rate_limit_ip_key(host_a), "2001:db8:abcd:1234::/64");
+        assert_eq!(rate_limit_ip_key(host_a), rate_limit_ip_key(host_b));
+        assert_eq!(rate_limit_ip_key(other_net), "2001:db8:abcd:1235::/64");
+        assert_ne!(rate_limit_ip_key(host_a), rate_limit_ip_key(other_net));
+    }
+
     #[test]
     fn test_extract_client_ip_missing_connect_info_returns_none() {
         let req = Request::builder()
@@ -774,6 +1191,85 @@ mod tests {
             // Another address still has its own budget.
             let resp = post_from(&app, "/xrpc/blue.catbird.push.deliver", "198.51.100.9:443").await;
             assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn ipv6_hosts_in_same_64_share_a_single_entry_across_middlewares() {
+            let state = Arc::new(RateLimitState::default());
+            let app = Router::new()
+                .route(
+                    "/auth/login",
+                    post(|| async { "login" })
+                        .layer(from_fn_with_state(state.clone(), ip_rate_limit)),
+                )
+                .route(
+                    "/xrpc/blue.catbird.push.deliver",
+                    post(|| async { "wake" }).layer(from_fn_with_state(
+                        state.clone(),
+                        push_deliver_ip_rate_limit,
+                    )),
+                )
+                .route(
+                    "/xrpc/app.bsky.actor.getProfile",
+                    post(|| async { "xrpc" })
+                        .layer(from_fn_with_state(state.clone(), session_rate_limit)),
+                );
+
+            let v6_a = "[2001:db8:1:2::1]:443";
+            let v6_b = "[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:443";
+
+            // Two IPv6 addresses in the same /64 collapse to one entry per middleware class
+            assert_eq!(
+                post_from(&app, "/auth/login", v6_a).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/auth/login", v6_b).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/xrpc/blue.catbird.push.deliver", v6_a)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/xrpc/blue.catbird.push.deliver", v6_b)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.ip_limiter.len(), 2);
+
+            // Unauthenticated session_rate_limit fallback also collapses to one /64 entry
+            assert_eq!(
+                post_from(&app, "/xrpc/app.bsky.actor.getProfile", v6_a)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/xrpc/app.bsky.actor.getProfile", v6_b)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.session_limiter.len(), 1);
+
+            // Distinct IPv4-mapped IPv6 addresses keep separate entries
+            assert_eq!(
+                post_from(&app, "/auth/login", "[::ffff:203.0.113.1]:443")
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                post_from(&app, "/auth/login", "[::ffff:203.0.113.2]:443")
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(state.ip_limiter.len(), 4);
         }
     }
 }
