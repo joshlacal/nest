@@ -309,7 +309,11 @@ pub fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
 
     // IETF Protocol Assignments: 192.0.0.0/24
     if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
-        return true;
+        // 192.0.0.9 (PCP Anycast, RFC 7723) and 192.0.0.10 (TURN Anycast, RFC 8155)
+        // are IANA globally-reachable exceptions.
+        if octets[3] != 9 && octets[3] != 10 {
+            return true;
+        }
     }
 
     // Documentation ranges: 192.0.2.0/24 (TEST-NET-1), 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
@@ -384,13 +388,36 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         return true;
     }
 
-    // Documentation: 2001:db8::/32 (RFC 3849)
-    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return true;
+    // IETF Protocol Assignments: 2001::/23 (covers Teredo 2001::/32, Benchmarking 2001:2::/48,
+    // deprecated ORCHID 2001:10::/28, and other non-global subranges)
+    if segments[0] == 0x2001 && segments[1] <= 0x01ff {
+        // Named IANA globally-reachable exceptions inside 2001::/23:
+        // 1. 2001:1::1/128 (PCP Anycast, RFC 7723)
+        // 2. 2001:1::2/128 (TURN Anycast, RFC 8155)
+        // 3. 2001:1::3/128 (DNS-SD Anycast)
+        let is_2001_1_anycast = segments[1] == 1
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0
+            && segments[5] == 0
+            && segments[6] == 0
+            && (segments[7] == 1 || segments[7] == 2 || segments[7] == 3);
+        // 4. 2001:3::/32 (AMT, RFC 7450)
+        let is_2001_3 = segments[1] == 3;
+        // 5. 2001:4:112::/48 (AS112-v6, RFC 7535)
+        let is_2001_4_112 = segments[1] == 4 && segments[2] == 0x0112;
+        // 6. 2001:20::/28 (ORCHIDv2, RFC 7343)
+        let is_2001_20 = (segments[1] & 0xfff0) == 0x0020;
+        // 7. 2001:30::/28 (Drone Remote ID DETs, RFC 9374)
+        let is_2001_30 = (segments[1] & 0xfff0) == 0x0030;
+
+        if !is_2001_1_anycast && !is_2001_3 && !is_2001_4_112 && !is_2001_20 && !is_2001_30 {
+            return true;
+        }
     }
 
-    // Benchmarking: 2001:2::/48 (RFC 5180, RFC 8218)
-    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+    // Documentation: 2001:db8::/32 (RFC 3849)
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         return true;
     }
 
@@ -434,18 +461,29 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
         return true;
     }
 
-    // IPv4-mapped addresses: ::ffff:0:0/96
-    if let Some(ipv4) = ip.to_ipv4_mapped() {
-        return is_private_ipv4(&ipv4);
-    }
-
-    // IPv4-translated (SIIT): ::ffff:0:0:0/96
+    // Deprecated IPv4-compatible addresses: ::/96 (RFC 4291)
     if segments[0] == 0
         && segments[1] == 0
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
-        && segments[5] == 0xffff
+        && segments[5] == 0
+    {
+        return true;
+    }
+
+    // IPv4-mapped addresses: ::ffff:0:0/96
+    if let Some(ipv4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(&ipv4);
+    }
+
+    // IPv4-translated (SIIT): ::ffff:0:0:0/96 (RFC 2765)
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0
     {
         let octet0 = (segments[6] >> 8) as u8;
         let octet1 = (segments[6] & 0xff) as u8;
@@ -455,6 +493,112 @@ pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
     }
 
     false
+}
+
+/// Disallowed non-public TLD suffixes for `did:web` domains.
+const DID_WEB_DISALLOWED_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".internal",
+    ".arpa",
+    ".corp",
+    ".lan",
+];
+
+/// Validates a raw `did:web` host segment (before URL interpolation) as a bare
+/// RFC-compliant public domain with no `/`, `?`, `#`, `@`, `\`, whitespace,
+/// literal IP address, or non-443 port.
+///
+/// Returns the normalized lowercase bare domain on success.
+pub fn validate_did_web_host(raw_host: &str) -> AppResult<String> {
+    if raw_host.is_empty() {
+        return Err(AppError::BadRequest("Invalid did:web: empty host".into()));
+    }
+    let decoded = urlencoding::decode(raw_host)
+        .map_err(|e| AppError::BadRequest(format!("Invalid did:web host encoding: {e}")))?;
+
+    if decoded.is_empty()
+        || decoded.len() > 253
+        || decoded.chars().any(|c| {
+            matches!(c, '/' | '?' | '#' | '@' | '\\' | '%') || c.is_whitespace() || c.is_control()
+        })
+    {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: forbidden characters".into(),
+        ));
+    }
+
+    // Only bare host or explicit default HTTPS port :443 is allowed.
+    let bare_host = if let Some((h, port)) = decoded.split_once(':') {
+        if port != "443" || h.contains(':') || h.is_empty() {
+            return Err(AppError::BadRequest(
+                "Invalid did:web host: non-443 port or IPv6 literal not allowed".into(),
+            ));
+        }
+        h
+    } else {
+        decoded.as_ref()
+    };
+
+    let lower = bare_host.to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 253 {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: invalid length".into(),
+        ));
+    }
+
+    // Reject literal IPv4/IPv6 addresses and all-numeric hostnames.
+    if lower.parse::<IpAddr>().is_ok()
+        || lower
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: literal IP addresses are not allowed".into(),
+        ));
+    }
+
+    if is_localhost_hostname(&lower)
+        || DID_WEB_DISALLOWED_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: non-public domain not allowed".into(),
+        ));
+    }
+
+    // Validate RFC 1035 / 1123 domain labels (at least two labels, no empty/leading/trailing hyphens).
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return Err(AppError::BadRequest(
+            "Invalid did:web host: must be a fully-qualified domain".into(),
+        ));
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(AppError::BadRequest(
+                "Invalid did:web host: malformed domain label".into(),
+            ));
+        }
+    }
+    // TLD must not be all-numeric (RFC 1123 / ICANN).
+    if let Some(tld) = labels.last() {
+        if tld.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AppError::BadRequest(
+                "Invalid did:web host: numeric TLD not allowed".into(),
+            ));
+        }
+    }
+
+    Ok(lower)
 }
 
 /// Check if a hostname is a localhost variant
@@ -545,12 +689,31 @@ mod tests {
         assert!(validate_pds_url("https://[64:ff9b:0:1::]").is_ok()); // outside
         assert!(validate_pds_url("https://[64:ff9b:2::]").is_ok()); // outside
 
-        // IPv6 Benchmarking: 2001:2::/48 (RFC 5180)
-        assert!(validate_pds_url("https://[2001:2::]").is_err()); // start
-        assert!(validate_pds_url("https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]").is_err()); // end
-        assert!(validate_pds_url("https://[2001:2:1::]").is_ok()); // outside
-        assert!(validate_pds_url("https://[2001:1:ffff:ffff:ffff:ffff:ffff:ffff]").is_ok()); // outside
-        assert!(validate_pds_url("https://[2001:3::]").is_ok()); // outside
+        // IPv4 IETF Protocol Assignments: 192.0.0.0/24 with IANA exceptions
+        assert!(validate_pds_url("https://192.0.0.1").is_err());
+        assert!(validate_pds_url("https://192.0.0.8").is_err());
+        assert!(validate_pds_url("https://192.0.0.9").is_ok()); // PCP Anycast (RFC 7723)
+        assert!(validate_pds_url("https://192.0.0.10").is_ok()); // TURN Anycast (RFC 8155)
+        assert!(validate_pds_url("https://192.0.0.11").is_err());
+
+        // IPv6 IETF Protocol Assignments: 2001::/23 (non-global subranges blocked)
+        assert!(validate_pds_url("https://[2001::1]").is_err()); // Teredo (RFC 4380)
+        assert!(validate_pds_url("https://[2001:2::]").is_err()); // Benchmarking start
+        assert!(validate_pds_url("https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]").is_err()); // Benchmarking end
+        assert!(validate_pds_url("https://[2001:2:1::]").is_err()); // Non-global inside 2001::/23
+        assert!(validate_pds_url("https://[2001:1:ffff:ffff:ffff:ffff:ffff:ffff]").is_err()); // Non-global inside 2001::/23
+        assert!(validate_pds_url("https://[2001:10::1]").is_err()); // Deprecated ORCHID
+        assert!(validate_pds_url("https://[2001:01ff:ffff:ffff:ffff:ffff:ffff:ffff]").is_err()); // End of 2001::/23
+
+        // Seven named IANA globally-reachable exceptions inside 2001::/23
+        assert!(validate_pds_url("https://[2001:1::1]").is_ok()); // PCP Anycast
+        assert!(validate_pds_url("https://[2001:1::2]").is_ok()); // TURN Anycast
+        assert!(validate_pds_url("https://[2001:1::3]").is_ok()); // DNS-SD Anycast
+        assert!(validate_pds_url("https://[2001:3::]").is_ok()); // AMT (RFC 7450)
+        assert!(validate_pds_url("https://[2001:4:112::1]").is_ok()); // AS112-v6 (RFC 7535)
+        assert!(validate_pds_url("https://[2001:20::1]").is_ok()); // ORCHIDv2 (RFC 7343)
+        assert!(validate_pds_url("https://[2001:30::1]").is_ok()); // Drone Remote ID DETs (RFC 9374)
+        assert!(validate_pds_url("https://[2001:0200::1]").is_ok()); // First public address outside 2001::/23
 
         // IPv6 SRv6 SIDs: 5f00::/16 (RFC 9602)
         assert!(validate_pds_url("https://[5f00::1]").is_err());
@@ -657,5 +820,83 @@ mod tests {
 
         let client = build_hardened_http_client();
         assert!(client.is_ok());
+    }
+
+    #[test]
+    fn test_is_private_ipv6_blocks_siit_compat_and_teredo() {
+        // SIIT IPv4-translated ::ffff:0:0:0/96
+        assert!(is_private_ipv6(
+            &"::ffff:0:127.0.0.1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(
+            &"::ffff:0:169.254.169.254".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(
+            &"::ffff:0:10.0.0.1".parse::<Ipv6Addr>().unwrap()
+        ));
+
+        // Deprecated IPv4-compatible ::/96
+        assert!(is_private_ipv6(&"::127.0.0.1".parse::<Ipv6Addr>().unwrap()));
+        assert!(is_private_ipv6(
+            &"::169.254.169.254".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(&"::8.8.8.8".parse::<Ipv6Addr>().unwrap()));
+
+        // Teredo 2001::/32
+        assert!(is_private_ipv6(
+            &"2001:0000::1".parse::<Ipv6Addr>().unwrap()
+        ));
+        assert!(is_private_ipv6(
+            &"2001:0:4136:e378:8000:63bf:3fff:fdd2"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        ));
+
+        // Public IPv6 remains allowed
+        assert!(!is_private_ipv6(
+            &"2606:2800:220:1:248:1893:25c8:1946"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn test_validate_did_web_host() {
+        assert_eq!(validate_did_web_host("example.com").unwrap(), "example.com");
+        assert_eq!(
+            validate_did_web_host("Chat.Catbird.Blue").unwrap(),
+            "chat.catbird.blue"
+        );
+        assert_eq!(
+            validate_did_web_host("example.com%3A443").unwrap(),
+            "example.com"
+        );
+
+        for bad in [
+            "",
+            "example.com%2Fadmin",
+            "example.com%3Fq=1",
+            "example.com%23frag",
+            "user%40example.com",
+            "example.com%3A8443",
+            "example.com%3A80",
+            "example.com%20evil",
+            "127.0.0.1",
+            "169.254.169.254",
+            "[::1]",
+            "localhost",
+            "foo.localhost",
+            "foo.local",
+            "foo.internal",
+            "-bad.example.com",
+            "bad-.example.com",
+            "singlelabel",
+            "example.123",
+        ] {
+            assert!(
+                validate_did_web_host(bad).is_err(),
+                "expected validate_did_web_host({bad:?}) to fail"
+            );
+        }
     }
 }

@@ -992,6 +992,24 @@ fn complete_ipv6_and_ipv4_non_global_policy_coverage() {
         &"::ffff:192.168.1.1".parse::<Ipv6Addr>().unwrap()
     ));
 
+    // SIIT IPv4-translated (::ffff:0:0:0/96, RFC 2765)
+    assert!(is_private_ipv6(
+        &"::ffff:0:127.0.0.1".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(is_private_ipv6(
+        &"::ffff:0:169.254.169.254".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(is_private_ipv6(
+        &"::ffff:0:10.0.0.1".parse::<Ipv6Addr>().unwrap()
+    ));
+
+    // Deprecated IPv4-compatible (::/96, RFC 4291)
+    assert!(is_private_ipv6(&"::127.0.0.1".parse::<Ipv6Addr>().unwrap()));
+    assert!(is_private_ipv6(
+        &"::169.254.169.254".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(is_private_ipv6(&"::8.8.8.8".parse::<Ipv6Addr>().unwrap()));
+
     // Public globally reachable IPv6 addresses outside 2001::/23
     assert!(!is_private_ipv6(&"2600::1".parse::<Ipv6Addr>().unwrap()));
     assert!(!is_private_ipv6(
