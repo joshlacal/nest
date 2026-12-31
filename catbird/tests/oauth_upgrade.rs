@@ -417,7 +417,7 @@ async fn setup_test_server_with_provider(
     let (redis_url, redis_guard) = if let Some((url, local)) = start_local_redis().await {
         (url, RedisGuard::Local(local))
     } else {
-        let redis = Redis
+        let redis = Redis::default()
             .start()
             .await
             .expect("test Redis container must start");

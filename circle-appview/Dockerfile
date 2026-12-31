@@ -3,7 +3,7 @@
 # =============================================================================
 
 # Stage 1: Build
-FROM rust:1.97.1-slim-bookworm AS builder
+FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS builder
 
 WORKDIR /app
 
@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y \
 COPY Petrel/rust ./Petrel/rust
 COPY PetrelCatbird/rust/petrel-catbird ./PetrelCatbird/rust/petrel-catbird
 COPY PetrelCatbird/lexicons ./PetrelCatbird/lexicons
+COPY nest/nest-security ./nest/nest-security
 COPY nest/circle-appview ./nest/circle-appview
 
 WORKDIR /app/nest/circle-appview
@@ -30,7 +31,7 @@ WORKDIR /app/nest/circle-appview
 RUN cargo build --release --locked
 
 # Stage 2: Runtime
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 WORKDIR /app
 

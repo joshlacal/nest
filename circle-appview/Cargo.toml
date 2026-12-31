@@ -7,9 +7,10 @@ publish = false
 
 [features]
 default = []
-shuttle = ["dep:shuttle"]
+shuttle = ["dep:shuttle", "nest-security/shuttle"]
 
 [dependencies]
+nest-security = { path = "../nest-security" }
 shuttle = { version = "0.8", optional = true }
 axum = { version = "0.7", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
