@@ -327,8 +327,15 @@ async fn resolve_oauth_session(
         dpop_host_nonce: session_data.dpop_data.dpop_host_nonce.to_string(),
     };
 
-    // Try to resolve handle (best effort)
-    let handle = did_str.clone(); // Will be enriched by handler if needed
+    // Hydrate persisted handle if available; fall back to DID for pre-existing sessions.
+    let handle = session_data
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| did_str.clone());
+    let created_at = session_data.created_at.unwrap_or_else(Utc::now);
 
     // Extract and validate authoritative granted scopes returned by PDS/OAuth server.
     // Authenticate only sessions with authoritative parseable nonempty granted scopes containing `atproto`.
@@ -355,7 +362,7 @@ async fn resolve_oauth_session(
             .map(|scope| scope.to_string())
             .collect(),
         access_token_expires_at: expires_at,
-        created_at: Utc::now(), // Not tracked in the v2 session
+        created_at,
         last_used_at: Utc::now(),
         granted_scopes,
     };

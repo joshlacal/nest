@@ -1984,12 +1984,10 @@ pub async fn get_with_dpop(
 
 /// The most recent `DPoP-Nonce` per resource-server origin (RFC 9449 §8:
 /// a server-provided nonce stays valid until the server sends a new one).
-/// A stale nonce only costs the `use_dpop_nonce` retry the uncached path
-/// always paid, so the cache needs no expiry beyond its size bound.
-pub struct DpopNonceCache {
-    nonces: crate::sync_primitives::StdMutex<HashMap<String, String>>,
-    max_entries: usize,
-}
+/// Backed by [`nest_security::DpopNonceCache`] using
+/// [`nest_security::DpopNonceCachePolicy::CIRCLE_APPVIEW`] (with
+/// `shuttle::sync::Mutex` under `--features shuttle`).
+pub struct DpopNonceCache(nest_security::DpopNonceCache);
 
 const MAX_CACHED_DPOP_NONCES: usize = 1024;
 
@@ -2005,34 +2003,28 @@ impl DpopNonceCache {
     }
 
     pub fn with_capacity(max_entries: usize) -> Self {
-        Self {
-            nonces: crate::sync_primitives::StdMutex::new(HashMap::new()),
-            max_entries: max_entries.max(1),
-        }
+        Self(nest_security::DpopNonceCache::with_policy(
+            nest_security::DpopNonceCachePolicy {
+                max_entries,
+                ..nest_security::DpopNonceCachePolicy::CIRCLE_APPVIEW
+            },
+        ))
     }
 
     pub fn get(&self, origin: &str) -> Option<String> {
-        self.nonces
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(origin)
-            .cloned()
+        self.0.get(origin)
     }
 
     pub fn set(&self, origin: &str, nonce: &str) {
-        let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
-        if nonces.len() >= self.max_entries && !nonces.contains_key(origin) {
-            nonces.clear();
-        }
-        nonces.insert(origin.to_string(), nonce.to_string());
+        self.0.set(origin, nonce);
     }
 
     pub fn len(&self) -> usize {
-        self.nonces.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.0.is_empty()
     }
 }
 
