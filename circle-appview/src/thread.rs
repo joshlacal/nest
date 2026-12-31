@@ -109,10 +109,11 @@ JOIN circles c
   ON c.space_uri = a.space_uri
  AND c.deleted_at IS NULL
  AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
-JOIN circle_member_cache m
+LEFT JOIN circle_member_cache m
   ON m.space_uri = a.space_uri
  AND m.member_did = $3
  AND m.can_read = true
+WHERE c.authority_did = $3 OR m.member_did IS NOT NULL
 ORDER BY a.depth ASC
 LIMIT $5
 "#;
@@ -125,7 +126,7 @@ pub const REPLIES_CTE_SQL: &str = r#"
 WITH RECURSIVE auth AS (
     SELECT 1
     FROM circles c
-    JOIN circle_member_cache m
+    LEFT JOIN circle_member_cache m
       ON m.space_uri = c.space_uri
      AND m.member_did = $3
      AND m.can_read = true
@@ -138,6 +139,7 @@ WITH RECURSIVE auth AS (
       AND c.deleted_at IS NULL
       AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
       AND c.app_access_granted = true
+      AND (c.authority_did = $3 OR m.member_did IS NOT NULL)
 ),
 reply_tree AS (
     SELECT
@@ -547,11 +549,12 @@ pub async fn get_post_thread(
           ON c.space_uri = r.space_uri
          AND c.deleted_at IS NULL
          AND c.authority_did NOT IN (SELECT did FROM circle_inactive_dids)
-        JOIN circle_member_cache m
+        LEFT JOIN circle_member_cache m
           ON m.space_uri = r.space_uri
          AND m.member_did = $3
          AND m.can_read = true
         WHERE r.space_uri = $2
+          AND (c.authority_did = $3 OR m.member_did IS NOT NULL)
           AND r.uri = ANY($1)
           AND r.collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post')
           AND r.deleted_at IS NULL
