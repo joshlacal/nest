@@ -67,6 +67,7 @@ async fn setup_state(pool: &PgPool) -> AppState {
                     handle: Handle::parse(handle).unwrap(),
                     display_name: Some(name.into()),
                     avatar: None,
+                    banner: None,
                     associated: None,
                     viewer: None,
                     labels: None,
