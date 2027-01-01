@@ -1482,6 +1482,7 @@ mod tests {
     struct LocalH2ApnsFixture {
         base_url: String,
         recorded: Arc<Mutex<Vec<RecordedH2Request>>>,
+        headers_received: Arc<tokio::sync::Notify>,
         server_task: tokio::task::JoinHandle<()>,
     }
 
@@ -1518,28 +1519,46 @@ mod tests {
             let recorded = Arc::new(Mutex::new(Vec::new()));
             let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
             let recorded_clone = Arc::clone(&recorded);
+            let headers_received = Arc::new(tokio::sync::Notify::new());
+            let accepted = Arc::clone(&headers_received);
 
-            let server_task =
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((tcp, _)) = listener.accept().await else {
-                            break;
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    let recorded = Arc::clone(&recorded_clone);
+                    let queue = Arc::clone(&queue);
+                    let accepted = Arc::clone(&accepted);
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                            return;
                         };
-                        let acceptor = acceptor.clone();
-                        let recorded = Arc::clone(&recorded_clone);
-                        let queue = Arc::clone(&queue);
-                        tokio::spawn(async move {
-                            let Ok(tls_stream) = acceptor.accept(tcp).await else {
-                                return;
-                            };
-                            let (_, server_conn) = tls_stream.get_ref();
-                            let tls_version = server_conn.protocol_version();
-                            let alpn = server_conn.alpn_protocol().map(|p| p.to_vec());
+                        let (_, server_conn) = tls_stream.get_ref();
+                        let tls_version = server_conn.protocol_version();
+                        let alpn = server_conn.alpn_protocol().map(|p| p.to_vec());
 
-                            let Ok(mut conn) = h2::server::handshake(tls_stream).await else {
-                                return;
-                            };
-                            while let Some(Ok((request, mut respond))) = conn.accept().await {
+                        let Ok(mut conn) = h2::server::handshake(tls_stream).await else {
+                            return;
+                        };
+                        while let Some(Ok((request, mut respond))) = conn.accept().await {
+                            accepted.notify_one();
+                            let next =
+                                queue
+                                    .lock()
+                                    .unwrap()
+                                    .pop_front()
+                                    .unwrap_or(ScriptedH2Response {
+                                        status: 500,
+                                        apns_id: None,
+                                        body: r#"{"reason":"InternalServerError"}"#.to_string(),
+                                    });
+                            // h2 advances the connection when accept is polled. Read the
+                            // stream separately so later DATA frames can make progress.
+                            let recorded = Arc::clone(&recorded);
+                            let alpn = alpn.clone();
+                            tokio::spawn(async move {
                                 let (parts, mut body_stream) = request.into_parts();
                                 let mut body = Vec::new();
                                 while let Some(Ok(chunk)) = body_stream.data().await {
@@ -1554,16 +1573,9 @@ mod tests {
                                     headers: parts.headers,
                                     body: Bytes::from(body),
                                     tls_version,
-                                    alpn: alpn.clone(),
+                                    alpn,
                                 });
 
-                                let next = queue.lock().unwrap().pop_front().unwrap_or(
-                                    ScriptedH2Response {
-                                        status: 500,
-                                        apns_id: None,
-                                        body: r#"{"reason":"InternalServerError"}"#.to_string(),
-                                    },
-                                );
                                 let mut builder = http::Response::builder().status(next.status);
                                 if let Some(id) = next.apns_id {
                                     builder = builder.header("apns-id", id);
@@ -1577,14 +1589,16 @@ mod tests {
                                         let _ = send_stream.send_data(Bytes::from(next.body), true);
                                     }
                                 }
-                            }
-                        });
-                    }
-                });
+                            });
+                        }
+                    });
+                }
+            });
 
             Self {
                 base_url: format!("https://127.0.0.1:{port}"),
                 recorded,
+                headers_received,
                 server_task,
             }
         }
@@ -2055,6 +2069,33 @@ mod tests {
         assert_eq!(body_json["aps"]["alert"]["title"], "New Message");
         assert_eq!(body_json["aps"]["alert"]["body"], "You have a new message");
         assert_eq!(body_json["type"], "chat_message");
+    }
+
+    #[tokio::test]
+    async fn apns_fixture_reads_data_sent_after_request_headers() {
+        let server = LocalH2ApnsFixture::start(vec![ScriptedH2Response {
+            status: 200,
+            apns_id: None,
+            body: String::new(),
+        }])
+        .await;
+        let headers_received = Arc::clone(&server.headers_received);
+        let body = reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+            // Ensure DATA cannot arrive in the same read as the HEADERS frame.
+            headers_received.notified().await;
+            Ok::<_, std::io::Error>(Bytes::from_static(b"delayed body"))
+        }));
+        let request = build_test_production_apns_http_client()
+            .post(format!("{}/3/device/fixture", server.base_url))
+            .body(body);
+        let response = tokio::time::timeout(Duration::from_secs(5), request.send())
+            .await
+            .expect("the HTTP/2 connection must keep accepting frames while awaiting DATA")
+            .expect("loopback request");
+        assert_eq!(response.status(), 200);
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body.as_ref(), b"delayed body");
     }
 
     #[tokio::test]
