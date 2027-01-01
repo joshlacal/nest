@@ -1350,6 +1350,29 @@ pub fn default_max_scopes() -> Vec<String> {
 }
 
 impl AppConfig {
+    /// The DID this gateway publishes its DID document and signing keys under,
+    /// without any `#fragment`: `mls.gateway_did` when set, otherwise `did:web`
+    /// of the `server.base_url` host.
+    pub fn gateway_bare_did(&self) -> String {
+        self.mls
+            .gateway_did
+            .as_deref()
+            .map(|did| did.split_once('#').map_or(did, |(bare, _)| bare).trim())
+            .filter(|did| !did.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let host = self
+                    .server
+                    .base_url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("localhost");
+                format!("did:web:{}", host.to_ascii_lowercase())
+            })
+    }
+
     pub(crate) fn env_source(prefix: &str) -> config::Environment {
         config::Environment::with_prefix(prefix)
             .separator("__")

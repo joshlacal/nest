@@ -322,26 +322,7 @@ async fn jwks(
 async fn did_document(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> axum::Json<serde_json::Value> {
-    // Get the gateway DID from config (stripping any `#fragment`), or derive from base_url
-    let gateway_did = state
-        .config
-        .mls
-        .gateway_did
-        .as_deref()
-        .map(|did| did.split_once('#').map_or(did, |(bare, _)| bare).trim())
-        .filter(|did| !did.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            // Derive did:web from base_url (e.g., https://api.catbird.blue -> did:web:api.catbird.blue)
-            let base = &state.config.server.base_url;
-            let host = base
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .split('/')
-                .next()
-                .unwrap_or("localhost");
-            format!("did:web:{}", host)
-        });
+    let gateway_did = state.config.gateway_bare_did();
     let service_endpoint = state.config.server.base_url.trim_end_matches('/');
     let services = serde_json::json!([
         {

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
 use crate::{
-    config::{AppState, WorkspaceAdmissionConfig},
+    config::{AppConfig, AppState, WorkspaceAdmissionConfig},
     error::{AppError, AppResult},
     middleware::authenticate_session_headers,
     models::CatbirdSession,
@@ -825,7 +825,7 @@ fn bearer_looks_like_compact_jwt(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-fn configured_gateway_bare_dids(state: &AppState) -> Vec<String> {
+fn configured_gateway_bare_dids(config: &AppConfig) -> Vec<String> {
     let mut out = Vec::with_capacity(4);
     let mut push_bare = |raw: &str| {
         let bare = bare_did(raw);
@@ -833,16 +833,16 @@ fn configured_gateway_bare_dids(state: &AppState) -> Vec<String> {
             out.push(bare.to_string());
         }
     };
-    if let Some(did) = state.config.mls.gateway_did.as_deref() {
+    // First, because the first entry is the default admission issuer and the DID
+    // document publishes the admission key under this DID.
+    push_bare(&config.gateway_bare_did());
+    if let Some(did) = config.push.service_did.as_deref() {
         push_bare(did);
     }
-    if let Some(did) = state.config.push.service_did.as_deref() {
+    if let Some(did) = config.workspace_admission.issuer_did.as_deref() {
         push_bare(did);
     }
-    if let Some(did) = state.config.workspace_admission.issuer_did.as_deref() {
-        push_bare(did);
-    }
-    if let Ok(parsed) = url::Url::parse(&state.config.server.base_url) {
+    if let Ok(parsed) = url::Url::parse(&config.server.base_url) {
         if let Some(host) = parsed.host_str() {
             push_bare(&format!("did:web:{}", host.to_ascii_lowercase()));
         }
@@ -886,7 +886,7 @@ async fn authenticate_admission_jwt_for_state(
     override_resolver: Option<&dyn MlsDsIdentityResolver>,
     override_replay_cache: Option<&DashMap<(String, String), i64>>,
 ) -> AppResult<String> {
-    let allowed = configured_gateway_bare_dids(state);
+    let allowed = configured_gateway_bare_dids(&state.config);
     let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
     let default_gw = allowed.first().map(String::as_str);
 
@@ -1013,7 +1013,7 @@ pub async fn request_workspace_admission_with_components(
         ));
     };
 
-    let gateway_dids = configured_gateway_bare_dids(&state);
+    let gateway_dids = configured_gateway_bare_dids(&state.config);
     let primary_gateway_did = gateway_dids.first().map(String::as_str).unwrap_or_default();
 
     let out = issue_workspace_admission(
@@ -1547,6 +1547,27 @@ mod tests {
                 .unwrap()
                 .verifying_key(),
             expected_vk
+        );
+    }
+
+    #[test]
+    fn default_issuer_is_the_did_that_publishes_the_admission_key() {
+        let mut config = crate::config::AppConfig::test_default();
+        config.server.base_url = "https://api.catbird.blue/".to_string();
+        config.mls.gateway_did = None;
+        config.push.service_did = Some("did:web:push.catbird.blue".to_string());
+
+        let dids = configured_gateway_bare_dids(&config);
+        assert_eq!(
+            dids,
+            ["did:web:api.catbird.blue", "did:web:push.catbird.blue"]
+        );
+        assert_eq!(dids[0], config.gateway_bare_did());
+
+        config.mls.gateway_did = Some("did:web:gateway.catbird.blue#atproto_gateway".to_string());
+        assert_eq!(
+            configured_gateway_bare_dids(&config)[0],
+            "did:web:gateway.catbird.blue"
         );
     }
 
