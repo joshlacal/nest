@@ -9,6 +9,7 @@ use circle_appview::{
     space_mac::{encapsulate, kem_key},
     space_signature::{credential_headers, p256_did_key},
     space_star::parse_repo_star,
+    space_uri, CIRCLE_PROTOCOL_REVISION,
 };
 use p256::{ecdsa::SigningKey, elliptic_curve::rand_core::OsRng};
 use serde::Deserialize;
@@ -40,6 +41,12 @@ fn endpoint(host: &Host, method: &str) -> url::Url {
         .expect("valid XRPC endpoint")
 }
 
+#[test]
+fn provisioning_fixture_targets_the_advertised_revision() {
+    let fixture = include_str!("../scripts/prepare_reference_transport_fixture.mjs");
+    assert!(fixture.contains(&format!("sourceRevision: '{CIRCLE_PROTOCOL_REVISION}'")));
+}
+
 #[tokio::test]
 #[ignore = "requires a running synthetic reference lab and a 0600 CIRCLE_REFERENCE_CONTEXT file"]
 async fn actual_reference_hosts_verify_exchange_commit_ops_and_star() {
@@ -61,9 +68,10 @@ async fn actual_reference_hosts_verify_exchange_commit_ops_and_star() {
     let context: Context =
         serde_json::from_slice(&std::fs::read(path).expect("private context exists"))
             .expect("context schema");
-    assert_eq!(
-        context.source_revision,
-        "d4def6e9f521896ed8222f576d54923d00b5fbeb"
+    assert_eq!(context.source_revision, CIRCLE_PROTOCOL_REVISION);
+    assert!(
+        space_uri::parse_strict(&context.space).is_ok(),
+        "reference fixture must use a canonical Space URI"
     );
     let transport = DefaultSpaceHostTransport::with_loopback(true);
     let key = SigningKey::random(&mut OsRng);
