@@ -1,4 +1,5 @@
 use crate::story_halves::{StoryHalves, STORY_COLLECTION};
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -17,6 +18,9 @@ use crate::validator::{
     to_space_form, validate_record, InvalidRecord, RecordCandidate, ValidatedRecord,
     ValidationPolicy,
 };
+
+// Bound both in-flight delivery requests and concurrent access rechecks per batch.
+const MAX_CONCURRENT_ACTIVITY_PUSHES: usize = 4;
 
 pub const MAX_PAGES_PER_SWEEP: usize = 50;
 pub const MAX_REPOS_PER_SWEEP: usize = 100;
@@ -56,6 +60,74 @@ enum Unindexed {
     ReadAgain,
 }
 
+// These are the three post references resolved by the reply and like validators.
+const POST_REFERENCES: [&str; 3] = ["/reply/parent/uri", "/reply/root/uri", "/subject/uri"];
+
+fn record_references(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    POST_REFERENCES
+        .into_iter()
+        .filter_map(move |path| value.pointer(path)?.as_str())
+}
+
+// listRepoOps supplies data-model values. Inspect only the same three paths
+// before validation, without serializing or cloning the whole page.
+fn operation_references(value: &petrel_core::Value) -> impl Iterator<Item = &str> {
+    POST_REFERENCES.into_iter().filter_map(move |path| {
+        path[1..]
+            .split('/')
+            .try_fold(value, |item, field| item.as_object()?.get(field))?
+            .as_str()
+    })
+}
+
+/// Request only the active posts a page refers to. A reference may use either
+/// its stored Space address or the standard AT URI returned by the AppView.
+/// Once an address has been read or staged, its state in the policy wins over
+/// the database, including a deletion or rejection on a previous page.
+fn pending_post_uris<'a>(
+    space_uri: &str,
+    seen: &mut HashSet<String>,
+    references: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut requested = Vec::new();
+    for raw in references {
+        // Postgres text cannot contain NUL. Leave malformed refs to the validator.
+        if raw.contains('\0') {
+            continue;
+        }
+        for uri in [to_space_form(raw, space_uri), raw.to_owned()] {
+            if seen.insert(uri.clone()) {
+                requested.push(uri);
+            }
+        }
+    }
+    requested
+}
+
+async fn load_referenced_posts(
+    db: &sqlx::PgPool,
+    policy: &mut ValidationPolicy,
+    requested: Vec<String>,
+    recovering_author: Option<&str>,
+) -> Result<(), AppError> {
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT uri, cid FROM circle_records \
+         WHERE space_uri = $1 AND uri = ANY($2) AND deleted_at IS NULL \
+           AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post') \
+           AND ($3::text IS NULL OR author_did <> $3)",
+    )
+    .bind(&policy.space_uri)
+    .bind(requested)
+    .bind(recovering_author)
+    .fetch_all(db)
+    .await?;
+    policy.known_posts.extend(rows);
+    Ok(())
+}
+
 /// The repos to read before `value` can be judged for good: those of the other
 /// members it answers, where their records aren't indexed, and the owner's if
 /// it is sealed with a key not yet seen.
@@ -74,10 +146,7 @@ fn add_unread_repos(
         }
         _ => return,
     }
-    for pointer in ["/reply/parent/uri", "/reply/root/uri", "/subject/uri"] {
-        let Some(uri) = value.pointer(pointer).and_then(|uri| uri.as_str()) else {
-            continue;
-        };
+    for uri in record_references(value) {
         let uri = to_space_form(uri, &policy.space_uri);
         if policy.known_posts.contains_key(&uri) {
             continue;
@@ -460,30 +529,45 @@ impl SyncEngine {
         let Some(push_client) = &self.push_client else {
             return;
         };
-        for (recipient, space_uri) in &recipients {
-            let is_valid_recipient: Option<(String,)> = sqlx::query_as(
-                r#"
-                SELECT $2::TEXT FROM circles c
-                JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
-                LEFT JOIN circle_member_cache m ON m.space_uri = c.space_uri AND m.member_did = $2 AND m.can_read = true
-                WHERE c.space_uri = $1 AND c.deleted_at IS NULL AND c.app_access_granted = true
-                  AND (c.authority_did = $2 OR m.member_did IS NOT NULL)
-                  AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
-                  AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN ($2, c.authority_did))
-                "#,
+        futures_util::stream::iter(recipients)
+            .for_each_concurrent(
+                MAX_CONCURRENT_ACTIVITY_PUSHES,
+                |(recipient, space_uri)| async move {
+                    self.push_if_still_eligible(push_client, &space_uri, &recipient)
+                        .await;
+                },
             )
-            .bind(space_uri)
-            .bind(recipient)
-            .fetch_optional(&self.db)
-            .await
-            .unwrap_or(None);
+            .await;
+    }
 
-            if is_valid_recipient.is_some() {
-                if let Err(_e) = push_client.deliver_circle_activity(recipient).await {
-                    tracing::warn!(
-                        "Failed to deliver circle activity push notification: dispatch error"
-                    );
-                }
+    async fn push_if_still_eligible(
+        &self,
+        push_client: &crate::push::CirclePushClient,
+        space_uri: &str,
+        recipient: &str,
+    ) {
+        let is_valid_recipient: Option<(String,)> = sqlx::query_as(
+            r#"
+            SELECT $2::TEXT FROM circles c
+            JOIN circle_member_cache_meta meta ON meta.space_uri = c.space_uri AND meta.access_epoch = c.access_epoch AND meta.app_access_granted = true
+            LEFT JOIN circle_member_cache m ON m.space_uri = c.space_uri AND m.member_did = $2 AND m.can_read = true
+            WHERE c.space_uri = $1 AND c.deleted_at IS NULL AND c.app_access_granted = true
+              AND (c.authority_did = $2 OR m.member_did IS NOT NULL)
+              AND meta.last_refreshed_at > now() - INTERVAL '120 seconds'
+              AND NOT EXISTS (SELECT 1 FROM circle_inactive_dids a WHERE a.did IN ($2, c.authority_did))
+            "#,
+        )
+        .bind(space_uri)
+        .bind(recipient)
+        .fetch_optional(&self.db)
+        .await
+        .unwrap_or(None);
+
+        if is_valid_recipient.is_some() {
+            if let Err(_e) = push_client.deliver_circle_activity(recipient).await {
+                tracing::warn!(
+                    "Failed to deliver circle activity push notification: dispatch error"
+                );
             }
         }
     }
@@ -765,7 +849,7 @@ impl SyncEngine {
             })?;
         let (repo_service_endpoint, _) = resolve_pds_endpoint(&author_doc, author_did)?;
 
-        // Load active members and post-only known post URIs to build ValidationPolicy
+        // Active writer membership applies to the entire sync.
         let active_member_rows: Vec<(String,)> = sqlx::query_as(
             r#"
             SELECT member_did
@@ -780,17 +864,9 @@ impl SyncEngine {
         let active_members_set: HashSet<String> =
             active_member_rows.into_iter().map(|(m,)| m).collect();
 
-        let known_post_rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT uri, cid FROM circle_records WHERE space_uri = $1 AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post') AND deleted_at IS NULL",
-        )
-        .bind(space_uri)
-        .fetch_all(&self.db)
-        .await?;
-
         let latest_key = latest_key_version(&self.db, space_uri).await?;
         let policy = ValidationPolicy::new(&authority_did, active_members_set)
             .with_space_uri(space_uri)
-            .with_known_posts(known_post_rows)
             .with_space_type(space_type)
             .with_circle_id(circle_id)
             .with_latest_key_version(latest_key.map(|(version, _)| version));
@@ -819,6 +895,7 @@ impl SyncEngine {
 
         let mut staged_mutations = Vec::new();
         let mut current_policy = policy.clone();
+        let mut seen_posts = HashSet::new();
 
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
@@ -933,6 +1010,16 @@ impl SyncEngine {
                 }
             };
 
+            let references = page
+                .ops
+                .iter()
+                .take(MAX_OPS_PER_REPO_SYNC - ops_applied)
+                .filter(|op| op.cid.is_some())
+                .filter_map(|op| op.value.as_ref())
+                .flat_map(operation_references);
+            let requested = pending_post_uris(space_uri, &mut seen_posts, references);
+            load_referenced_posts(&self.db, &mut current_policy, requested, None).await?;
+
             for op in &page.ops {
                 if ops_applied >= MAX_OPS_PER_REPO_SYNC {
                     fetch_failed = true;
@@ -943,6 +1030,7 @@ impl SyncEngine {
                 let collection_str = op.collection.as_str();
                 let rkey_str = op.rkey.as_str();
                 let uri = format!("{space_uri}/{author_did}/{collection_str}/{rkey_str}");
+                seen_posts.insert(uri.clone());
 
                 if let Some(cid) = &op.cid {
                     let cid_str = cid.as_str();
@@ -1633,19 +1721,13 @@ impl SyncEngine {
         let mut staged_rejections = Vec::new();
         let mut current_policy = policy.clone();
 
-        // Exact query of other authors' active posts directly from DB (no substring matching)
-        let other_authors_posts: Vec<(String, String)> = sqlx::query_as(
-            "SELECT uri, cid FROM circle_records WHERE space_uri = $1 AND author_did != $2 AND collection IN ('app.bsky.feed.post', 'blue.catbird.circle.post') AND deleted_at IS NULL",
-        )
-        .bind(space_uri)
-        .bind(author_did)
-        .fetch_all(&self.db)
-        .await?;
-
-        current_policy.known_posts.clear();
-        for (u, c) in other_authors_posts {
-            current_policy.known_posts.insert(u, c);
-        }
+        // Recover this author's posts from the snapshot, never from stale
+        // projections of the same author still present in the database.
+        let references = pending_records
+            .iter()
+            .flat_map(|(_, _, _, value)| record_references(value));
+        let requested = pending_post_uris(space_uri, &mut HashSet::new(), references);
+        load_referenced_posts(&self.db, &mut current_policy, requested, Some(author_did)).await?;
         let ops_applied = pending_records.len();
         let mut records_accepted = 0;
         let mut records_rejected = 0;
@@ -2934,3 +3016,6 @@ pub async fn notify_space_update_handler(
     use axum::response::IntoResponse;
     Ok(axum::http::StatusCode::OK.into_response())
 }
+
+#[cfg(test)]
+mod push_tests;

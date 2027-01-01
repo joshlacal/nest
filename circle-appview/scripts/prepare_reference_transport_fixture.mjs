@@ -49,7 +49,9 @@ const created = await request(authority.service, 'POST', 'com.atproto.space.crea
   policy: { $type: 'com.atproto.memberspace.policy' },
 }, authority.accessJwt);
 const space = created.space;
-if (typeof space !== 'string') throw new Error('createSpace response omitted space');
+if (space !== `at:space/${authority.did}/${spaceType}/${skey}`) {
+  throw new Error('The reference host did not return the canonical Space URI for this authority');
+}
 for (const [index, member] of [alice, bob].entries()) {
   await request(authority.service, 'POST', 'com.atproto.memberspace.putMembers', {
     space,
@@ -62,7 +64,7 @@ for (const [index, member] of [alice, bob].entries()) {
 }
 const delegated = await request(alice.service, 'GET', 'com.atproto.space.getDelegationToken', { space }, alice.accessJwt);
 const context = {
-  sourceRevision: 'd4def6e9f521896ed8222f576d54923d00b5fbeb', space,
+  sourceRevision: '1f510f8e36a973f6fd055da349b586918805ae66', space,
   authority: { did: authority.did, service: localService(authority.service), document: await document(authority.did) },
   delegationToken: delegated.token,
   repos: await Promise.all([alice, bob].map(async (account) => ({ did: account.did, service: localService(account.service), document: await document(account.did), expectedRecords: 1 }))),
