@@ -35,6 +35,7 @@ fn profile(did: &str, handle: &str) -> ProfileViewBasic {
         handle: Handle::parse(handle).unwrap(),
         display_name: None,
         avatar: None,
+        banner: None,
         associated: None,
         viewer: None,
         labels: None,

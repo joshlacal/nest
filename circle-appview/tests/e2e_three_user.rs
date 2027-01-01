@@ -578,6 +578,7 @@ impl ThreeUserEnv {
                         handle: Handle::parse(handle).unwrap(),
                         display_name: Some(String::from(name)),
                         avatar: None,
+                        banner: None,
                         associated: None,
                         viewer: None,
                         labels: None,

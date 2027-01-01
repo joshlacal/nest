@@ -363,6 +363,7 @@ async fn par_requests_exact_partridge_space_scopes_and_old_scope_sessions_must_u
             access_token: "acc".into(),
             token_type: OAuthTokenType::DPoP,
             expires_at: None,
+            member: None,
         },
         resolved_scopes: None,
         requested_scopes: None,
@@ -574,6 +575,7 @@ async fn atproto_proxy_rejects_atproto_mls_with_403_and_other_unknown_with_400()
         created_at: Utc::now(),
         last_used_at: Utc::now(),
         granted_scopes: vec!["atproto".into()],
+        member: None,
     };
     let dpop = test_dpop_data();
 
@@ -748,6 +750,7 @@ async fn get_service_auth_permits_user_declared_atproto_mls_did_and_rejects_arbi
         created_at: Utc::now(),
         last_used_at: Utc::now(),
         granted_scopes: vec!["atproto".into()],
+        member: None,
     };
     let dpop = test_dpop_data();
 
@@ -1024,6 +1027,7 @@ async fn get_service_auth_prefers_chat_declaration_and_supports_declaration_only
         created_at: Utc::now(),
         last_used_at: Utc::now(),
         granted_scopes: vec!["atproto".into()],
+        member: None,
     };
     let dpop = test_dpop_data();
 

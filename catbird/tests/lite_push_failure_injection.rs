@@ -214,6 +214,7 @@ impl Fixture {
             created_at: now,
             last_used_at: now,
             granted_scopes: vec!["atproto".to_string()],
+            member: None,
         };
         let auth_store = cleanup_auth::store().await;
         cleanup_auth::seed(&auth_store, &session).await;

@@ -662,6 +662,11 @@ mod tests {
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE,
                 crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE,
                 crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE,
+                crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE,
+                crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE,
+                crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE,
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+                crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
             ]
         );
     }

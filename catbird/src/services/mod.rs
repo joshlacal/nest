@@ -35,6 +35,7 @@ mod ssrf;
 pub mod stream_permit;
 pub mod trend_previews;
 
+pub(crate) use atproto_client::is_valid_did_web_domain;
 pub use atproto_client::{
     bounded_byte_stream, bounded_byte_stream_with_accounting, bounded_byte_stream_with_permit,
     filter_client_headers, is_valid_atproto_proxy_header, is_valid_atproto_proxy_header_with_extra,

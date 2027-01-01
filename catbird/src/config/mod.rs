@@ -39,6 +39,148 @@ pub struct AppConfig {
     /// Catbird's own moderation account, where private reports may be sent.
     #[serde(default)]
     pub moderation: ModerationConfig,
+    /// Atmosphere Groups Option 5A founder admission issuer (`blue.catbird.chat.requestWorkspaceAdmission`).
+    #[serde(default)]
+    pub workspace_admission: WorkspaceAdmissionConfig,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WorkspaceAdmissionConfig {
+    /// Enables `POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission` (defaults to false unless configured).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Issuer DID listed in target group-host's `FOUNDER_ISSUERS` (defaults to gateway DID when unset).
+    #[serde(default)]
+    pub issuer_did: Option<String>,
+    /// Primary target group-host DID (default: `did:web:groups.catbird.blue`).
+    #[serde(default = "default_workspace_admission_group_host_did")]
+    pub default_group_host_did: String,
+    /// Additional allowlisted target group-host DIDs (`default_group_host_did` is always allowed).
+    #[serde(default)]
+    pub allowed_group_host_dids: Vec<String>,
+    /// Dedicated P-256 ES256 private key (base64 PKCS#8 DER, SEC1, or PEM) used to sign
+    /// `org.atgrp.internal.redeemAdmission` JWTs and publish `#atproto` Multikey in `/.well-known/did.json`.
+    #[serde(default)]
+    pub signing_key_base64: Option<String>,
+    /// Minimum ATProto account age in hours required for automatic admission (default: 168 = 7 days).
+    #[serde(default = "default_workspace_admission_min_account_age_hours")]
+    pub min_account_age_hours: u64,
+    /// Rolling per-DID quota window in hours (default: 720 = 30 days).
+    #[serde(default = "default_workspace_admission_quota_window_hours")]
+    pub quota_window_hours: u64,
+    /// Maximum admission tokens issued per DID within `quota_window_hours` (default: 3).
+    #[serde(default = "default_workspace_admission_max_per_window")]
+    pub max_per_window: u32,
+    /// Maximum lifetime admission tokens issued per DID (default: 10).
+    #[serde(default = "default_workspace_admission_max_total_per_did")]
+    pub max_total_per_did: u32,
+    /// Issued `org.atgrp.internal.redeemAdmission` JWT TTL in seconds (default: 600 = 10 min; clamped to 60..=3600).
+    #[serde(default = "default_workspace_admission_token_ttl_secs")]
+    pub token_ttl_secs: u64,
+    /// PLC directory base URL for verifying immutable `did:plc` genesis timestamps.
+    #[serde(default = "default_workspace_admission_plc_url")]
+    pub plc_directory_url: String,
+    /// Optional public AppView URL fallback for `did:web` account-age lookups.
+    #[serde(default)]
+    pub appview_url: Option<String>,
+}
+
+impl std::fmt::Debug for WorkspaceAdmissionConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceAdmissionConfig")
+            .field("enabled", &self.enabled)
+            .field("issuer_did", &self.issuer_did)
+            .field("default_group_host_did", &self.default_group_host_did)
+            .field("allowed_group_host_dids", &self.allowed_group_host_dids)
+            .field(
+                "signing_key_base64",
+                &self.signing_key_base64.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("min_account_age_hours", &self.min_account_age_hours)
+            .field("quota_window_hours", &self.quota_window_hours)
+            .field("max_per_window", &self.max_per_window)
+            .field("max_total_per_did", &self.max_total_per_did)
+            .field("token_ttl_secs", &self.token_ttl_secs)
+            .field("plc_directory_url", &self.plc_directory_url)
+            .field("appview_url", &self.appview_url)
+            .finish()
+    }
+}
+
+fn default_workspace_admission_group_host_did() -> String {
+    "did:web:groups.catbird.blue".to_string()
+}
+
+fn default_workspace_admission_min_account_age_hours() -> u64 {
+    168
+}
+
+fn default_workspace_admission_quota_window_hours() -> u64 {
+    720
+}
+
+fn default_workspace_admission_max_per_window() -> u32 {
+    3
+}
+
+fn default_workspace_admission_max_total_per_did() -> u32 {
+    10
+}
+
+fn default_workspace_admission_token_ttl_secs() -> u64 {
+    600
+}
+
+fn default_workspace_admission_plc_url() -> String {
+    "https://plc.directory".to_string()
+}
+
+impl Default for WorkspaceAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer_did: None,
+            default_group_host_did: default_workspace_admission_group_host_did(),
+            allowed_group_host_dids: Vec::new(),
+            signing_key_base64: None,
+            min_account_age_hours: default_workspace_admission_min_account_age_hours(),
+            quota_window_hours: default_workspace_admission_quota_window_hours(),
+            max_per_window: default_workspace_admission_max_per_window(),
+            max_total_per_did: default_workspace_admission_max_total_per_did(),
+            token_ttl_secs: default_workspace_admission_token_ttl_secs(),
+            plc_directory_url: default_workspace_admission_plc_url(),
+            appview_url: None,
+        }
+    }
+}
+
+impl WorkspaceAdmissionConfig {
+    /// Returns true if `group_host_did` is permitted by this issuer configuration.
+    pub fn allows_group_host(&self, group_host_did: &str) -> bool {
+        let bare = group_host_did
+            .split_once('#')
+            .map_or(group_host_did, |(d, _)| d)
+            .trim();
+        if bare.is_empty() {
+            return false;
+        }
+        let default_bare = self
+            .default_group_host_did
+            .split_once('#')
+            .map_or(self.default_group_host_did.as_str(), |(d, _)| d)
+            .trim();
+        if bare == default_bare {
+            return true;
+        }
+        self.allowed_group_host_dids.iter().any(|allowed| {
+            let allowed_bare = allowed
+                .split_once('#')
+                .map_or(allowed.as_str(), |(d, _)| d)
+                .trim();
+            !allowed_bare.is_empty() && allowed_bare == bare
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -835,9 +977,10 @@ impl TryFrom<RawOAuthConfig> for OAuthConfig {
 ///
 /// The authorization server only grants scopes the client metadata declares, so each one
 /// must be in `max_scopes`. A list the operator set that breaks this is a startup error. The
-/// built-in default is dropped instead: a deployment that pins a narrower `max_scopes` keeps
-/// signing in with `initial_scopes` alone rather than failing to start. An environment
-/// variable set to nothing arrives as one empty entry and means "none".
+/// built-in default is narrowed instead, with a warning: a deployment that pins a `max_scopes`
+/// from before [`ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES`] keeps the rest of the default, and one
+/// that pins less than that signs in with `initial_scopes` alone rather than failing to start.
+/// An environment variable set to nothing arrives as one empty entry and means "none".
 fn resolve_added_sign_in_scopes(
     setting: &str,
     configured: Option<Vec<String>>,
@@ -866,10 +1009,26 @@ fn resolve_added_sign_in_scopes(
             )),
             None => Ok(scopes),
         },
-        None => Ok(match first_undeclared(&defaults)? {
-            Some(_) => Vec::new(),
-            None => defaults,
-        }),
+        None => {
+            let Some(missing) = first_undeclared(&defaults)? else {
+                return Ok(defaults);
+            };
+            let baseline: Vec<String> = defaults
+                .into_iter()
+                .filter(|s| !ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str()))
+                .collect();
+            let kept = match first_undeclared(&baseline)? {
+                Some(_) => Vec::new(),
+                None => baseline,
+            };
+            tracing::warn!(
+                setting,
+                missing_scope = %missing,
+                kept_scope_count = kept.len(),
+                "OAuth max_scopes does not declare every default sign-in scope; asking for fewer"
+            );
+            Ok(kept)
+        }
     }
 }
 
@@ -1041,6 +1200,11 @@ pub fn default_optional_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
         crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+        crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
     ]
 }
 
@@ -1058,16 +1222,30 @@ pub fn default_spaces_sign_in_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::MLS_CHAT_DEVICE_REVOCATION_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_SPACE_SCOPE.to_string(),
         crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+        crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
     ]
 }
 
+/// Additive Atmosphere Groups and Partridge v2 sign-in scopes tried in a separate widest-first
+/// PAR step so `invalid_scope` falls back directly to the prior baseline sign-in sets.
+pub const ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES: &[&str] = &[
+    crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE,
+    crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE,
+    crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+    crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
+];
+
 /// Default scopes added at sign-in on every server: handle changes, email and account status
-/// management, Web Tile publishing, and the Blacksky and Eurosky AppViews. Together with
-/// [`GRANULAR_INITIAL_SCOPES`] and [`default_spaces_sign_in_scopes`] this is every scope in
-/// [`default_optional_scopes`], so sign-in asks for everything the app can use and the
-/// progressive upgrade is left for sessions signed in before this and for servers that
-/// refused the wider request. Kept apart from [`GRANULAR_INITIAL_SCOPES`] so that such a
-/// server still gets the granular request before the legacy one.
+/// management, Web Tile publishing, the Blacksky and Eurosky AppViews, and Atmosphere Groups
+/// participation. Together with [`GRANULAR_INITIAL_SCOPES`] and [`default_spaces_sign_in_scopes`]
+/// this is every scope in [`default_optional_scopes`], so sign-in asks for everything the app
+/// can use and the progressive upgrade is left for sessions signed in before this and for
+/// servers that refused the wider request. Kept apart from [`GRANULAR_INITIAL_SCOPES`] so that
+/// such a server still gets the granular request before the legacy one.
 pub fn default_extra_sign_in_scopes() -> Vec<String> {
     vec![
         "identity:handle".to_string(),
@@ -1076,6 +1254,7 @@ pub fn default_extra_sign_in_scopes() -> Vec<String> {
         crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
         crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
         crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+        crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string(),
     ]
 }
 
@@ -1171,6 +1350,29 @@ pub fn default_max_scopes() -> Vec<String> {
 }
 
 impl AppConfig {
+    /// The DID this gateway publishes its DID document and signing keys under,
+    /// without any `#fragment`: `mls.gateway_did` when set, otherwise `did:web`
+    /// of the `server.base_url` host.
+    pub fn gateway_bare_did(&self) -> String {
+        self.mls
+            .gateway_did
+            .as_deref()
+            .map(|did| did.split_once('#').map_or(did, |(bare, _)| bare).trim())
+            .filter(|did| !did.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let host = self
+                    .server
+                    .base_url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("localhost");
+                format!("did:web:{}", host.to_ascii_lowercase())
+            })
+    }
+
     pub(crate) fn env_source(prefix: &str) -> config::Environment {
         config::Environment::with_prefix(prefix)
             .separator("__")
@@ -1292,6 +1494,78 @@ impl AppConfig {
         if let Ok(val) = std::env::var("MODERATION_LABELER_DID") {
             if !val.trim().is_empty() {
                 app_config.moderation.labeler_did = Some(val.trim().to_string());
+            }
+        }
+
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_ENABLED") {
+            app_config.workspace_admission.enabled =
+                matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_ISSUER_DID") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.issuer_did = Some(val.trim().to_string());
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_GROUP_HOST_DID") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.default_group_host_did = val.trim().to_string();
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_ALLOWED_GROUP_HOST_DIDS") {
+            let dids: Vec<String> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|d| d.starts_with("did:"))
+                .map(str::to_string)
+                .collect();
+            if !dids.is_empty() {
+                app_config.workspace_admission.allowed_group_host_dids = dids;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_SIGNING_KEY")
+            .or_else(|_| std::env::var("FOUNDER_ADMISSION_SIGNING_KEY"))
+        {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.signing_key_base64 = Some(val.trim().to_string());
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_MIN_ACCOUNT_AGE_HOURS") {
+            if let Ok(hours) = val.trim().parse::<u64>() {
+                app_config.workspace_admission.min_account_age_hours = hours;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_QUOTA_WINDOW_HOURS") {
+            if let Ok(hours) = val.trim().parse::<u64>() {
+                if hours > 0 {
+                    app_config.workspace_admission.quota_window_hours = hours;
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_MAX_PER_WINDOW") {
+            if let Ok(max) = val.trim().parse::<u32>() {
+                app_config.workspace_admission.max_per_window = max;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_MAX_TOTAL_PER_DID") {
+            if let Ok(max) = val.trim().parse::<u32>() {
+                app_config.workspace_admission.max_total_per_did = max;
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_TOKEN_TTL_SECS") {
+            if let Ok(ttl) = val.trim().parse::<u64>() {
+                if (60..=3600).contains(&ttl) {
+                    app_config.workspace_admission.token_ttl_secs = ttl;
+                }
+            }
+        }
+        if let Ok(val) = std::env::var("PLC_DIRECTORY_URL") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.plc_directory_url = val.trim().to_string();
+            }
+        }
+        if let Ok(val) = std::env::var("WORKSPACE_ADMISSION_APPVIEW_URL") {
+            if !val.trim().is_empty() {
+                app_config.workspace_admission.appview_url = Some(val.trim().to_string());
             }
         }
 
@@ -2104,6 +2378,13 @@ pub(crate) mod tests {
         ];
         expected_max.push(crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string());
         expected_max.push(crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string());
+        expected_max.push(crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string());
+        expected_max.push(crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string());
+        expected_max.push(crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string());
+        expected_max
+            .push(crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string());
+        expected_max
+            .push(crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string());
         // Default max = granular initial, then optional, then legacy, de-duplicated.
         let mut expected_order = Vec::new();
         for raw in granular_initial_scopes()
@@ -2212,6 +2493,11 @@ pub(crate) mod tests {
                 crate::models::oauth_upgrade::WEB_TILE_MASL_REPO_SCOPE.to_string(),
                 crate::models::oauth_upgrade::BLACKSKY_APPVIEW_SCOPE.to_string(),
                 crate::models::oauth_upgrade::EUROSKY_APPVIEW_SCOPE.to_string(),
+                crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE.to_string(),
+                crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE.to_string(),
             ]
         );
         assert_eq!(config.scopes, config.max_scopes);
@@ -3137,7 +3423,7 @@ mod spaces_sign_in_scope_tests {
             config.spaces_sign_in_scopes,
             default_spaces_sign_in_scopes()
         );
-        assert_eq!(config.spaces_sign_in_scopes.len(), 8);
+        assert_eq!(config.spaces_sign_in_scopes.len(), 12);
         assert!(!config.spaces_sign_in_scopes.iter().any(|s| s == "atproto"));
     }
 
@@ -3146,6 +3432,27 @@ mod spaces_sign_in_scope_tests {
         let config =
             OAuthConfig::try_from(raw(Some(vec!["identity:handle".to_string()]), None)).unwrap();
         assert!(config.spaces_sign_in_scopes.is_empty());
+    }
+
+    #[test]
+    fn a_max_scopes_pinned_before_workspaces_keeps_the_earlier_sign_in_scopes() {
+        let earlier = |scopes: Vec<String>| -> Vec<String> {
+            scopes
+                .into_iter()
+                .filter(|s| !ATGRP_AND_PARTRIDGE_V2_SIGN_IN_SCOPES.contains(&s.as_str()))
+                .collect()
+        };
+        let config = OAuthConfig::try_from(raw(Some(earlier(default_max_scopes())), None)).unwrap();
+        assert_eq!(
+            config.spaces_sign_in_scopes,
+            earlier(default_spaces_sign_in_scopes())
+        );
+        assert_eq!(config.spaces_sign_in_scopes.len(), 8);
+        assert_eq!(
+            config.extra_sign_in_scopes,
+            earlier(default_extra_sign_in_scopes())
+        );
+        assert_eq!(config.extra_sign_in_scopes.len(), 6);
     }
 
     #[test]
@@ -3173,8 +3480,30 @@ mod spaces_sign_in_scope_tests {
             &derive_max_scopes(&config.initial_scopes, &config.spaces_sign_in_scopes),
             &config.extra_sign_in_scopes,
         );
+        let jit_atgrp_scopes = [
+            crate::models::oauth_upgrade::ATGRP_PARTICIPATE_SCOPE,
+            crate::models::oauth_upgrade::CHAT_WORKSPACE_SPACE_SCOPE,
+            crate::models::oauth_upgrade::CHAT_CHANNELS_SPACE_SCOPE,
+            crate::models::oauth_upgrade::PARTRIDGE_MAILBOX_V2_SPACE_SCOPE,
+            crate::models::oauth_upgrade::PARTRIDGE_CONVERSATION_V2_SPACE_SCOPE,
+        ];
         for scope in default_optional_scopes() {
             assert!(requested.contains(&scope), "sign-in leaves out {scope}");
+        }
+        // Verify exact parsing & normalization for all 5 Atmosphere Groups / Partridge v2 tokens.
+        let parsed = OAuthConfig::parse_and_normalize_scopes(
+            &jit_atgrp_scopes
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 5);
+        for scope in jit_atgrp_scopes {
+            assert!(
+                crate::services::gateway_scope::Scope::parse(scope).is_ok(),
+                "{scope}"
+            );
         }
         assert!(config
             .extra_sign_in_scopes

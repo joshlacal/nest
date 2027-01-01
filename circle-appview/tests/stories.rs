@@ -76,6 +76,7 @@ fn profile(did: &str) -> ProfileViewBasic {
         handle: Handle::parse("someone.test").unwrap(),
         display_name: None,
         avatar: None,
+        banner: None,
         associated: None,
         viewer: None,
         labels: None,

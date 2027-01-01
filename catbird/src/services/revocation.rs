@@ -332,6 +332,7 @@ pub(crate) mod tests {
                 access_token: "access-secret".into(),
                 token_type: OAuthTokenType::DPoP,
                 expires_at: None,
+                member: None,
             },
             resolved_scopes: None,
             requested_scopes: None,

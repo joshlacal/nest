@@ -8,3 +8,4 @@ pub mod oauth_upgrade;
 pub mod push;
 pub mod push_gateway;
 pub mod trends;
+pub mod workspace_admission;

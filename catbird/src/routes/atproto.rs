@@ -146,6 +146,15 @@ pub fn create_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                     rate_limit_state.clone(),
                     ip_rate_limit,
                 )),
+        )
+        .route(
+            "/blue.catbird.chat.requestWorkspaceAdmission",
+            post(crate::handlers::workspace_admission::request_workspace_admission)
+                .layer(DefaultBodyLimit::max(4 * 1024))
+                .layer(middleware::from_fn_with_state(
+                    rate_limit_state.clone(),
+                    ip_rate_limit,
+                )),
         );
 
     // XRPC proxy routes - protected with auth and session-based rate limiting
@@ -313,26 +322,7 @@ async fn jwks(
 async fn did_document(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> axum::Json<serde_json::Value> {
-    // Get the gateway DID from config (stripping any `#fragment`), or derive from base_url
-    let gateway_did = state
-        .config
-        .mls
-        .gateway_did
-        .as_deref()
-        .map(|did| did.split_once('#').map_or(did, |(bare, _)| bare).trim())
-        .filter(|did| !did.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            // Derive did:web from base_url (e.g., https://api.catbird.blue -> did:web:api.catbird.blue)
-            let base = &state.config.server.base_url;
-            let host = base
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .split('/')
-                .next()
-                .unwrap_or("localhost");
-            format!("did:web:{}", host)
-        });
+    let gateway_did = state.config.gateway_bare_did();
     let service_endpoint = state.config.server.base_url.trim_end_matches('/');
     let services = serde_json::json!([
         {
@@ -342,65 +332,96 @@ async fn did_document(
         }
     ]);
 
+    let mut contexts = vec![
+        "https://www.w3.org/ns/did/v1",
+        "https://w3id.org/security/suites/jws-2020/v1",
+    ];
+    let mut verification_methods: Vec<serde_json::Value> = Vec::new();
+    let mut authentication: Vec<String> = Vec::new();
+    let mut assertion_method: Vec<String> = Vec::new();
+
     if let Some(key_store) = &state.key_store {
         let keys = key_store.all_keys();
-        let verification_methods: Vec<serde_json::Value> = keys
-            .iter()
-            .map(|key| {
-                let public_key = key.secret_key.public_key();
-                let encoded = public_key.to_encoded_point(false);
-                let x = encoded
-                    .x()
-                    .map(|bytes| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
-                    .unwrap_or_default();
-                let y = encoded
-                    .y()
-                    .map(|bytes| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
-                    .unwrap_or_default();
+        for key in keys {
+            let public_key = key.secret_key.public_key();
+            let encoded = public_key.to_encoded_point(false);
+            let x = encoded
+                .x()
+                .map(|bytes| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+                .unwrap_or_default();
+            let y = encoded
+                .y()
+                .map(|bytes| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+                .unwrap_or_default();
 
-                serde_json::json!({
-                    "id": format!("{}#{}", gateway_did, key.kid),
-                    "type": "JsonWebKey2020",
-                    "controller": gateway_did,
-                    "publicKeyJwk": {
-                        "kty": "EC",
-                        "crv": "P-256",
-                        "kid": key.kid,
-                        "x": x,
-                        "y": y,
-                    }
-                })
-            })
-            .collect();
-
-        let key_refs: Vec<String> = keys
-            .iter()
-            .map(|key| format!("{}#{}", gateway_did, key.kid))
-            .collect();
-
-        return axum::Json(serde_json::json!({
-            "@context": [
-                "https://www.w3.org/ns/did/v1",
-                "https://w3id.org/security/suites/jws-2020/v1"
-            ],
-            "id": gateway_did,
-            "verificationMethod": verification_methods,
-            "authentication": key_refs,
-            "assertionMethod": key_refs,
-            "service": services
-        }));
+            let key_id = format!("{}#{}", gateway_did, key.kid);
+            verification_methods.push(serde_json::json!({
+                "id": key_id,
+                "type": "JsonWebKey2020",
+                "controller": gateway_did,
+                "publicKeyJwk": {
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "kid": key.kid,
+                    "x": x,
+                    "y": y,
+                }
+            }));
+            authentication.push(key_id.clone());
+            assertion_method.push(key_id);
+        }
     }
 
-    // No key_store configured — return minimal document with first-party labeler service
+    // Publish `#atproto` Multikey when the Option 5A founder admission signing key is configured
+    // for this gateway DID so stock `group-host` (`FOUNDER_ISSUERS`) can verify
+    // `org.atgrp.internal.redeemAdmission` JWTs via standard `did:web` resolution.
+    let issuer_matches_gateway = state
+        .config
+        .workspace_admission
+        .issuer_did
+        .as_deref()
+        .map(|did| did.split_once('#').map_or(did, |(bare, _)| bare).trim())
+        .filter(|did| !did.is_empty())
+        .is_none_or(|issuer| issuer == gateway_did);
+
+    if issuer_matches_gateway {
+        if let Some(raw_key) = state
+            .config
+            .workspace_admission
+            .signing_key_base64
+            .as_deref()
+        {
+            match crate::handlers::workspace_admission::parse_admission_signing_key(raw_key) {
+                Ok(signing_key) => {
+                    let multibase = crate::handlers::workspace_admission::p256_public_key_multibase(
+                        signing_key.verifying_key(),
+                    );
+                    let atproto_key_id = format!("{gateway_did}#atproto");
+                    contexts.push("https://w3id.org/security/multikey/v1");
+                    verification_methods.push(serde_json::json!({
+                        "id": atproto_key_id,
+                        "type": "Multikey",
+                        "controller": gateway_did,
+                        "publicKeyMultibase": multibase,
+                    }));
+                    assertion_method.push(atproto_key_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Configured workspace_admission signing key could not be parsed; omitting #atproto Multikey from DID document"
+                    );
+                }
+            }
+        }
+    }
+
     axum::Json(serde_json::json!({
-        "@context": [
-            "https://www.w3.org/ns/did/v1",
-            "https://w3id.org/security/suites/jws-2020/v1"
-        ],
+        "@context": contexts,
         "id": gateway_did,
-        "verificationMethod": [],
-        "authentication": [],
-        "assertionMethod": [],
+        "verificationMethod": verification_methods,
+        "authentication": authentication,
+        "assertionMethod": assertion_method,
         "service": services
     }))
 }
@@ -602,5 +623,99 @@ mod tests {
                 }
             ])
         );
+        // Without a configured workspace admission signing key, no `#atproto` Multikey is emitted.
+        assert!(!doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|vm| vm["id"] == "did:web:api.catbird.blue#atproto"));
+    }
+
+    #[tokio::test]
+    async fn did_document_exposes_atproto_multikey_when_workspace_admission_key_configured() {
+        use p256::pkcs8::EncodePrivateKey;
+
+        let sk = p256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        let pem = sk
+            .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+            .expect("pkcs8 pem")
+            .to_string();
+        let expected_multibase =
+            crate::handlers::workspace_admission::p256_public_key_multibase(sk.verifying_key());
+
+        let mut config = crate::config::AppConfig::test_default();
+        config.server.base_url = "https://api.catbird.blue/".to_string();
+        config.mls.gateway_did = Some("did:web:api.catbird.blue#atproto_gateway".to_string());
+        config.workspace_admission.signing_key_base64 =
+            Some(base64::engine::general_purpose::STANDARD.encode(pem.as_bytes()));
+
+        let http_client = crate::services::build_hardened_http_client().unwrap();
+        let raw_http_client = crate::services::build_hardened_raw_http_client().unwrap();
+        let redis_client = redis::Client::open(config.redis.url.as_str()).unwrap();
+        let redis = redis::aio::ConnectionManager::new(redis_client)
+            .await
+            .unwrap();
+
+        let state = Arc::new(AppState {
+            config: Arc::new(config),
+            http_client,
+            raw_http_client,
+            redis,
+            push_db: None,
+            key_store: None,
+            oauth_client: None,
+            catmos_oauth_client: None,
+            catmos_oauth_scopes: vec![],
+            catmos_oauth_upgrade_scopes: vec![],
+            trusted_proxies: vec![],
+            auth_store: None,
+            push: None,
+            dpop_nonce_cache: Arc::new(crate::services::DpopNonceCache::new()),
+            session_encryption_key: None,
+            active_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            xrpc_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(512)),
+            rate_limit: Arc::new(crate::middleware::RateLimitState::default()),
+            session_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            session_index_readiness: Arc::new(tokio::sync::Notify::new()),
+        });
+
+        let app = create_router(state.clone()).with_state(state);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/did.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let vm = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["id"] == "did:web:api.catbird.blue#atproto")
+            .expect("DID document must expose #atproto Multikey when admission key is configured");
+        assert_eq!(vm["type"], "Multikey");
+        assert_eq!(vm["controller"], "did:web:api.catbird.blue");
+        assert_eq!(vm["publicKeyMultibase"], expected_multibase);
+        assert!(doc["@context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "https://w3id.org/security/multikey/v1"));
+        assert!(doc["assertionMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "did:web:api.catbird.blue#atproto"));
+        // Also verify Petrel's own DidDocument::atproto_signing_key() parses it cleanly.
+        crate::services::push::gateway::parse_atproto_key("did:web:api.catbird.blue", &bytes)
+            .expect("Petrel DidDocument parser must accept published #atproto Multikey");
     }
 }

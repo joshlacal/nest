@@ -1803,6 +1803,24 @@ impl PushGatewayService {
         .await
     }
 
+    /// Authenticate an ATProto PDS `ServiceJWT` (`com.atproto.server.getServiceAuth`) for
+    /// `POST /xrpc/blue.catbird.chat.requestWorkspaceAdmission` (Option 5A founder admission).
+    pub async fn authenticate_workspace_admission_service_jwt(
+        &self,
+        auth_header: Option<&str>,
+        extra_allowed_audiences: &[&str],
+    ) -> AppResult<String> {
+        self.authenticate_pds_service_jwt(
+            auth_header,
+            "blue.catbird.chat.requestWorkspaceAdmission",
+            &["atproto_gateway", "atproto_push"],
+            "workspace_admission",
+            true,
+            extra_allowed_audiences,
+        )
+        .await
+    }
+
     async fn authenticate_pds_service_jwt(
         &self,
         auth_header: Option<&str>,

@@ -87,6 +87,7 @@ fn catbird_session() -> CatbirdSession {
         created_at: now,
         last_used_at: now,
         granted_scopes: vec!["atproto".to_string()],
+        member: None,
     }
 }
 

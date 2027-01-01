@@ -135,6 +135,7 @@ fn session(pds: &MockServer, did: &str) -> CatbirdSession {
         created_at: Utc::now(),
         last_used_at: Utc::now(),
         granted_scopes: vec!["atproto".into()],
+        member: None,
     }
 }
 

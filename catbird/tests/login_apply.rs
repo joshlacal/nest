@@ -96,6 +96,7 @@ impl Fixture {
             created_at: chrono::Utc::now(),
             last_used_at: chrono::Utc::now(),
             granted_scopes: vec!["atproto".into()],
+            member: None,
         };
         store
             .upsert_session(cleanup_auth::grant(
