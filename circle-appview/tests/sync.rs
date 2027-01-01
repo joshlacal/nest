@@ -2769,6 +2769,15 @@ async fn full_recovery_retains_other_authors_when_recovering_authority(pool: PgP
 
 #[sqlx::test(migrations = "./migrations")]
 async fn staged_rejection_removes_uri_from_policy_preventing_stale_deps(pool: PgPool) {
+    check_staged_rejection(pool, false).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn next_page_does_not_restore_an_earlier_rejected_post_from_the_index(pool: PgPool) {
+    check_staged_rejection(pool, true).await;
+}
+
+async fn check_staged_rejection(pool: PgPool, across_pages: bool) {
     let setup = setup_sync_test(pool.clone()).await;
     let sync_engine = SyncEngine::new(&setup.state);
 
@@ -2843,14 +2852,28 @@ async fn staged_rejection_removes_uri_from_policy_preventing_stale_deps(pool: Pg
         extra_data: None,
     };
 
-    setup.mock_transport.set_list_repo_ops_response(
-        &key,
-        petrel_api::generated::com::atproto::space::list_repo_ops::Output {
-            commit: commit2,
-            cursor: None,
-            ops: vec![op1, op2],
-        },
-    );
+    use petrel_api::generated::com::atproto::space::list_repo_ops::Output;
+    let mut first_page = Output {
+        commit: commit2.clone(),
+        cursor: None,
+        ops: vec![op1],
+    };
+    if across_pages {
+        first_page.cursor = Some("next".into());
+        setup.mock_transport.set_list_repo_ops_response(
+            &format!("{key}:next"),
+            Output {
+                commit: commit2,
+                cursor: None,
+                ops: vec![op2],
+            },
+        );
+    } else {
+        first_page.ops.push(op2);
+    }
+    setup
+        .mock_transport
+        .set_list_repo_ops_response(&key, first_page);
 
     let res = sync_engine.sync_repo(SPACE_URI, OWNER_DID).await.unwrap();
     assert_eq!(res.mode, SyncMode::Incremental);
@@ -4242,6 +4265,64 @@ async fn polled_repos(pool: &PgPool) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn standard_post_uris_in_a_reply_and_like_resolve_to_an_indexed_space_post(pool: PgPool) {
+    let setup = setup_sync_test(pool).await;
+    let engine = SyncEngine::new(&setup.state);
+    let owner_post = serve_owner_only(&setup);
+    let owner = engine.sync_repo(SPACE_URI, OWNER_DID).await.unwrap();
+    assert_eq!(owner.records_accepted, 1);
+
+    let mut reply = post_record(Utc::now());
+    let reference = json!({
+        "uri": format!("at://{OWNER_DID}/app.bsky.feed.post/3l7ownerpost2"),
+        "cid": compute_dagcbor_cid(&owner_post).unwrap()
+    });
+    reply["reply"] = json!({ "parent": reference, "root": reference });
+    let like = json!({
+        "$type": "app.bsky.feed.like",
+        "subject": reference,
+        "createdAt": reply["createdAt"],
+    });
+    serve_repo(
+        &setup,
+        BOB_DID,
+        &[("3l7bobreply22", reply), ("3l7boblike222", like)],
+    );
+    let result = engine.sync_repo(SPACE_URI, BOB_DID).await.unwrap();
+    assert!(result.commit_verified);
+    assert_eq!(result.records_accepted, 2);
+    assert_eq!(result.records_rejected, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn unchanged_poll_checks_the_commit_without_reading_the_post_index(pool: PgPool) {
+    let setup = setup_sync_test(pool.clone()).await;
+    serve_repo(&setup, BOB_DID, &[]);
+    let engine = SyncEngine::new(&setup.state);
+
+    // Make any read of the post index block, even on an empty table.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE circle_records IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.sync_repo(SPACE_URI, BOB_DID),
+    )
+    .await;
+    lock.rollback().await.unwrap();
+
+    let result = result
+        .expect("empty poll waited on the post index")
+        .unwrap();
+    assert!(result.commit_verified);
+    assert_eq!(result.mode, SyncMode::Incremental);
+    assert_eq!(result.ops_applied, 0);
+    assert_eq!(polled_repos(&pool).await, 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]
