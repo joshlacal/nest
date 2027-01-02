@@ -138,54 +138,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // Build CORS layer
-    let cors = if app_config.server.allowed_origins.is_empty() {
-        CorsLayer::permissive()
-    } else {
-        let origins: Vec<axum::http::HeaderValue> = app_config
-            .server
-            .allowed_origins
-            .iter()
-            .filter_map(|o| o.parse().ok())
-            .collect();
-        CorsLayer::new()
-            .allow_origin(origins)
-            .allow_methods([
-                axum::http::Method::GET,
-                axum::http::Method::POST,
-                axum::http::Method::DELETE,
-                axum::http::Method::PUT,
-                axum::http::Method::OPTIONS,
-            ])
-            .allow_headers([
-                axum::http::header::AUTHORIZATION,
-                axum::http::header::CONTENT_TYPE,
-                axum::http::header::ACCEPT,
-                axum::http::HeaderName::from_static("accept-signature"),
-                axum::http::HeaderName::from_static("atproto-accept-labelers"),
-                axum::http::HeaderName::from_static("atproto-proxy"),
-                axum::http::HeaderName::from_static("atproto-space-credential"),
-                axum::http::HeaderName::from_static("atproto-space-audience"),
-                axum::http::HeaderName::from_static("signature-input"),
-                axum::http::HeaderName::from_static("signature"),
-                axum::http::HeaderName::from_static("catbird-chat-read"),
-                axum::http::HeaderName::from_static("catbird-chat-read-signature"),
-                axum::http::HeaderName::from_static("catbird-partridge-write"),
-                axum::http::HeaderName::from_static("catbird-partridge-write-signature"),
-                axum::http::HeaderName::from_static("catbird-partridge-key-proof"),
-                axum::http::HeaderName::from_static("catbird-partridge-revocation-proof"),
-                axum::http::HeaderName::from_static("catbird-require-erasure-completion"),
-                axum::http::HeaderName::from_static("x-catbird-chat-device-id"),
-                axum::http::HeaderName::from_static("x-catbird-device-id"),
-                axum::http::HeaderName::from_static("x-catbird-request-id"),
-            ])
-            .expose_headers([
-                axum::http::HeaderName::from_static("atproto-space-commit"),
-                axum::http::HeaderName::from_static("atproto-space-record"),
-                axum::http::HeaderName::from_static("signature-input"),
-                axum::http::HeaderName::from_static("signature"),
-                axum::http::header::RETRY_AFTER,
-            ])
-    };
+    let cors = build_cors_layer(&app_config.server.allowed_origins)?;
 
     // Start admin metrics server on internal-only port
     let admin_port = app_config.server.admin_port;
@@ -250,6 +203,81 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Build the HTTP CORS layer from configured allowed origins.
+///
+/// In debug builds, an empty allowlist logs a warning and installs `CorsLayer::permissive()`
+/// for local development convenience. In release builds, an empty allowlist fails closed.
+fn build_cors_layer(allowed_origins: &[String]) -> anyhow::Result<CorsLayer> {
+    #[cfg(debug_assertions)]
+    {
+        build_cors_layer_with_policy(allowed_origins, false)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        build_cors_layer_with_policy(allowed_origins, true)
+    }
+}
+
+fn build_cors_layer_with_policy(
+    allowed_origins: &[String],
+    require_non_empty: bool,
+) -> anyhow::Result<CorsLayer> {
+    let origins = config::validate_allowed_origins(allowed_origins, require_non_empty)
+        .map_err(|e| anyhow::anyhow!("Invalid CORS configuration: {e}"))?;
+
+    if origins.is_empty() {
+        if require_non_empty {
+            anyhow::bail!(
+                "server.allowed_origins must not be empty in release builds; \
+                 configure explicit origins via CATBIRD__SERVER__ALLOWED_ORIGINS"
+            );
+        }
+        tracing::warn!(
+            "server.allowed_origins is empty; enabling permissive CORS for debug build only"
+        );
+        return Ok(CorsLayer::permissive());
+    }
+
+    Ok(CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+            axum::http::Method::PUT,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::ACCEPT,
+            axum::http::HeaderName::from_static("accept-signature"),
+            axum::http::HeaderName::from_static("atproto-accept-labelers"),
+            axum::http::HeaderName::from_static("atproto-proxy"),
+            axum::http::HeaderName::from_static("atproto-space-credential"),
+            axum::http::HeaderName::from_static("atproto-space-audience"),
+            axum::http::HeaderName::from_static("signature-input"),
+            axum::http::HeaderName::from_static("signature"),
+            axum::http::HeaderName::from_static("catbird-chat-read"),
+            axum::http::HeaderName::from_static("catbird-chat-read-signature"),
+            axum::http::HeaderName::from_static("catbird-partridge-write"),
+            axum::http::HeaderName::from_static("catbird-partridge-write-signature"),
+            axum::http::HeaderName::from_static("catbird-partridge-key-proof"),
+            axum::http::HeaderName::from_static("catbird-partridge-revocation-proof"),
+            axum::http::HeaderName::from_static("catbird-require-erasure-completion"),
+            axum::http::HeaderName::from_static("x-catbird-chat-device-id"),
+            axum::http::HeaderName::from_static("x-catbird-device-id"),
+            axum::http::HeaderName::from_static("x-catbird-request-id"),
+        ])
+        .expose_headers([
+            axum::http::HeaderName::from_static("atproto-space-commit"),
+            axum::http::HeaderName::from_static("atproto-space-record"),
+            axum::http::HeaderName::from_static("signature-input"),
+            axum::http::HeaderName::from_static("signature"),
+            axum::http::header::RETRY_AFTER,
+        ]))
+}
+
 /// Wait for SIGTERM or CTRL+C for graceful shutdown
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
@@ -287,4 +315,201 @@ async fn count_active_sessions(
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn test_router_with_cors(cors: CorsLayer) -> Router {
+        Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .layer(cors)
+    }
+
+    #[tokio::test]
+    async fn test_debug_cors_layer_explicitly_allows_empty_allowlist_permissively() {
+        let cors = build_cors_layer_with_policy(&[], false)
+            .expect("debug policy should allow empty allowlist with permissive CORS");
+        let app = test_router_with_cors(cors);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://local-dev.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_release_cors_layer_accepts_supported_exact_origins_and_rejects_others() {
+        let configured = vec![
+            "https://catbird.blue".to_string(),
+            " https://app.catbird.blue ".to_string(),
+            "http://localhost:3000".to_string(),
+        ];
+        let cors = build_cors_layer_with_policy(&configured, true)
+            .expect("release policy should accept valid exact origins");
+        let app = test_router_with_cors(cors);
+
+        for allowed in [
+            "https://catbird.blue",
+            "https://app.catbird.blue",
+            "http://localhost:3000",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/health")
+                        .header(header::ORIGIN, allowed)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(allowed),
+                "expected exact origin {allowed} to be reflected in Access-Control-Allow-Origin"
+            );
+        }
+
+        // Preflight OPTIONS request for a supported exact origin with Catbird headers
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://catbird.blue")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization, atproto-proxy, x-catbird-request-id",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://catbird.blue")
+        );
+
+        // Non-allowlisted origins must not receive Access-Control-Allow-Origin
+        for disallowed in [
+            "https://evil.example",
+            "https://catbird.blue.evil.example",
+            "http://catbird.blue",
+            "https://catbird.blue:8443",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/health")
+                        .header(header::ORIGIN, disallowed)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "disallowed origin {disallowed} must not receive Access-Control-Allow-Origin"
+            );
+        }
+    }
+
+    #[test]
+    fn test_release_cors_layer_rejects_empty_blank_wildcard_and_malformed_entries() {
+        let empty_err = build_cors_layer_with_policy(&[], true)
+            .expect_err("release policy must reject empty allowlist");
+        assert!(
+            empty_err
+                .to_string()
+                .contains("CATBIRD__SERVER__ALLOWED_ORIGINS"),
+            "error should instruct operators to set CATBIRD__SERVER__ALLOWED_ORIGINS: {empty_err}"
+        );
+
+        let invalid_cases = vec![
+            vec!["".to_string()],
+            vec!["   ".to_string()],
+            vec!["https://catbird.blue".to_string(), " ".to_string()],
+            vec!["*".to_string()],
+            vec![" * ".to_string()],
+            vec!["https://*.catbird.blue".to_string()],
+            vec!["not-a-valid-origin".to_string()],
+            vec!["ftp://catbird.blue".to_string()],
+            vec!["https://catbird.blue/path".to_string()],
+            vec!["https://catbird.blue/".to_string()],
+            vec!["https://catbird.blue?foo=bar".to_string()],
+            vec!["https://catbird.blue#frag".to_string()],
+            vec!["https://user:pass@catbird.blue".to_string()],
+            vec!["https://catbird.blue\r\nX-Injected: 1".to_string()],
+        ];
+
+        for case in invalid_cases {
+            assert!(
+                build_cors_layer_with_policy(&case, true).is_err(),
+                "expected release policy to reject {case:?}"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_debug_build_cors_layer_accepts_empty_allowlist() {
+        assert!(
+            build_cors_layer(&[]).is_ok(),
+            "debug build should allow empty allowlist with explicit warning"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn test_release_build_cors_layer_fails_closed_on_empty_blank_and_malformed_entries() {
+        assert!(build_cors_layer(&[]).is_err());
+        assert!(build_cors_layer(&["".to_string()]).is_err());
+        assert!(build_cors_layer(&["   ".to_string()]).is_err());
+        assert!(build_cors_layer(&["*".to_string()]).is_err());
+        assert!(build_cors_layer(&["not-a-valid-origin".to_string()]).is_err());
+        assert!(build_cors_layer(&["https://catbird.blue/path".to_string()]).is_err());
+        assert!(build_cors_layer(&["https://catbird.blue".to_string()]).is_ok());
+    }
 }

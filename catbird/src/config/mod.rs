@@ -733,7 +733,7 @@ pub struct ServerConfig {
     pub admin_port: u16,
     /// Base URL for this server (used in OAuth metadata)
     pub base_url: String,
-    /// Allowed CORS origins (empty = permissive in dev)
+    /// Allowed CORS origins (required in release builds; empty = permissive with warning in debug builds only)
     #[serde(default)]
     pub allowed_origins: Vec<String>,
     /// Trusted reverse proxy CIDRs (empty = none trusted; forwarding headers ignored)
@@ -745,6 +745,74 @@ pub struct ServerConfig {
     /// Maximum concurrent pass-through XRPC proxy streams (default: 512)
     #[serde(default = "default_max_xrpc_streams")]
     pub max_xrpc_streams: usize,
+}
+
+/// Validate and parse configured CORS allowed origins into HTTP header values.
+///
+/// When `require_non_empty` is `true` (release builds), an empty allowlist is rejected
+/// so the gateway fails closed rather than installing a permissive CORS policy.
+/// In all modes, blank/whitespace-only entries, wildcards (`*`), invalid HTTP header
+/// values, and malformed origin URLs are rejected.
+pub fn validate_allowed_origins(
+    allowed_origins: &[String],
+    require_non_empty: bool,
+) -> Result<Vec<axum::http::HeaderValue>, String> {
+    if allowed_origins.is_empty() {
+        if require_non_empty {
+            return Err(
+                "server.allowed_origins must not be empty in release builds; \
+                 configure explicit origins via CATBIRD__SERVER__ALLOWED_ORIGINS"
+                    .to_string(),
+            );
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut parsed_origins = Vec::with_capacity(allowed_origins.len());
+    for raw_origin in allowed_origins {
+        // Check raw value first so control characters (e.g. \r, \n, \0) cannot be hidden by trimming.
+        axum::http::HeaderValue::from_str(raw_origin).map_err(|e| {
+            format!("Invalid CORS origin header value in server.allowed_origins: {e}")
+        })?;
+
+        let trimmed = raw_origin.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "server.allowed_origins must not contain empty or whitespace-only entries"
+                    .to_string(),
+            );
+        }
+        if trimmed.contains('*') {
+            return Err("server.allowed_origins must not contain wildcard '*'; \
+                 configure explicit origins via CATBIRD__SERVER__ALLOWED_ORIGINS"
+                .to_string());
+        }
+
+        let parsed_url = url::Url::parse(trimmed).map_err(|e| {
+            format!("Malformed CORS origin '{trimmed}' in server.allowed_origins: {e}")
+        })?;
+        if !matches!(parsed_url.scheme(), "http" | "https")
+            || !parsed_url.has_host()
+            || !parsed_url.username().is_empty()
+            || parsed_url.password().is_some()
+            || parsed_url.query().is_some()
+            || parsed_url.fragment().is_some()
+            || (parsed_url.path() != "/" && !parsed_url.path().is_empty())
+            || trimmed.ends_with('/')
+        {
+            return Err(format!(
+                "Malformed CORS origin '{trimmed}' in server.allowed_origins: \
+                 expected http(s)://host[:port] with no path, query, fragment, or credentials"
+            ));
+        }
+
+        let header_value = axum::http::HeaderValue::from_str(trimmed).map_err(|e| {
+            format!("Invalid CORS origin header value '{trimmed}' in server.allowed_origins: {e}")
+        })?;
+        parsed_origins.push(header_value);
+    }
+
+    Ok(parsed_origins)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1406,6 +1474,14 @@ impl AppConfig {
             .build()?;
 
         let mut app_config: AppConfig = config.try_deserialize()?;
+
+        // Validate CORS allowed_origins (fail closed on empty in release builds, and reject
+        // wildcards, blank entries, or malformed origins in all builds).
+        validate_allowed_origins(
+            &app_config.server.allowed_origins,
+            cfg!(not(debug_assertions)),
+        )
+        .map_err(config::ConfigError::Message)?;
 
         // Fail startup on invalid Redis key prefix (must contain explicit :v2: segment)
         crate::services::RedisAuthStore::validate_key_prefix(&app_config.redis.key_prefix)
@@ -3393,6 +3469,92 @@ pub(crate) mod tests {
             .expect("deserialize server stream pool limits");
         assert_eq!(server.max_active_streams, 96);
         assert_eq!(server.max_xrpc_streams, 1024);
+    }
+
+    #[test]
+    fn test_validate_allowed_origins_empty_rejected_in_release_allowed_in_debug() {
+        let empty: Vec<String> = Vec::new();
+
+        // Release validation fails closed on empty allowlist
+        let release_err = validate_allowed_origins(&empty, true)
+            .expect_err("empty allowed_origins must fail under release validation");
+        assert!(
+            release_err.contains("CATBIRD__SERVER__ALLOWED_ORIGINS"),
+            "error should guide operators to configure CATBIRD__SERVER__ALLOWED_ORIGINS: {release_err}"
+        );
+
+        // Debug validation permits empty allowlist
+        let debug_ok = validate_allowed_origins(&empty, false)
+            .expect("empty allowed_origins should be allowed in debug mode");
+        assert!(debug_ok.is_empty());
+    }
+
+    #[test]
+    fn test_validate_allowed_origins_rejects_wildcard_blank_and_malformed_entries() {
+        let invalid_cases: Vec<Vec<String>> = vec![
+            vec!["*".to_string()],
+            vec![" * ".to_string()],
+            vec!["https://catbird.blue".to_string(), "*".to_string()],
+            vec!["".to_string()],
+            vec!["   ".to_string()],
+            vec!["https://catbird.blue".to_string(), " ".to_string()],
+            vec!["not-a-valid-origin".to_string()],
+            vec!["ftp://catbird.blue".to_string()],
+            vec!["javascript://catbird.blue".to_string()],
+            vec!["https://*.catbird.blue".to_string()],
+            vec!["https://catbird.blue/path".to_string()],
+            vec!["https://catbird.blue/".to_string()],
+            vec!["https://catbird.blue?foo=bar".to_string()],
+            vec!["https://catbird.blue#frag".to_string()],
+            vec!["https://user:pass@catbird.blue".to_string()],
+            vec!["https://catbird.blue\r\nX-Injected: 1".to_string()],
+            vec!["https://catbird.blue\n".to_string()],
+        ];
+
+        for case in invalid_cases {
+            assert!(
+                validate_allowed_origins(&case, true).is_err(),
+                "expected release validation to reject {case:?}"
+            );
+            assert!(
+                validate_allowed_origins(&case, false).is_err(),
+                "expected debug validation to reject malformed/wildcard entry {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_allowed_origins_accepts_valid_comma_separated_env() {
+        std::env::set_var(
+            "CATBIRD_CORS_UNIT__SERVER__ALLOWED_ORIGINS",
+            "https://catbird.blue, https://app.catbird.blue,http://localhost:3000",
+        );
+        let cfg = config::Config::builder()
+            .set_default("server.host", "127.0.0.1")
+            .unwrap()
+            .set_default("server.port", 3000)
+            .unwrap()
+            .set_default("server.base_url", "https://api.catbird.blue")
+            .unwrap()
+            .add_source(AppConfig::env_source("CATBIRD_CORS_UNIT"))
+            .build()
+            .expect("build config with CATBIRD_CORS_UNIT env");
+
+        std::env::remove_var("CATBIRD_CORS_UNIT__SERVER__ALLOWED_ORIGINS");
+
+        let server: ServerConfig = cfg
+            .get("server")
+            .expect("deserialize comma-separated server.allowed_origins");
+        let parsed = validate_allowed_origins(&server.allowed_origins, true)
+            .expect("valid comma-separated origins should pass release validation");
+        assert_eq!(
+            parsed,
+            vec![
+                axum::http::HeaderValue::from_static("https://catbird.blue"),
+                axum::http::HeaderValue::from_static("https://app.catbird.blue"),
+                axum::http::HeaderValue::from_static("http://localhost:3000"),
+            ]
+        );
     }
 }
 
